@@ -1,0 +1,14 @@
+{
+  "display_name": "世界引擎 · 知情边界",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "world-engine",
+  "version": "0.11.2",
+  "homePage": "https://github.com/ranzenlos-bit/world-engine",
+  "auto_update": false,
+  "generate_interceptor": "weGenerateInterceptor",
+  "minimum_client_version": "1.12.13"
+}

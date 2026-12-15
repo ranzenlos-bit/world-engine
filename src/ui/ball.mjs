@@ -1,0 +1,194 @@
+// src/ui/ball.mjs
+// 贴边细条（仿世界后台引擎的悬浮球）：拖动 / 吸附左右边缘 / 状态点 / 随主题换肤。
+// 鼠标与触摸统一用 pointer 事件。
+import { normalizeThemeId, getThemeMeta } from './themes.mjs';
+
+const DRAG_THRESHOLD = 5;
+const LONG_PRESS_MS = 600;
+const EDGE_MARGIN = 0;
+
+function isMobile() {
+  return typeof window !== 'undefined' && window.innerWidth < 720;
+}
+
+/** 尺寸与目标元素（贴边条不是正方形，单独处理） */
+function metrics() {
+  return isMobile() ? { w: 24, h: 66 } : { w: 20, h: 62 };
+}
+
+/**
+ * options: { settings, onOpen, onHide, onSettingsChange }
+ */
+export function createBall(options = {}) {
+  const { settings = {}, onOpen, onHide, onSettingsChange } = options;
+
+  const el = document.createElement('div');
+  el.className = 'we-edge we-edge-right we-root';
+  el.setAttribute('role', 'button');
+  el.setAttribute('tabindex', '0');
+  el.setAttribute('aria-label', '世界引擎');
+  el.innerHTML = [
+    '<span class="we-edge-sigil" aria-hidden="true">',
+    '<span class="we-seal-char">境</span>',
+    '<svg class="we-seal-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>',
+    '</span>',
+    '<i class="we-edge-icon fa-solid fa-chevron-left"></i>',
+    '<span class="we-edge-dot"></span>',
+  ].join('');
+
+  const menu = document.createElement('div');
+  menu.className = 'we-ballmenu we-root';
+  menu.innerHTML = '<button data-act="open">打开面板</button><button data-act="hide">隐藏悬浮球</button><button data-act="left">贴到左边</button><button data-act="right">贴到右边</button>';
+
+  let side = settings?.ballSide === 'left' ? 'left' : 'right';
+  let y = Number.isFinite(settings?.ballY) ? settings.ballY : null;
+  let dragging = false, moved = false;
+  let startX = 0, startY = 0, originY = 0;
+  let pressTimer = null;
+
+  function apply(yy, s = side) {
+    const m = metrics();
+    const maxY = window.innerHeight - m.h - 8;
+    const clamped = Math.min(Math.max(8, yy), Math.max(8, maxY));
+    side = s;
+    el.dataset.side = side;
+    el.classList.toggle('we-edge-left', side === 'left');
+    el.classList.toggle('we-edge-right', side === 'right');
+    el.style.top = `${Math.round(clamped)}px`;
+    el.style[side === 'left' ? 'right' : 'left'] = 'auto';
+    el.style[side === 'left' ? 'left' : 'right'] = `${EDGE_MARGIN}px`;
+    return clamped;
+  }
+
+  function defaultY() {
+    return Math.round(window.innerHeight * 0.42);
+  }
+
+  function save() {
+    if (settings) {
+      settings.ballSide = side;
+      settings.ballY = Math.round(y ?? 0);
+    }
+    try { onSettingsChange?.(); } catch { /* ignore */ }
+  }
+
+  // ── 拖拽（只改纵向，横向自动吸附边缘）──
+  el.addEventListener('pointerdown', e => {
+    if (e.button !== undefined && e.button !== 0) return;
+    dragging = true; moved = false;
+    startX = e.clientX; startY = e.clientY;
+    const r = el.getBoundingClientRect();
+    originY = r.top;
+    el.classList.add('we-dragging');
+    try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    pressTimer = setTimeout(() => { pressTimer = null; openMenu(); }, LONG_PRESS_MS);
+    e.preventDefault();
+  });
+
+  el.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const dy = e.clientY - startY;
+    const dx = e.clientX - startX;
+    if (!moved && Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+      moved = true;
+      if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+    }
+    if (moved) {
+      // 拖到屏幕另一侧就翻边
+      const nextSide = e.clientX < window.innerWidth / 2 ? 'left' : 'right';
+      y = apply(originY + dy, nextSide);
+    }
+  });
+
+  function endDrag(e) {
+    if (!dragging) return;
+    dragging = false;
+    el.classList.remove('we-dragging');
+    if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+    if (moved) save();
+    try { el.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
+  }
+  el.addEventListener('pointerup', endDrag);
+  el.addEventListener('pointercancel', endDrag);
+
+  el.addEventListener('click', e => {
+    if (moved) { moved = false; return; }
+    e.stopPropagation();
+    onOpen?.();
+  });
+
+  el.addEventListener('contextmenu', e => { e.preventDefault(); openMenu(); });
+
+  el.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen?.(); }
+  });
+
+  // ── 菜单 ──
+  function openMenu() {
+    const r = el.getBoundingClientRect();
+    document.body.appendChild(menu);
+    menu.classList.add('we-show');
+    const mw = 140;
+    const left = side === 'left' ? r.right + 8 : r.left - mw - 8;
+    const top = Math.min(Math.max(8, r.top), window.innerHeight - 160);
+    menu.style.left = `${Math.round(Math.max(8, left))}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    setTimeout(() => document.addEventListener('pointerdown', closeMenu, { once: true }), 0);
+  }
+  function closeMenu() { menu.classList.remove('we-show'); }
+
+  menu.addEventListener('click', e => {
+    const act = e.target?.dataset?.act;
+    closeMenu();
+    if (act === 'open') onOpen?.();
+    else if (act === 'hide') { hide(); onHide?.(); }
+    else if (act === 'left' || act === 'right') { y = apply(y ?? defaultY(), act); save(); }
+  });
+
+  // ── 对外 ──
+  function mount() {
+    if (!el.isConnected) document.body.appendChild(el);
+    y = apply(y ?? defaultY(), side);
+    const hidden = settings?.ballHidden === true;
+    el.classList.toggle('we-hidden', hidden);
+  }
+
+  function show() {
+    if (settings) settings.ballHidden = false;
+    el.classList.remove('we-hidden');
+    if (!el.isConnected) mount();
+    save();
+  }
+
+  function hide() {
+    if (settings) settings.ballHidden = true;
+    el.classList.add('we-hidden');
+    save();
+  }
+
+  function setTheme(themeId) {
+    const id = normalizeThemeId(themeId);
+    const meta = getThemeMeta(id);
+    el.dataset.weTheme = id;
+    el.dataset.weClassical = String(Boolean(meta.isClassical));
+    menu.dataset.weTheme = id;
+  }
+
+  /** 状态：on|warn|error|off；badge 控制小圆点 */
+  function setState(state, badgeCount = 0) {
+    el.dataset.state = state || 'off';
+    const dot = el.querySelector('.we-edge-dot');
+    if (dot) dot.classList.toggle('we-dot-show', badgeCount > 0);
+  }
+
+  function reflow() { y = apply(y ?? defaultY(), side); }
+
+  window.addEventListener('resize', () => { try { reflow(); } catch { /* ignore */ } });
+  setTheme(settings?.theme);
+
+  return {
+    el, menu, mount, show, hide, setState, setTheme, reflow,
+    isHidden: () => settings?.ballHidden === true,
+    side: () => side,
+  };
+}

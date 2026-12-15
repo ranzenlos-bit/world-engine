@@ -1,0 +1,614 @@
+{
+  "version": 1,
+  "name": "12楼验收剧本",
+  "clock": {
+    "day": 1,
+    "phase": "夜"
+  },
+  "places": [
+    {
+      "id": "p_bookshop",
+      "name": "书铺",
+      "links": [
+        "p_cellar",
+        "p_well"
+      ]
+    },
+    {
+      "id": "p_cellar",
+      "name": "地窖",
+      "links": [
+        "p_bookshop"
+      ]
+    },
+    {
+      "id": "p_well",
+      "name": "井",
+      "links": [
+        "p_bookshop"
+      ]
+    }
+  ],
+  "actors": [
+    {
+      "id": "e_a",
+      "name": "阿岚",
+      "aliases": [
+        "岚"
+      ],
+      "place": "p_bookshop",
+      "goal": null,
+      "schedule": [],
+      "abilities": [],
+      "alive": true,
+      "lastSeenFloor": 9
+    },
+    {
+      "id": "e_b",
+      "name": "白芷",
+      "aliases": [],
+      "place": "p_bookshop",
+      "goal": null,
+      "schedule": [],
+      "abilities": [],
+      "alive": true,
+      "lastSeenFloor": 9
+    },
+    {
+      "id": "e_c",
+      "name": "陈九",
+      "aliases": [
+        "九哥"
+      ],
+      "place": "p_bookshop",
+      "goal": null,
+      "schedule": [],
+      "abilities": [],
+      "alive": true,
+      "lastSeenFloor": 9
+    },
+    {
+      "id": "e_d",
+      "name": "狄先生",
+      "aliases": [
+        "狄"
+      ],
+      "place": "p_cellar",
+      "goal": null,
+      "schedule": [],
+      "abilities": [
+        "辨痕"
+      ],
+      "alive": true,
+      "lastSeenFloor": 10
+    },
+    {
+      "id": "e_e",
+      "name": "二狗",
+      "aliases": [],
+      "place": "p_well",
+      "goal": null,
+      "schedule": [],
+      "abilities": [],
+      "alive": true,
+      "lastSeenFloor": 11
+    }
+  ],
+  "facts": [
+    {
+      "id": "f1",
+      "floor": 1,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "阿岚与白芷在书铺盘点货物。",
+      "entities": [
+        "e_a",
+        "e_b",
+        "p_bookshop"
+      ],
+      "keywords": [
+        "书铺",
+        "盘点"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f2",
+      "floor": 2,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "阿岚在书铺东墙发现一个暗格。",
+      "entities": [
+        "e_a",
+        "e_b",
+        "p_bookshop"
+      ],
+      "keywords": [
+        "暗格",
+        "东墙"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f3",
+      "floor": 3,
+      "day": 1,
+      "placeId": "p_cellar",
+      "content": "阿岚把黄铜钥匙藏进地窖水缸底下。",
+      "entities": [
+        "e_a",
+        "i_key",
+        "p_cellar"
+      ],
+      "keywords": [
+        "钥匙",
+        "水缸",
+        "地窖"
+      ],
+      "isSecret": true,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f4",
+      "floor": 4,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "白芷问阿岚刚才去了哪里。",
+      "entities": [
+        "e_a",
+        "e_b"
+      ],
+      "keywords": [
+        "去了哪里",
+        "问"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f5",
+      "floor": 5,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "阿岚对白芷说自己去买了药。",
+      "entities": [
+        "e_a",
+        "e_b"
+      ],
+      "keywords": [
+        "买药",
+        "药"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f6",
+      "floor": 6,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "陈九来到书铺与白芷交谈。",
+      "entities": [
+        "e_b",
+        "e_c",
+        "p_bookshop"
+      ],
+      "keywords": [
+        "交谈",
+        "书铺"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f7",
+      "floor": 7,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "白芷把东墙暗格的事告诉陈九。",
+      "entities": [
+        "e_b",
+        "e_c"
+      ],
+      "keywords": [
+        "告诉",
+        "暗格"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f8",
+      "floor": 8,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "阿岚回到书铺。",
+      "entities": [
+        "e_a",
+        "p_bookshop"
+      ],
+      "keywords": [
+        "回到",
+        "书铺"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f9",
+      "floor": 9,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "陈九问起黄铜钥匙。",
+      "entities": [
+        "e_c",
+        "i_key"
+      ],
+      "keywords": [
+        "问起",
+        "钥匙"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f10",
+      "floor": 10,
+      "day": 1,
+      "placeId": "p_cellar",
+      "content": "地窖水缸底下有近期被人挖动过的痕迹。",
+      "entities": [
+        "p_cellar",
+        "i_key"
+      ],
+      "keywords": [
+        "痕迹",
+        "水缸",
+        "地窖"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [
+        "辨痕"
+      ],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f11",
+      "floor": 11,
+      "day": 1,
+      "placeId": "p_well",
+      "content": "二狗到处说黄铜钥匙被扔进了井里。",
+      "entities": [
+        "e_e",
+        "i_key",
+        "p_well"
+      ],
+      "keywords": [
+        "二狗说",
+        "钥匙",
+        "井"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f12",
+      "floor": 11,
+      "day": 1,
+      "placeId": "p_well",
+      "content": "黄铜钥匙被扔进了井里。",
+      "entities": [
+        "i_key",
+        "p_well"
+      ],
+      "keywords": [
+        "井里",
+        "钥匙"
+      ],
+      "isSecret": false,
+      "isFalse": true,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    },
+    {
+      "id": "f13",
+      "floor": 5,
+      "day": 1,
+      "placeId": "p_bookshop",
+      "content": "阿岚推断白芷可能已经起疑。",
+      "entities": [
+        "e_a",
+        "e_b"
+      ],
+      "keywords": [
+        "起疑",
+        "推断"
+      ],
+      "isSecret": false,
+      "isFalse": false,
+      "requiresAbilities": [],
+      "supersedesFactId": null,
+      "origin": "fixture"
+    }
+  ],
+  "grants": [
+    {
+      "factId": "f1",
+      "actorId": "e_a",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f1",
+      "actorId": "e_b",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f2",
+      "actorId": "e_a",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f2",
+      "actorId": "e_b",
+      "sourceType": "WITNESS",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": "看见阿岚撬动东墙砖缝",
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f2",
+      "actorId": "e_c",
+      "sourceType": "HEARSAY",
+      "sourceNpcId": "e_b",
+      "distortedContent": "听说书铺东墙有个藏东西的夹层，具体藏了什么不清楚",
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f3",
+      "actorId": "e_a",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f4",
+      "actorId": "e_a",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f4",
+      "actorId": "e_b",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f5",
+      "actorId": "e_a",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f5",
+      "actorId": "e_b",
+      "sourceType": "HEARSAY",
+      "sourceNpcId": "e_a",
+      "distortedContent": "阿岚说他去买药了",
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f6",
+      "actorId": "e_b",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f6",
+      "actorId": "e_c",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f7",
+      "actorId": "e_b",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f7",
+      "actorId": "e_c",
+      "sourceType": "HEARSAY",
+      "sourceNpcId": "e_b",
+      "distortedContent": "白芷提过东墙那个夹层，没说里面有什么",
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f8",
+      "actorId": "e_a",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f8",
+      "actorId": "e_b",
+      "sourceType": "WITNESS",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": "看见阿岚推门进来",
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f8",
+      "actorId": "e_c",
+      "sourceType": "WITNESS",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": "看见阿岚推门进来",
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f9",
+      "actorId": "e_a",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f9",
+      "actorId": "e_b",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f9",
+      "actorId": "e_c",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f10",
+      "actorId": "e_d",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": "以辨痕专长查看水缸周边泥痕",
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f11",
+      "actorId": "e_e",
+      "sourceType": "ACTOR",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f12",
+      "actorId": "e_e",
+      "sourceType": "RUMOR_FALSE",
+      "sourceNpcId": null,
+      "distortedContent": "钥匙被扔进了井里",
+      "basisFactIds": [],
+      "noticedCue": null,
+      "knownAtDay": 1
+    },
+    {
+      "factId": "f13",
+      "actorId": "e_a",
+      "sourceType": "INFERRED",
+      "sourceNpcId": null,
+      "distortedContent": null,
+      "basisFactIds": [
+        "f5"
+      ],
+      "noticedCue": null,
+      "knownAtDay": 1
+    }
+  ],
+  "flags": []
+}

@@ -1,0 +1,441 @@
+// src/core/mode_guard.mjs
+// 场外/特殊模式侦测、数据库等辅助工具请求识别、正文提纯与套皮讲述者隔离。
+// 纯函数模块，零外部依赖，供 interceptor / delta / simulate / backfill 复用。
+
+export const STORY_WHITELIST_TAGS = Object.freeze([
+  'content', 'maintext', 'main_content', 'gametxt', 'now_plot',
+  'recorder_body', 'NARRATIVE', 'story', 'novel', '正文',
+]);
+
+export const PARALLEL_TAGS = Object.freeze([
+  'meanwhile', 'NARRATIVE_parallel', 'parallel', 'offscreen',
+]);
+
+export const SNAPSHOT_TAGS = Object.freeze([
+  'scene_card', 'erii_memo', 'summary',
+]);
+
+export const NOISE_BLACKLIST_TAGS = Object.freeze([
+  'erii_draft', 'think', 'thinking', 'thought', 'acg_think',
+  'recorder_thinking', 'gm_chain', 'analysis', 'Analysis', 'Chain_of_Thought',
+  'erii_whisper', 'erii_theater', 'meow_FM', 'bts', 'ooc', 'OOC',
+  'UpdateVariable', 'JSONPatch', 'tableEdit', 'options', 'branches',
+  'disclaimer', 'Disclaimer', 'ep_delta', 'ta_graph_delta', 'graph_op',
+  'recall', 'StatusBlock', 'Status_block',
+  // v0.10.0 新增：创世回廊 / 命定黄昏等主流大卡噪音与数据块
+  'draft', 'update', 'update_analysis', 'json_patch',
+  'DiceCombat', 'DiceCheck', 'Initiative', 'CombatSnapshot', 'LootLog', 'ExperienceLog',
+  'scene_time', 'recorder_after_format', 'item_info', 'tp', 'pic', 'bbi_image',
+  'StatusPlaceHolderImpl', 'style', 'script',
+  // v0.10.4 新增：柏宝书（ST-BaiBai-Book）时间与物品变量协议标签
+  'bbs_start', 'bbs_end', 'bbs_items', 'bbs_vars',
+]);
+
+const GENERIC_NOISE_ROOT_RE = /(?:draft|think|thought|thinking|analysis|patch|update|variable|status|dice|loot|log|option|branch|format|meta|system|规则|指南|面板|变量|状态栏|属性|日志)/i;
+
+function parseRegexLiteral(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (s.startsWith('/') && s.length > 2) {
+    const lastSlash = s.lastIndexOf('/');
+    if (lastSlash > 0) {
+      const body = s.slice(1, lastSlash);
+      const flags = s.slice(lastSlash + 1).replace(/[^gimsuvy]/g, '');
+      try {
+        return new RegExp(body, flags || 'g');
+      } catch {
+        return null;
+      }
+    }
+  }
+  try {
+    return new RegExp(s, 'g');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 借用 SillyTavern 中已启用且带 promptOnly 标记（且作用于 AI 输出 placement 包含 2）的清洗正则提纯文本。
+ * 绝不引入非 promptOnly 的外观美化 HTML 正则，并内置崩溃/全删保护。
+ */
+export function applyPromptOnlyCleanupRegexes(text, regexScripts = []) {
+  const src = String(text || '');
+  if (!src || !Array.isArray(regexScripts) || !regexScripts.length) return src;
+  let out = src;
+  for (const item of regexScripts) {
+    if (!item || item.disabled === true || item.promptOnly !== true) continue;
+    if (Array.isArray(item.placement) && item.placement.length && !item.placement.includes(2)) continue;
+    const re = parseRegexLiteral(item.findRegex);
+    if (!re) continue;
+    try {
+      const rep = typeof item.replaceString === 'string' ? item.replaceString : '';
+      const next = out.replace(re, rep);
+      if (typeof next === 'string') out = next;
+    } catch {
+      // 单条坏正则不影响整体清洗
+    }
+  }
+  // 防止极端配置把整楼洗空
+  if (!out.trim() && src.trim()) return src;
+  return out;
+}
+
+function escRegex(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildTagBlockRegex(tagName) {
+  const esc = escRegex(tagName);
+  return new RegExp(`<${esc}(?:\\s[^>]*)?>([\\s\\S]*?)(?:<\\/${esc}\\s*>|$)`, 'gi');
+}
+
+function stripTagBlocks(text, tagNames) {
+  let out = String(text || '');
+  for (const tag of tagNames) {
+    if (!tag) continue;
+    const esc = escRegex(tag);
+    // 禁止对中文标签用 \b（仅认 ASCII 词边界），统一 (?:\s[^>]*)?>
+    const re = new RegExp(`\\s*<${esc}(?:\\s[^>]*)?>[\\s\\S]*?(?:<\\/${esc}\\s*>|$)`, 'gi');
+    out = out.replace(re, '\n');
+  }
+  return out;
+}
+
+function extractTagContents(text, tagNames) {
+  const hits = [];
+  const src = String(text || '');
+  for (const tag of tagNames) {
+    const cleanTag = String(tag || '').trim();
+    if (!cleanTag) continue;
+    const re = buildTagBlockRegex(cleanTag);
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const inner = String(m[1] || '').trim();
+      if (inner) hits.push({ tag: cleanTag, text: inner });
+    }
+  }
+  return hits;
+}
+
+function stripFencedCodeAndComments(s) {
+  return String(s || '')
+    .replace(/<style(?:\s[^>]*)?>[\s\S]*?(?:<\/style\s*>|$)/gi, '\n')
+    .replace(/<script(?:\s[^>]*)?>[\s\S]*?(?:<\/script\s*>|$)/gi, '\n')
+    .replace(/<!--[\s\S]*?-->/g, '\n')
+    .replace(/```[a-zA-Z0-9_-]*\s*[\s\S]*?```/g, '\n');
+}
+
+function isDataOrHtmlShell(inner) {
+  const raw = String(inner || '');
+  if (raw.length < 20) return false;
+  const noHtml = raw.replace(/<[^>]{1,220}>/g, '');
+  const htmlChars = raw.length - noHtml.length;
+  const trimmed = noHtml.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      JSON.parse(trimmed);
+      return true;
+    } catch {
+      // 继续走比例检查
+    }
+  }
+  const DATA_LINE_RE = /^\s*(?:[{}\[\],]+|"[a-zA-Z0-9_.\-$]+"\s*:|[a-zA-Z0-9_.\-$\u4e00-\u9fa5]{1,32}\s*[:=]\s*[^，。！？\n]{0,80}[;{},]?$|\.[a-zA-Z0-9_-]+\s*\{|@[a-z-]+\s|\/*.*\*\/)/;
+  let dataLineChars = 0;
+  for (const line of noHtml.split(/\r?\n/)) {
+    if (line.trim() && DATA_LINE_RE.test(line)) dataLineChars += line.length;
+  }
+  return (htmlChars + dataLineChars) / Math.max(1, raw.length) > 0.7;
+}
+
+function stripGenericAndDataBlocks(text, protectedTags) {
+  let out = String(text || '');
+  const tagBlockRe = /<([a-zA-Z0-9_\-\u4e00-\u9fa5]{2,48})(?:\s[^>]*)?>([\s\S]*?)<\/\1\s*>/g;
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    out = out.replace(tagBlockRe, (full, tagName, inner) => {
+      const kl = String(tagName || '').toLowerCase();
+      if (protectedTags.has(kl)) return full;
+      if (GENERIC_NOISE_ROOT_RE.test(tagName) || (inner.length >= 60 && isDataOrHtmlShell(inner))) {
+        changed = true;
+        return '\n';
+      }
+      return full;
+    });
+    if (!changed) break;
+  }
+  return out;
+}
+
+function cleanText(s) {
+  return String(s || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]{1,220}>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function messageText(m) {
+  if (!m) return '';
+  if (typeof m.content === 'string') return m.content;
+  if (typeof m.mes === 'string') return m.mes;
+  if (Array.isArray(m.content)) {
+    return m.content.map(p => (typeof p === 'string' ? p : (p?.text || ''))).join('');
+  }
+  return '';
+}
+
+const AUX_TYPES = new Set(['quiet', 'background', 'impersonate', 'summarize', 'summary', 'memory']);
+
+const AUX_TASK_RE = /(?:STRUCTURED CONTINUITY ARCHIVE TASK|\[TRANS-AM BIG SUMMARY REQUEST\]|请(?:根据|依据)[^。\n]{0,30}(?:总结|提炼|生成纪要|更新表格|填表)|总结(?:当前|本|上述|最近)(?:楼层|剧情|对话)|(?:输出|返回|生成)\s*(?:<tableEdit>|表格编辑|表格更新|JSONPatch\s*表格)|TavernDB_ACU|ACU(?:填表|总结)|(?:剧情|记忆)纪要(?:总结|整理)|SQL\s*(?:更新|变更)脚本|只输出(?:表格|<tableEdit>|纪要))/i;
+
+const BAIBAI_AUX_RE = /(?:【检查记录与最终结果输出协议】|【摘要撰写规则】|【压缩任务的事实整理与核查】|【摘要取舍：先信息，再叙述】|<\/nvwa_standalone_core>)/;
+
+/**
+ * 识别是否属于静默/后台总结/数据库（如 shujuku / ACU / 柏宝书）填表或摘要辅助工具请求。
+ * 命中后世界引擎应 100% 透明放行（不遮罩、不改楼、不注入 <ep_delta>）。
+ */
+export function isAuxiliaryToolRequest({ type = '', eventData = null, messages = null } = {}) {
+  const t = String(type || '').trim().toLowerCase();
+  if (t && AUX_TYPES.has(t)) {
+    return { isAux: true, reason: `aux:type=${t}` };
+  }
+  if (eventData?.quiet === true || eventData?.isQuiet === true) {
+    return { isAux: true, reason: 'aux:quiet' };
+  }
+  if (Array.isArray(messages) && messages.length) {
+    // 仅检查最后 2 条指令性消息（或仅 1~2 条时的系统提示），避免普通 RP 聊天里早期挂载了表格历史造成误判
+    const tail = messages.slice(-2);
+    const tailText = tail.map(messageText).join('\n');
+    const hasRpUserWrapper = /<本轮用户输入>/.test(tailText);
+    if (!hasRpUserWrapper && AUX_TASK_RE.test(tailText)) {
+      return { isAux: true, reason: 'aux:database-or-summary' };
+    }
+    const headAndTail = messages.length <= 4 ? messages : [messages[0], ...tail];
+    if(headAndTail.some(m=>/你是[“「]?千千结[”」]?的(?:剧情语义记录员|年度日期设定整理器|千事历史提取器|人物基础资料整理员|已存千事重判器|当前跟进复核器|双丝网人物状态记录员|召回|选材|时间推演)|你是一个世界动态生成器|qqj_v3_(?:recall|summary|cse)/i.test(messageText(m))))return {isAux:true,reason:'aux:memory'};
+    const htText = headAndTail.map(messageText).join('\n');
+    if (!(/<本轮用户输入>/.test(htText)) && BAIBAI_AUX_RE.test(htText)) {
+      return { isAux: true, reason: 'aux:baibai-summary' };
+    }
+  }
+  return { isAux: false, reason: '' };
+}
+
+const NON_STORY_PRESET_ID_RE = /^(?:opt_mode_(?:chat|quick|forge|recap)|mode_(?:ooc|chat|recap|forge|quick))$/i;
+const NON_STORY_PRESET_TEXT_RE = /(?:【本轮输出模式[:：]\s*(?:闲聊|轻对话|设定挖掘|剧情回顾|场外|OOC)|本轮不推进剧情|本轮不写故事|本轮不创作|模式[·・:\s]+(?:轻对话|闲聊|设定挖掘|剧情回顾|拷打|OOC))/i;
+const USER_OOC_RE = /^\s*(?:[\[(（【]\s*OOC[\s\])）】:：]?|\/ooc\b|ooc\s*[:：]|场外\s*[:：]|拷打(?:一下|AI|模式)?\s*[:：]|(?:先|本轮)?(?:别写|不写|暂停)正文|(?:停止|暂停)推进剧情)/i;
+
+function unwrapUserInput(raw) {
+  const s = String(raw || '');
+  const m = s.match(/<本轮用户输入>([\s\S]*?)<\/本轮用户输入>/);
+  if (m) return m[1].trim();
+  return s.replace(/<recall>[\s\S]*?<\/recall>/gi, '').trim();
+}
+
+/**
+ * 读取当前激活预设中的已开启条目（兼容 SillyTavern promptManager / oai_settings 结构）。
+ */
+function enabledPresetPrompts(ctx) {
+  const oai = ctx?.chatCompletionSettings || globalThis?.oai_settings || null;
+  if (!oai || !Array.isArray(oai.prompts)) return [];
+  const orderMap = new Map();
+  if (Array.isArray(oai.prompt_order)) {
+    // SillyTavern 中最后一个或默认激活字符的 prompt_order 映射
+    const activeCharId = oai.prompt_order.find(x => x?.character_id === 100001) || oai.prompt_order[oai.prompt_order.length - 1];
+    const items = activeCharId?.order || [];
+    for (const item of items) {
+      if (item?.identifier) orderMap.set(item.identifier, Boolean(item.enabled));
+    }
+  }
+  return oai.prompts.filter(p => {
+    if (!p) return false;
+    if (orderMap.has(p.identifier)) return orderMap.get(p.identifier) === true;
+    return p.enabled === true;
+  });
+}
+
+/**
+ * 三层场外 / 非正文模式侦测：
+ *   1. 手动开关（manualOoc: 'once' | 'on' | true）
+ *   2. 当前激活预设输出模式（如《绘绘绘绘绘》4 种特殊模式：闲聊/轻对话/设定挖掘/剧情回顾）
+ *   3. 本轮用户输入显式场外/拷打/OOC 指令
+ */
+export function detectNonStoryMode({ ctx = null, userInput = '', manualOoc = 'off' } = {}) {
+  if (manualOoc === 'once' || manualOoc === 'on' || manualOoc === true) {
+    return { isNonStory: true, reason: manualOoc === 'once' ? '手动场外免打扰（仅本轮）' : '手动场外免打扰（持续）' };
+  }
+
+  // 层 2：预设输出模式探测
+  const enabledPrompts = enabledPresetPrompts(ctx);
+  for (const p of enabledPrompts) {
+    const id = String(p.identifier || '');
+    const name = String(p.name || '');
+    const content = String(p.content || '');
+    if (NON_STORY_PRESET_ID_RE.test(id) || NON_STORY_PRESET_TEXT_RE.test(name) || NON_STORY_PRESET_TEXT_RE.test(content)) {
+      const label = name.replace(/^[\p{Emoji_Presentation}\s·]+/u, '').trim() || id;
+      return { isNonStory: true, reason: `预设特殊模式（${label}）` };
+    }
+  }
+
+  // 层 3：用户输入 OOC 探测
+  const cleanUser = unwrapUserInput(userInput);
+  if (cleanUser && USER_OOC_RE.test(cleanUser)) {
+    return { isNonStory: true, reason: '用户输入场外/拷打指令' };
+  }
+
+  return { isNonStory: false, reason: '' };
+}
+
+const NON_STORY_REPLY_RE = /(?:今天不走草稿本|本轮不推进剧情|转为场外回应|不过今天先不讲故事|这个档位看完要关掉|本轮不创作|不推进正文|先(?:和|跟)[^。\n]{1,16}商量一下——)/;
+
+/**
+ * 事后判断一条历史 AI 回复是否属于场外/拷打/假设讨论/剧情回顾楼层。
+ */
+export function isNonStoryReply(rawText, msgExtra = null) {
+  if (msgExtra?.world_engine_non_story === true) return true;
+  const txt = String(rawText || '');
+  if (!txt.trim()) return false;
+  const hasWhitelistStory = STORY_WHITELIST_TAGS.some(tag => {
+    const re = new RegExp(`<${escRegex(tag)}(?:\\s[^>]*)?>`, 'i');
+    return re.test(txt);
+  });
+  if (hasWhitelistStory) return false;
+  return NON_STORY_REPLY_RE.test(txt);
+}
+
+/**
+ * 判断一条历史用户消息是否属于明确的场外/拷打 AI/暂停正文输入。
+ */
+export function isNonStoryUserInput(rawText, msgExtra = null) {
+  if (msgExtra?.world_engine_non_story === true) return true;
+  const cleanUser = unwrapUserInput(rawText);
+  if (!cleanUser) return false;
+  return USER_OOC_RE.test(cleanUser);
+}
+
+/**
+ * 穿透思维链、样式壳与数据块，4 层漏斗提纯一条 AI 楼层的真实剧情摘要：
+ *  1) 可选借用酒馆 promptOnly 正则预清洗；
+ *  2) 优先抽出场景页眉、平行视角、状态快照与白名单正文标签；
+ *  3) 清理 <style>/<script>/代码块、含噪音词根通用标签与 >70% 数据/HTML 壳未知容器；
+ *  4) 清理明确黑名单标签及用户自定义排除标签。
+ */
+export function extractStoryDigest(rawText, options = {}) {
+  const original = String(rawText || '');
+  if (!original.trim()) return '';
+
+  const src = Array.isArray(options.promptOnlyRegexes) && options.promptOnlyRegexes.length
+    ? applyPromptOnlyCleanupRegexes(original, options.promptOnlyRegexes)
+    : original;
+
+  const includeParallel = options.includeParallel !== false;
+  const includeSnapshot = options.includeSnapshot !== false;
+  const extraStoryTags = Array.isArray(options.customStoryTags)
+    ? options.customStoryTags.map(t => String(t || '').trim()).filter(Boolean)
+    : [];
+  const customExcludeTags = Array.isArray(options.customExcludeTags)
+    ? options.customExcludeTags.map(t => String(t || '').trim()).filter(Boolean)
+    : [];
+  const whitelist = [...STORY_WHITELIST_TAGS, ...extraStoryTags];
+  const protectedTags = new Set([
+    ...whitelist,
+    ...PARALLEL_TAGS,
+    ...SNAPSHOT_TAGS,
+  ].map(t => t.toLowerCase()));
+
+  const sceneHits = extractTagContents(src, ['scene_card']);
+  const parallelHits = includeParallel ? extractTagContents(src, PARALLEL_TAGS) : [];
+  const memoHits = includeSnapshot ? extractTagContents(src, ['erii_memo']) : [];
+
+  // 层 3+4：剥离样式/脚本/代码块 -> 黑名单 & 自定义排除标签 -> 通用噪音词根 & 数据壳 -> 平行与快照块
+  let cleaned = stripFencedCodeAndComments(src);
+  cleaned = stripTagBlocks(cleaned, [
+    ...NOISE_BLACKLIST_TAGS,
+    ...customExcludeTags,
+    ...PARALLEL_TAGS,
+    ...SNAPSHOT_TAGS,
+  ]);
+  cleaned = stripGenericAndDataBlocks(cleaned, protectedTags);
+
+  // 层 2：白名单正文优先（优先最内层正文标签，避免 <recorder_body>/<content> 包裹 <gametxt>/<now_plot> 时重复抽取）
+  const innerWhitelist = whitelist.filter(t => t !== 'recorder_body');
+  let storyHits = extractTagContents(cleaned, innerWhitelist);
+  if (!storyHits.length && whitelist.includes('recorder_body')) {
+    storyHits = extractTagContents(cleaned, ['recorder_body']);
+  }
+  if (storyHits.length > 1) {
+    const matchedTags = [...new Set(storyHits.map(h => h.tag.toLowerCase()))];
+    // 只有当外层标签里的其它白名单标签占比 >= 50% 时才视作包装外壳丢弃；否则保留外层（如 <content><story>第一章</story>三千字正文</content>），只去掉被包裹的短小标签
+    const droppedIdx = new Set();
+    for (let i = 0; i < storyHits.length; i++) {
+      if (droppedIdx.has(i)) continue;
+      const outer = storyHits[i];
+      const outerTag = outer.tag.toLowerCase();
+      const outerLen = Math.max(1, cleanText(outer.text).length);
+      const containedIndices = [];
+      let innerSum = 0;
+      for (let j = 0; j < storyHits.length; j++) {
+        if (i === j || droppedIdx.has(j)) continue;
+        const innerTag = storyHits[j].tag.toLowerCase();
+        if (innerTag === outerTag) continue;
+        if (new RegExp(`<${escRegex(innerTag)}(?:\\s[^>]*)?>`, 'i').test(outer.text)) {
+          containedIndices.push(j);
+          innerSum += cleanText(storyHits[j].text).length;
+        }
+      }
+      if (containedIndices.length) {
+        if (innerSum >= outerLen * 0.5) {
+          droppedIdx.add(i);
+        } else {
+          for (const j of containedIndices) droppedIdx.add(j);
+        }
+      }
+    }
+    const deduped = storyHits.filter((_, idx) => !droppedIdx.has(idx));
+    if (deduped.length) storyHits = deduped;
+
+    if (storyHits.length > 1) {
+      const hasLongBody = storyHits.some(h => cleanText(h.text).length >= 120);
+      if (hasLongBody) {
+        const filtered = storyHits.filter(h => {
+          if (h.tag.toLowerCase() !== 'story') return true;
+          const t = cleanText(h.text);
+          return !(t.length < 60 && /(?:剧情|第[一二三四五六七八九十0-9]+[幕章回])/.test(t));
+        });
+        if (filtered.length) storyHits = filtered;
+      }
+    }
+  }
+  let body = '';
+  if (storyHits.length) {
+    body = storyHits
+      .map(h => {
+        let inner = stripFencedCodeAndComments(h.text);
+        inner = stripTagBlocks(inner, [...NOISE_BLACKLIST_TAGS, ...customExcludeTags]);
+        inner = stripGenericAndDataBlocks(inner, protectedTags);
+        return cleanText(inner);
+      })
+      .filter(Boolean)
+      .join(' ');
+  } else {
+    body = cleanText(cleaned);
+  }
+
+  if (!body && !parallelHits.length && !memoHits.length) return '';
+
+  const parts = [];
+  if (sceneHits.length) {
+    const sc = cleanText(sceneHits[0].text).slice(0, 90);
+    if (sc) parts.push(`[场景] ${sc}`);
+  }
+  if (body) parts.push(body);
+  if (parallelHits.length) {
+    const mw = parallelHits.map(h => cleanText(h.text)).filter(Boolean).join(' ');
+    if (mw) parts.push(`[平行视角/与此同时] ${mw.slice(0, 260)}`);
+  }
+  if (memoHits.length) {
+    const mm = cleanText(memoHits[0].text);
+    if (mm) parts.push(`[状态快照] ${mm.slice(0, 260)}`);
+  }
+  return parts.join('\n');
+}
