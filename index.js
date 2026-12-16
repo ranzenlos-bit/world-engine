@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.11.2';
+const PLUGIN_VERSION = 'v0.11.3';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -180,6 +180,8 @@ function ctxInfo() {
 /* 图谱状态存「聊天自己」的 chatMetadata：
    1) 跟着 .jsonl 走，换设备/清浏览器不丢
    2) 多个窗口同时开着也互不覆盖（不再和全服务器共享的设置打架） */
+const revisions = new WeakMap();
+const cloneGraph = data => data == null ? data : JSON.parse(JSON.stringify(data));
 const CHAT_KEY = 'world_engine_v1';
 
 function chatStore() {
@@ -207,10 +209,8 @@ function saveChatState(state, lastGraph) {
   if (!store) return false;
   store.state = state;
   if (lastGraph !== undefined) store.lastGraph = lastGraph;
-  try {
-    const ctx = ctxInfo();
-    (ctx?.saveMetadataDebounced || ctx?.saveMetadata)?.call(ctx);
-  } catch { /* ignore */ }
+  // Host metadata saves rewrite the entire chat. Only update the live metadata.
+  revisions.set(store, (revisions.get(store) || 0) + 1);
   return true;
 }
 
@@ -228,41 +228,43 @@ function setChatSummary(text) {
   const store = chatStore();
   if (!store) return false;
   store.summary = String(text || '');
-  try {
-    const ctx = ctxInfo();
-    (ctx?.saveMetadataDebounced || ctx?.saveMetadata)?.call(ctx);
-  } catch { /* ignore */ }
+  // Host metadata saves rewrite the entire chat. Only update the live metadata.
+  revisions.set(store, (revisions.get(store) || 0) + 1);
   return true;
 }
 
-/** 当前生效的图谱：优先聊天自己的，其次测试场景 */
-function activeState() {
-  return loadChatState() || settings().state || null;
-}
-
-/* ───────── 世界推进（独立任务 · 副 API）───────── */
+// Legacy global fixtures must never be used for generation or chat edits.
+let previewFixture = null;
+function activeState() { return loadChatState(); }
 
 let simRunning = false;
 let simulationEpoch = 0;
-function bindAdvance() {
-  const epoch=simulationEpoch, store=chatStore(), state=store?.state, ctx=ctxInfo();
-  const id=ctx?.chatId, meta=ctx?.chatMetadata, length=ctx?.chat?.length;
+function bindAdvance({ watchState = true } = {}) {
+  const ctx=ctxInfo(), store=chatStore(), epoch=simulationEpoch;
+  const {chatId,characterId,groupId,chatMetadata,chat}=ctx || {};
+  const state=store?.state, revision=revisions.get(store);
+  // Keep string references, not a serialized copy of large MVU attachments.
+  const rows=chat?.map(m=>[m, msgText(m), m?.swipe_id]);
   return () => {
     const now=ctxInfo();
-    return simulationEpoch===epoch && now?.chatId===id && now?.chatMetadata===meta &&
-      now?.chat?.length===length && chatStore()===store && store?.state===state &&
+    return !!store && !!rows && simulationEpoch===epoch && now?.chatId===chatId &&
+      now.characterId===characterId && now.groupId===groupId && now.chatMetadata===chatMetadata &&
+      now.chatMetadata?.[CHAT_KEY]===store && (!watchState ||
+        (store.state===state && revisions.get(store)===revision)) &&
+      now.chat?.length===rows.length && rows.every(([m,text,swipe],i)=>
+        now.chat[i]===m && msgText(m)===text && m?.swipe_id===swipe) &&
       globalThis.__WORLD_ENGINE_API__?.ready===true;
   };
 }
 
 /** 统一构造副 API 实例（面板与自动任务共用） */
-function buildProvider(coreMod, advance=false, automatic=false, slotId=null) {
+function buildProvider(coreMod, advance=false, automatic=false, slotId=null, taskValid=null) {
   const ctx = ctxInfo(), c = coreMod || core, owner=ctx?.chatMetadata?.[CHAT_KEY];
-  const valid=advance ? bindAdvance() : ()=>true;
+  const valid=taskValid || (advance ? bindAdvance() : ()=>true);
   const meter=c.createRequestMeter({
     settings, day:todayKey, save:persistSettings, automatic,
     limit:advance ? settings().simRequestLimit : 0,
-    current:()=> !advance || (valid() && chatStore()===owner && (!automatic || settings().simEnabled)),
+    current:()=> valid() && (!advance || (chatStore()===owner && (!automatic || settings().simEnabled))),
   });
   const cfg=settings();
   c.initSlots(cfg);
@@ -282,10 +284,11 @@ function buildProvider(coreMod, advance=false, automatic=false, slotId=null) {
       return await svc.sendRequest(id, prompt, maxTokens);
     },
   });
-  if (advance) {
+  if (advance || taskValid) {
     const complete=p.complete.bind(p);
     p.valid=valid;
     p.complete=async opts=>{
+      if (!valid()) throw Error("任务已失效");
       const result=await complete(opts);
       if (!valid()) {
         p.meter.run.stopped='原存档或楼层已改变，丢弃迟到结果';
@@ -316,9 +319,7 @@ function initCadence(reset=false) {
   const ctx=ctxInfo(), store=chatStore(), s=settings();
   if (!core || !store || !Array.isArray(ctx?.chat)) return;
   if (reset) delete store.cadence;
-  const before=store.cadence;
   const q=core.syncCadence(store,ctx.chat.length,s.simEveryTurns,s.cadenceEpoch);
-  if (before!==q) saveChatState(store.state,store.lastGraph);
   return q;
 }
 
@@ -366,6 +367,7 @@ async function getWorldbookDictionary(c, { force = false } = {}) {
     : '';
   const customKeys = [...new Set(['__embedded__', boundName, extraName, String(s.importBook || '').trim()].filter(Boolean))];
   const customCount = customKeys.reduce((sum, k) => sum + (Array.isArray(s.wbDictCustom?.[k]) ? s.wbDictCustom[k].length : 0), 0);
+  const currentBook=bindAdvance({watchState:false});
   const cacheKey = `${ctx?.chatId}|${ctx?.characterId ?? ''}|${char?.name || ''}|${boundName}|${extraName}|c${customCount}`;
   if (!force && wbDictCache.key === cacheKey && wbDictCache.dict) {
     return wbDictCache.dict;
@@ -424,6 +426,7 @@ async function getWorldbookDictionary(c, { force = false } = {}) {
   const dict = c.buildWorldbookDictionary
     ? c.buildWorldbookDictionary(c.cleanBooks(books), { extraEntries })
     : { entries: [], byKey: new Map(), stats: { rawEntries: 0, acceptedChars: 0, skippedNonChar: 0, fromLlmDict: 0 } };
+  if (!currentBook()) return null;
   wbDictCache = { key: cacheKey, dict, sources, books };
   return dict;
 }
@@ -459,8 +462,9 @@ async function autoActivateMentionedForChat(c, state, floor, chatOverride = null
   if (!state || !s.wbDictEnabled || !s.wbAutoActivateMentioned || !c.activateMentionedActorsFromText) {
     return { activated: [], enriched: [] };
   }
+  const valid=bindAdvance();
   const dict = await getWorldbookDictionary(c);
-  if (!dict?.entries?.length) return { activated: [], enriched: [] };
+  if (!valid() || !dict?.entries?.length) return { activated: [], enriched: [] };
   const chatList = Array.isArray(chatOverride) ? chatOverride : (ctxInfo()?.chat || []);
   const customStoryTags = parseCustomStoryTags(s);
   const customExcludeTags = parseCustomExcludeTags(s);
@@ -478,7 +482,7 @@ async function autoActivateMentionedForChat(c, state, floor, chatOverride = null
   });
   if (res.activated.length || res.enriched.length) {
     c.buildCanonical?.(state);
-    if (loadChatState()===state) saveChatState(state, chatLastGraph());
+    // The caller owns the final commit.
     c.logger?.info('worldbook', '正文提及按需激活人物', res);
   }
   return res;
@@ -516,9 +520,11 @@ async function executeWorldAdvance({ c, provider, state, chat, floor, remaining,
   const s = settings();
   if (s.simRequestLimit>0) remaining=Math.min(remaining,s.simRequestLimit);
   const worldbookDict = s.wbDictEnabled ? await getWorldbookDictionary(c) : null;
+  if(!provider.valid()) throw Error("原档已变化");
   if (s.wbDictEnabled && s.wbAutoActivateMentioned && worldbookDict) {
     await autoActivateMentionedForChat(c, state, floor, chat);
   }
+  if(!provider.valid()) throw Error("原档已变化");
   const scene = guessScenePlace(state);
   const { excludeActorIds, excludeActorNames } = buildSimExclusions(c, state, s, worldbookDict);
   const customStoryTags = parseCustomStoryTags(s);
@@ -634,6 +640,7 @@ async function maybeRunWorldAdvance(floor, store, cycle, reason='interval') {
   const s = settings();
   if (!s.simEnabled || chatStore()!==store) return;
   const state = store.state;
+  let committed=false;
   let provider, skip='', failed=false;
   const recordSkip = why => {
     skip=why;
@@ -674,10 +681,11 @@ async function maybeRunWorldAdvance(floor, store, cycle, reason='interval') {
 
     const scene = guessScenePlace(state);
     const curPlaceName = state.places?.find(p => p.id === scene)?.name || '';
+    const draft=cloneGraph(state);
     const r = await executeWorldAdvance({
-      c, provider, state, chat: ctx?.chat || [], floor, remaining, curPlaceName,
+      c, provider, state:draft, chat: ctx?.chat || [], floor, remaining, curPlaceName,
     });
-    if (store!==chatStore() || store.state!==state) return;
+    if (!provider.valid() || store!==chatStore() || store.state!==state) return;
     if (r.skipped) {
       c.logger?.info('simulate', r.skipped);
       recordSkip(r.skipped);
@@ -694,10 +702,12 @@ async function maybeRunWorldAdvance(floor, store, cycle, reason='interval') {
       try { refs?.paintStatus?.(); refs?.paintProvider?.(); refs?.paintSim?.(); } catch { /* ignore */ }
       return;
     }
+    Object.assign(state,draft);
     store.simLastTurn = floor;
     store.simLastScene = scene || '';
     setChatSummary(r.summary);
     saveChatState(state, chatLastGraph());
+    committed=true;
     const usedDepth = r.downgradedFrom ? 'standard' : (r.depth || s.simDepth);
     s.simLastResult = {
       at: stamp(), ok: true, depth: usedDepth,
@@ -733,7 +743,7 @@ async function maybeRunWorldAdvance(floor, store, cycle, reason='interval') {
     simRunning=false;
     const run=provider?.meter.run;
     const detail={reason,cycle,floor,selected:run?.selected||0,estimate:run?.estimate||0,calls:run?.calls||0,skip,failed};
-    if (chatStore()===store && (!provider || provider.valid())) {
+    if (chatStore()===store && (committed || !provider || provider.valid())) {
       store.lastCycle=detail;
       if (!skip) store.lastSimReport=s.simLastResult;
       if(store.state===state) saveChatState(state,store.lastGraph);
@@ -794,8 +804,8 @@ function ensureDeltaRegex(options = {}) {
   try {
     const es = extensionSettings();
     if (!Array.isArray(es.regex)) es.regex = [];
-    const deltaPattern = core?.DELTA_HIDE_REGEX || '/\\s*<ep_delta\\b[^>]*>[\\s\\S]*?(?:<\\/ep_delta\\s*>|$)/gi';
-    const haroPattern = core?.HARO_HIDE_REGEX || '/\\s*(?:<ta_graph_delta\\b[^>]*>[\\s\\S]*?(?:<\\/ta_graph_delta\\s*>|$)|<graph_op\\b[^>]*>[\\s\\S]*?(?:<\\/graph_op\\s*>|$))/gi';
+    const deltaPattern = core?.DELTA_HIDE_REGEX || '/\\s*<ep_delta\\b[^<>]*>(?:(?!<ep_delta\\b)[\\s\\S])*?<\\/ep_delta\\s*>/gi';
+    const haroPattern = core?.HARO_HIDE_REGEX || '/\\s*(?:<ta_graph_delta\\b[^<>]*>(?:(?!<ta_graph_delta\\b)[\\s\\S])*?<\\/ta_graph_delta\\s*>|<graph_op\\b[^<>]*>(?:(?!<graph_op\\b)[\\s\\S])*?<\\/graph_op\\s*>)/gi';
 
     // 1. 我方 <ep_delta> 隐藏正则（含旧版升级）
     const dEntry = es.regex.find(r => r?.id === DELTA_REGEX_ID);
@@ -935,7 +945,16 @@ function lastUserTextFromList(list) {
   return '';
 }
 
+// Host variants can hand us the live array or a shallow copy.
+function isolatePrompt(list) {
+  const live=ctxInfo()?.chat;
+  if (!Array.isArray(list) || list===live) return false;
+  const originals=new Set(live || []);
+  for (let i=0; i<list.length; i++) if(list[i] && originals.has(list[i])) list[i]={...list[i]};
+  return true;
+}
 async function weGenerateInterceptor(chat, contextSize, abort, type) {
+  if (!isolatePrompt(chat)) return;
   const s = settings();
   if (!s.interceptorEnabled && !s.autoGraph && !s.worldFeedInject && !s.sceneEchoInject) return;
 
@@ -1219,7 +1238,7 @@ async function runScriptModePromptStage(messages, eventData = null) {
 async function onChatCompletionPromptReady(eventData) {
   if (eventData?.dryRun === true) return;
   const messages = eventData?.chat;
-  if (!Array.isArray(messages)) return;
+  if (!isolatePrompt(messages)) return;
   const s = settings();
   if (SCRIPT_MODE) {
     try { await runScriptModePromptStage(messages, eventData); } catch (e) {
@@ -1305,7 +1324,7 @@ function extractDeltaForMessage(msg, c) {
     return { parsed: c.parseDelta(text), fromExtra: false };
   }
   const swipeKey = String(msg?.swipe_id ?? 0);
-  const stored = msg?.extra?.world_engine_deltas?.[swipeKey];
+  const stored = msg?.extra?.world_engine_copies?.[swipeKey] ? null : msg?.extra?.world_engine_deltas?.[swipeKey];
   if (typeof stored === 'string' && stored.trim()) {
     return { parsed: c.parseDelta(`<ep_delta>${stored}</ep_delta>`), fromExtra: true };
   }
@@ -1320,8 +1339,9 @@ async function onStoryReceived(messageId, type) {
   const idx=Number.isInteger(Number(messageId)) && chat[messageId] ? Number(messageId) : chat.length-1;
   const m=chat[idx];
   if (!m || m.is_user || m.is_system || m.role==='system' || m.role==='tool') return;
+  const live=bindAdvance({watchState:false});
   const c=await loadCore();
-  if (chatStore()!==store || ctxInfo()?.chat?.[idx]!==m) return;
+  if (!live() || chatStore()!==store || ctxInfo()?.chat?.[idx]!==m) return;
   const q=c.syncCadence(store,chat.length,s.simEveryTurns,s.cadenceEpoch);
   const text=msgText(m).replace(/<ep_delta\b[^>]*>[\s\S]*?(?:<\/ep_delta>|$)/gi,'').trim();
   const prev=chat[idx-1];
@@ -1340,6 +1360,7 @@ async function onStoryReceived(messageId, type) {
   try { refs?.paintSim?.(); } catch {}
   if (aux || !text || /^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text)) return;
   await onMessageReceived(idx);
+  if (!live()) return;
   if(first&&valid&&store===chatStore()&&store.state&&ctxInfo()?.chat?.[idx]===m){
     const state=store.state,l=c.life(state),prefs=c.preferences(store);
     c.noteContact(state,chat,idx,currentUserName());
@@ -1379,7 +1400,9 @@ async function onMessageReceived(messageId) {
     }
     if (!msg || msg.is_user) return;
 
+    const current=bindAdvance();
     const c = await loadCore();
+    if (!current()) return;
     const { policy } = currentBridgeContext(c);
     const text = msgText(msg);
 
@@ -1406,7 +1429,19 @@ async function onMessageReceived(messageId) {
     const hasHaroMarkup = /<(?:ta_graph_delta|graph_op)\b/i.test(text);
     const wantOwn = s.autoGraph === true;
     const wantHaro = policy.parseHaroDelta && hasHaroMarkup;
-    const existing = loadChatState();
+    const original = loadChatState();
+    const existing = cloneGraph(original);
+    // Keep the graph identity for live readers, but never expose a pending draft.
+    function commitGraph(next, report) {
+      if (original && next === existing) {
+        for (const key of Object.keys(original)) {
+          if (!Object.prototype.hasOwnProperty.call(next, key)) delete original[key];
+        }
+        Object.assign(original, next);
+        next = original;
+      }
+      return saveChatState(next, report);
+    }
 
     // 即使停用自动建图（如依赖旧存档回填/世界书激活），只要启用了世界推进也照常激活提及角色并触发后台推进
     if (!wantOwn && !wantHaro) {
@@ -1414,9 +1449,10 @@ async function onMessageReceived(messageId) {
         const simState = existing || (s.wbDictEnabled && s.wbAutoActivateMentioned ? c.emptyState() : null);
         if (simState) {
           await autoActivateMentionedForChat(c, simState, effectiveFloor);
+          if (!current()) return;
           if (existing || (simState.actors || []).length) {
             c.buildCanonical?.(simState);
-            saveChatState(simState, s.lastGraph);
+            commitGraph(simState, s.lastGraph);
           }
         }
 
@@ -1447,7 +1483,8 @@ async function onMessageReceived(messageId) {
             totalGrants: state.grants.length,
           };
           await autoActivateMentionedForChat(c, state, effectiveFloor);
-          saveChatState(state, graph);
+          if (!current()) return;
+          commitGraph(state, graph);
           s.lastGraph = graph;
           paintGraphReport();
           refs?.refresh?.();
@@ -1460,15 +1497,16 @@ async function onMessageReceived(messageId) {
       const activeSt = existing || (s.simEnabled && s.wbDictEnabled && s.wbAutoActivateMentioned ? c.emptyState() : null);
       if (activeSt) {
         await autoActivateMentionedForChat(c, activeSt, effectiveFloor);
+        if (!current()) return;
         if (existing || (activeSt.actors || []).length) {
           c.buildCanonical(activeSt);
-          saveChatState(activeSt, s.lastGraph);
+          commitGraph(activeSt, s.lastGraph);
         }
       }
       if (wantOwn) {
         const reason = text.includes('<ep_delta>') ? 'JSON 解析失败' : '本轮没有 <ep_delta> 块';
         s.lastGraph = { at: stamp(), ok: false, reason, floor: effectiveFloor };
-        saveChatState(loadChatState(), s.lastGraph);
+        commitGraph(loadChatState(), s.lastGraph);
         paintGraphReport();
         refs?.refresh?.();
       }
@@ -1480,6 +1518,7 @@ async function onMessageReceived(messageId) {
     const state = existing || c.emptyState();
     const stat = c.applyDelta(state, parsed.delta, { floor: effectiveFloor, day: state?.clock?.day ?? 0 });
     await autoActivateMentionedForChat(c, state, effectiveFloor);
+    if (!current()) return;
     c.buildCanonical(state);
 
     if (s.stripDeltaToExtra === true && !fromExtra) {
@@ -1489,12 +1528,9 @@ async function onMessageReceived(messageId) {
           msg.extra.world_engine_deltas = {};
         }
         const swipeKey = String(msg.swipe_id ?? 0);
+        // A copy must never resurrect a removed block on later edits.
         msg.extra.world_engine_deltas[swipeKey] = parsed.raw;
-        if (typeof msg.mes === 'string') msg.mes = c.stripDeltaBlocks(msg.mes);
-        if (Array.isArray(msg.swipes) && typeof msg.swipes[msg.swipe_id] === 'string') {
-          msg.swipes[msg.swipe_id] = c.stripDeltaBlocks(msg.swipes[msg.swipe_id]);
-        }
-        ctx?.saveChatConditional?.();
+        (msg.extra.world_engine_copies ||= {})[swipeKey] = true;
       } catch { /* ignore */ }
     }
 
@@ -1506,7 +1542,7 @@ async function onMessageReceived(messageId) {
       totalFacts: state.facts.length,
       totalGrants: state.grants.length,
     };
-    const saved = saveChatState(state, graph);
+    const saved = commitGraph(state, graph);
     s.lastGraph = graph;
     if (!saved) graph.errors = [...(graph.errors || []), '会话元数据不可写，图谱只留在内存'];
     paintGraphReport();
@@ -1531,7 +1567,9 @@ async function onMessagesDeleted() {
     const ctx = ctxInfo();
     const state = loadChatState();
     if (!state) return;
+    const current=bindAdvance();
     const c = await loadCore();
+    if (!current()) return;
     const chatLen = Array.isArray(ctx?.chat) ? ctx.chat.length : 0;
     const removed = c.rollbackFloor(state, chatLen, { exact: false });
     if (removed.macroChanged || removed.factsRemoved || removed.grantsRemoved || removed.actorsRemoved || removed.placesRemoved || removed.flagsRemoved) {
@@ -1551,7 +1589,9 @@ async function onMessageSwipedOrEdited(messageId) {
   try {
     const s = settings();
     const state = loadChatState();
+    const current=bindAdvance();
     const c = await loadCore();
+    if (!current() || !ctxInfo()?.chat?.[idx]) return;
     if (state) {
       const removed = c.rollbackFloor(state, idx, { exact: true });
       if (removed.macroChanged || removed.factsRemoved || removed.grantsRemoved || removed.actorsRemoved || removed.placesRemoved || removed.flagsRemoved) {
@@ -1618,7 +1658,7 @@ async function checkNotice(manual=false){
 const TEMPLATE = `
   <div class="we-panes">
     <div class="we-pane" data-tab="overview">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.11.2</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.11.3</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -1656,7 +1696,7 @@ const TEMPLATE = `
           <h4>世界脉搏</h4>
           <button type="button" class="menu_button menu_button_small we-goto-sim">查看详情 →</button>
         </div>
-        <div id="we-overview-pulse" class="we-pulse-grid"><div class="we-empty">（加载中）</div></div>
+        <div class="we-warn">存档保护已开启。图谱随酒馆下一次正常保存写入，手动操作后立即刷新或切档可能丢失未保存的图谱进度。请勿多端同时编辑同一聊天。</div>\n        <div id="we-overview-pulse" class="we-pulse-grid"><div class="we-empty">（加载中）</div></div>
       </div>
       <div class="we-card">
         <h4>运行状态</h4>
@@ -1741,7 +1781,7 @@ const TEMPLATE = `
       <div class="we-card">
         <h4>自动建图</h4>
         ${sw('we-autograph', '每轮追加建图规则', '在正文结尾附带 <ep_delta> 记录新事实，不额外发请求')}
-        ${sw('we-strip-extra', '把建图块移入消息元数据', '解析后从正文移除 <ep_delta>，避免数据库填表误读')}
+        ${sw('we-strip-extra', '备份建图块至消息元数据', '保留聊天原文，仅在显示和发送副本中隐藏建图块')}
       </div>
       <div class="we-card">
         <div class="we-card-head">
@@ -1859,7 +1899,7 @@ const TEMPLATE = `
               <button type="button" id="we-bf-reset" class="menu_button">重置进度</button>
             </div>
             <div id="we-bf-prog" style="display:none"></div>
-            <div id="we-bf-out" class="we-box"><div class="we-empty">（适合中途开启本插件的老存档；自动跳过已建图楼层，逐批落盘可随时停止/续跑）</div></div>
+            <div id="we-bf-out" class="we-box"><div class="we-empty">（适合中途开启本插件的老存档；自动跳过已建图楼层，逐批更新图谱，随酒馆下一次正常保存。立即刷新或切档可能丢失本轮进度）</div></div>
           </div>
         </details>
       </div>
@@ -2402,7 +2442,7 @@ async function buildPanel() {
   let editingAvatarActorId = null;
   let pendingDeleteActorId = null;
   let editingIdentityActorId = null;
-  let backfillStopFlag = false;
+  let backfillStopFlag = false, backfillRunning = false;
 
   const paintIgnoredActors = () => {
     const st = activeState();
@@ -2993,7 +3033,10 @@ async function buildPanel() {
       $root.find('#we-bf-out').text('没有打开的聊天，无法执行旧存档回填。');
       return;
     }
-    const prov = buildProvider(c);
+    if (backfillRunning || !ctx2.chat.length) return;
+    let current=bindAdvance();
+    const valid=()=>!backfillStopFlag && current();
+    const prov = buildProvider(c,false,false,null,valid);
     if (!prov.isConfigured()) {
       $root.find('#we-bf-out').text('副 API 未配置：请先前往「副 API」页配置接口后再运行（绝不改用主线）。');
       return;
@@ -3004,7 +3047,7 @@ async function buildPanel() {
       return;
     }
 
-    let st = loadChatState() || c.emptyState();
+    const st = cloneGraph(loadChatState()) || c.emptyState();
     const maxBatches = parseInt($root.find('#we-bf-max-batches').val(), 10) || c.BACKFILL_DEFAULT_MAX_BATCHES;
     const $runBtn = $root.find('#we-bf-run');
     const $stopBtn = $root.find('#we-bf-stop');
@@ -3012,6 +3055,7 @@ async function buildPanel() {
     const $out = $root.find('#we-bf-out');
 
     backfillStopFlag = false;
+    backfillRunning = true;
     $runBtn.prop('disabled', true).text('回填中…');
     $stopBtn.show().prop('disabled', false).text('停止');
     $prog.show().html(renderQuotaBarHtml(0, plan.plannedBatches, '回填进度'));
@@ -3023,25 +3067,27 @@ async function buildPanel() {
         state: st,
         plan,
         maxBatches,
-        shouldStop: () => backfillStopFlag,
+        shouldStop: () => !valid(),
         onBatch: async ({ index, total, state: curSt }) => {
-          saveChatState(curSt, chatLastGraph());
+          if (!valid()) return;
+          saveChatState(cloneGraph(curSt), chatLastGraph());
+          current=bindAdvance();
           $prog.html(renderQuotaBarHtml(index + 1, total, '回填进度'));
-          $out.text(`已落盘第 ${index + 1}/${total} 批 · 当前图谱：角色 ${curSt.actors.length} / 事实 ${curSt.facts.length}`);
+          $out.text(`已更新第 ${index + 1}/${total} 批 · 当前图谱：角色 ${curSt.actors.length} / 事实 ${curSt.facts.length}`);
         },
       });
 
-      saveChatState(st, chatLastGraph());
-      fillSpeakers(st);
+      if (!valid()) { $out.text("回填已停止。未提交过期结果，已完成批次随酒馆下次正常保存。"); return; }
+      fillSpeakers(loadChatState());
       paintStatus();
       paintProvider();
       refs.paintArcs();
       paintBrowser();
 
       const summary = [
-        res.stopped ? `⏹️ 已停止（已完成 ${res.executedBatches} 批并落盘）` : `✅ 本轮回填完成（共调用副 API ${res.callsUsed} 次）`,
+        res.stopped ? `⏹️ 已停止（已完成 ${res.executedBatches} 批）` : `✅ 本轮回填结束，随酒馆下次正常保存（共调用副 API ${res.callsUsed} 次）`,
         `新增：事实 +${res.factsAdded} ｜ 角色 +${res.actorsAdded} ｜ 地点 +${res.placesAdded} ｜ 关系 +${res.flagsAdded}`,
-        res.remainingBatches > 0 ? `剩余待补 ${res.remainingBatches} 批（可再次点「开始 / 继续回填」断点续跑）` : '当前范围已全部覆盖',
+        res.remainingBatches > 0 ? `剩余待补 ${res.remainingBatches} 批（可再次点「开始 / 继续回填」断点续跑）` : '本轮计划已执行，请检查失败数',
         res.failures.length ? `失败 ${res.failures.length} 批（${res.failures[0].error}）` : '',
       ].filter(Boolean).join('\n');
       $out.text(summary);
@@ -3050,6 +3096,7 @@ async function buildPanel() {
       $out.text(`回填失败：${err?.message || err}`);
       if (log) log.error('backfill', '旧存档回填异常', { error: err?.message || String(err) });
     } finally {
+      backfillRunning = false;
       $runBtn.prop('disabled', false).text('开始 / 继续回填');
       $stopBtn.hide();
     }
@@ -3080,7 +3127,9 @@ async function buildPanel() {
     const actor = st?.actors?.find(a => a.id === editingAvatarActorId);
     if (!file || !actor) return;
     try {
+      const current=bindAdvance();
       const dataUrl = await avatarUi.compressAvatarFile(file, 192);
+      if (!current()) return;
       saveActorCustomAvatar(actor, dataUrl);
       if (typeof toastr !== 'undefined') toastr.success(`已上传并压缩「${actor.name}」的头像`);
     } catch (err) {
@@ -3157,17 +3206,20 @@ async function buildPanel() {
     const $statsOut = $root.find('#we-graph-out');
     try {
       $statsOut.text('载入中…');
-      s.state = await loadFixture();
-      persistSettings();
-      fillSpeakers(activeState());
+      const valid=bindAdvance({watchState:false});
+      const sample=await loadFixture();
+      if (!valid()) return;
+      previewFixture=sample;
+      fillSpeakers(sample);
       paintStatus();
       refs.paintArcs();
       paintBrowser();
-      $statsOut.text(`已载入测试场景：${s.state.actors.length} 角色 / ${s.state.facts.length} 事实 / ${s.state.grants.length} 认知边`);
+      $statsOut.text(`已载入测试场景（仅隔离预览，切档退出）：${sample.actors.length} 角色 / ${sample.facts.length} 事实 / ${sample.grants.length} 认知边`);
     } catch (e) { $statsOut.text(`载入失败：${e.message}`); }
   });
 
   $root.find('#we-clear').on('click', () => {
+    previewFixture=null;
     s.state = null; s.speaker = ''; s.lastReport = null; s.lastGraph = null;
     simulationEpoch++;
     const cleared=chatStore();
@@ -3317,7 +3369,7 @@ async function buildPanel() {
       ['主线模型（正文）', mainModel],
       ['运行方式', SCRIPT_MODE ? '酒馆助手脚本版（聊天补全 API；近楼不在场改写不可用）' : '酒馆扩展版（完整功能）'],
       ['副 API（插件）', `${provDesc}（调用 ${s.providerStats?.calls || 0}｜成功 ${s.providerStats?.ok || 0}｜失败 ${s.providerStats?.fail || 0}）`],
-      ['建图与隔离', bridge.policy.yieldDeltaRule ? '哈罗协作：兼读 <ta_graph_delta> · 零额外调用' : (s.autoGraph ? (s.stripDeltaToExtra ? '自动建图开 · 移入元数据' : '自动建图开 · 零额外调用') : '自动建图关')],
+      ['建图与隔离', bridge.policy.yieldDeltaRule ? '哈罗协作：兼读 <ta_graph_delta> · 零额外调用' : (s.autoGraph ? (s.stripDeltaToExtra ? '自动建图开 · 保留原文' : '自动建图开 · 零额外调用') : '自动建图关')],
       ['生态桥接', bridgeDesc],
       ['图谱来源', loadChatState() ? `当前聊天（角色 ${st?.actors?.length || 0} / 地点 ${st?.places?.length || 0} / 事实 ${st?.facts?.length || 0}）` : (st ? '测试场景' : '空')],
       ['世界推进', `${s.simEnabled ? '开启' : '关闭'} · 今日 ${used}/${s.simDailyLimit} · 动态注入 ${s.worldFeedInject ? '开' : '关'}`],
@@ -3746,7 +3798,9 @@ async function buildPanel() {
 
   $root.find('#we-book-preview').on('click', async () => {
     try {
+      const current=bindAdvance();
       const data = await loadBookData(String($book.val() || ''));
+      if (!current()) return;
       const det = core.detectSchema(data);
       const schema = currentSchema(det);
       const ns = (det.namespaces || []).slice(0, 6).map(x => `${x.tag}×${x.count}`).join('\n    ');
@@ -3796,7 +3850,9 @@ async function buildPanel() {
     try {
       const ctx2 = ctxInfo();
       if (!ctx2?.chatMetadata) { $bookOut.text('没有打开的聊天：世界书要导入到具体聊天里。'); return; }
+      const current=bindAdvance();
       const data = await loadBookData(String($book.val() || ''));
+      if (!current()) return;
       const det = core.detectSchema(data);
       const schema = currentSchema(det);
       const state = loadChatState() || core.emptyState();
@@ -3888,7 +3944,9 @@ async function buildPanel() {
 
   $fillBtn.on('click', async () => {
     if (fillRunning) return;
-    const prov = makeProvider();
+    const owner=bindAdvance();
+    const valid=()=>owner() && !fillStopRequested && String($book.val() || "")===bookName;
+    const prov = buildProvider(core,false,false,editing,valid);
     if (!prov.isConfigured()) { $fillOut.text('副 API 未配置：智能补漏需要先配置副 API（不会改用主线）。'); return; }
 
     const today = todayKey();
@@ -3907,8 +3965,10 @@ async function buildPanel() {
 
     try {
       const data = await loadBookData(bookName);
+      if (!valid()) return;
       const state = loadChatState() || core.emptyState();
       const dict = await getWorldbookDictionary(c, { force: true });
+      if (!valid()) return;
       const cache = s.fillCache[bookName] || (s.fillCache[bookName] = {});
       const selectedMaxBatches = Number($fillMaxBatches.val()) || 3;
       const sel = core.selectFillCandidates(data, state, cache, {
@@ -3936,8 +3996,9 @@ async function buildPanel() {
         cache,
         batchSize: core.FILL_BATCH_SIZE,
         maxBatches: effectiveMaxBatches,
-        shouldStop: () => fillStopRequested || core.budgetLeft(s.simDailyCount, s.simDailyLimit) <= 0,
+        shouldStop: () => !valid() || core.budgetLeft(s.simDailyCount, s.simDailyLimit) <= 0,
         onBatch: p => {
+          if (!valid()) return;
           for (const key of p.batchSucceededKeys || []) cache[key] = true;
           const prevCustom = Array.isArray(s.wbDictCustom[bookName]) ? s.wbDictCustom[bookName] : [];
           const dictStat = core.applyFillToDictionary
@@ -4414,8 +4475,9 @@ async function buildPanel() {
     const scene = guessScenePlace(state);
     const curPlaceName = state.places?.find(p => p.id === scene)?.name || '';
     try {
+      const draft=cloneGraph(state);
       const r = await executeWorldAdvance({
-        c, provider, state, chat: ctx2?.chat || [], floor, remaining, curPlaceName,
+        c, provider, state:draft, chat: ctx2?.chat || [], floor, remaining, curPlaceName,
         onProgress: msg => { $simOut.text(String(msg || '推演中…')); },
       });
       if (!provider.valid() || chatStore()!==store) return;
@@ -4425,6 +4487,7 @@ async function buildPanel() {
       }
       const callsUsed = provider.meter.run.calls;
       if (r.ok) {
+        Object.assign(state,draft);
         store.simLastTurn = floor;
         store.simLastScene = scene || '';
         setChatSummary(r.summary); saveChatState(state, chatLastGraph());
@@ -4444,6 +4507,7 @@ async function buildPanel() {
           summary: r.summary, elapsedMs: r.elapsedMs, model: r.model,
           applied: r.applied, candidates: r.candidateNames || [], reasons: 'manual',
         };
+        store.lastSimReport=s.simLastResult;
       } else {
         s.simLastResult = { at: stamp(), ok: false, error: r.error, callsUsed };
       }
@@ -4561,7 +4625,7 @@ async function buildPanel() {
     if (simRunning) { $macroOut.text('已有推进任务运行中，请稍候…'); return; }
     const provider = buildProvider(c,true);
     if (!provider.isConfigured()) { $macroOut.text('副 API 未配置：宏观事件引擎需要副 API。'); return; }
-    const st = loadChatState();
+    const st = cloneGraph(loadChatState());
     if (!st) { $macroOut.text('当前聊天还没有图谱。'); return; }
     const today = todayKey();
     if (s.simDailyDate !== today) { s.simDailyDate = today; s.simDailyCount = 0; }
@@ -4826,7 +4890,9 @@ async function buildPanel() {
       let snap = ctx2.chatMetadata[c.HARO_BACKUP_KEY] || null;
       let srcName = 'chatMetadata 后端快照';
       if (!snap && ctx2.chatId && c.readHaroIndexedDbSnapshot) {
-        snap = await c.readHaroIndexedDbSnapshot(ctx2.chatId, { uid: ctx2.chatMetadata.epistemic_graph_uid || null });
+        const current=bindAdvance();
+      snap = await c.readHaroIndexedDbSnapshot(ctx2.chatId, { uid: ctx2.chatMetadata.epistemic_graph_uid || null });
+      if (!current()) return;
         srcName = '浏览器本地 IndexedDB';
       }
       if (!snap) {
@@ -4855,7 +4921,9 @@ async function buildPanel() {
     const ctx2 = ctxInfo();
     if (!ctx2?.chatMetadata) { $bridgeOut.text('没有打开的聊天：请先进入具体聊天再导入。'); return; }
     try {
+      const current=bindAdvance();
       const text = await file.text();
+      if (!current()) return;
       const st = loadChatState() || c.emptyState();
       const res = c.mergeHaroSnapshotIntoState(st, text);
       if (!res.ok) { $bridgeOut.text('导入失败：' + (res.error || '文件格式不匹配')); return; }
@@ -4921,7 +4989,7 @@ async function buildPanel() {
 
   $root.find('#we-preview').on('click', async () => {
     try {
-      const st = activeState();
+      const st = previewFixture || activeState();
       if (!st) { $previewOut.html('<div class="we-warn">请先载入测试场景或建立图谱。</div>'); return; }
       const c = await loadCore();
       const actorId = String($speaker.val() || s.speaker || '');
@@ -4968,12 +5036,15 @@ function installHooks() {
       simulationEpoch++;
       lastTurnWasNonStory=false;
       const current=settings();
+      previewFixture=null;
       current.simLastResult=chatStore()?.lastSimReport||null;current.simLastSkip=null;
       current.lastGraph=chatStore()?.lastGraph||null;
       initCadence();
       wbDictCache = { key: '', dict: null, sources: [] };
       try {
+        const currentChat=bindAdvance();
         const c = await loadCore();
+        if (!currentChat()) return;
         const ctx2 = ctxInfo();
         const { env, policy } = currentBridgeContext(c);
         if (policy.coopActive && ctx2?.chatMetadata && !loadChatState() && env.hasBackup) {

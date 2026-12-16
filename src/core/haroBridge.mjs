@@ -18,8 +18,8 @@ export const HARO_PROMPT_TAGS = Object.freeze([
 ]);
 
 // 配套显示层隐藏正则（覆盖原版与本插件建图标签，含带属性与未闭合流式截断）
-export const DELTA_HIDE_REGEX = '/\\s*<ep_delta\\b[^>]*>[\\s\\S]*?(?:<\\/ep_delta\\s*>|$)/gi';
-export const HARO_HIDE_REGEX = '/\\s*(?:<ta_graph_delta\\b[^>]*>[\\s\\S]*?(?:<\\/ta_graph_delta\\s*>|$)|<graph_op\\b[^>]*>[\\s\\S]*?(?:<\\/graph_op\\s*>|$))/gi';
+export const DELTA_HIDE_REGEX = '/\\s*<ep_delta\\b[^<>]*>(?:(?!<ep_delta\\b)[\\s\\S])*?<\\/ep_delta\\s*>/gi';
+export const HARO_HIDE_REGEX = '/\\s*(?:<ta_graph_delta\\b[^<>]*>(?:(?!<ta_graph_delta\\b)[\\s\\S])*?<\\/ta_graph_delta\\s*>|<graph_op\\b[^<>]*>(?:(?!<graph_op\\b)[\\s\\S])*?<\\/graph_op\\s*>)/gi';
 export const HARO_REGEX_ID = 'world-engine-haro-hide';
 
 const SOURCE_TYPES = new Set(['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE']);

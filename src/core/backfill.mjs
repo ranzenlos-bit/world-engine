@@ -319,7 +319,7 @@ function recordBatchDone(state, batch) {
 }
 
 /**
- * 串行执行旧存档回填（单批失败不阻断，支持单次批次上限、随时停止、每批立即落盘）。
+ * 串行执行旧存档回填（单批失败不阻断，支持单次批次上限、随时停止、每批提交到当前会话）。
  */
 export async function runBackfill(options = {}) {
   const {
@@ -367,6 +367,7 @@ export async function runBackfill(options = {}) {
         maxTokens: BACKFILL_MAX_TOKENS,
         purpose: 'history-backfill',
       });
+      if (shouldStop?.()) { stopped=true; break; }
       const parsed = parseBackfillReply(res?.text);
       if (!parsed?.delta) {
         failures.push({ batch: bi, error: '未解析到有效 <ep_delta> JSON' });
