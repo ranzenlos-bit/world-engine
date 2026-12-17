@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.11.3';
+const PLUGIN_VERSION = 'v0.11.4';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -239,20 +239,43 @@ function activeState() { return loadChatState(); }
 
 let simRunning = false;
 let simulationEpoch = 0;
-function bindAdvance({ watchState = true } = {}) {
+// Only a prior, data-identical row may be reconstructed during local receipt.
+// Never use this exception for the current reply, backfill, API or paid commits.
+function sameHistoryRow(a,b,depth=0) {
+  if (Object.is(a,b)) return true;
+  if (!a || !b || typeof a!=='object' || typeof b!=='object' || depth>24) return false;
+  const proto=Object.getPrototypeOf(a);
+  if (proto!==Object.getPrototypeOf(b) || ![null,Object.prototype,Array.prototype].includes(proto)) return false;
+  const keys=Reflect.ownKeys(a);
+  return keys.length===Reflect.ownKeys(b).length && keys.every(k=>{
+    const x=Object.getOwnPropertyDescriptor(a,k), y=Object.getOwnPropertyDescriptor(b,k);
+    return y && 'value' in x && 'value' in y && sameHistoryRow(x.value,y.value,depth+1);
+  });
+}
+function bindAdvance({ watchState = true, receiptFloor = -1, initialFloor = -1 } = {}) {
   const ctx=ctxInfo(), store=chatStore(), epoch=simulationEpoch;
   const {chatId,characterId,groupId,chatMetadata,chat}=ctx || {};
   const state=store?.state, revision=revisions.get(store);
   // Keep string references, not a serialized copy of large MVU attachments.
-  const rows=chat?.map(m=>[m, msgText(m), m?.swipe_id]);
+  // ST saveReply emits MESSAGE_RECEIVED before it creates swipe 0 for a new
+  // non-streaming message. Only an automatic run on that exact row may see
+  // this one-time initialization. Real edits and swipes also advance epoch.
+  const last=chat?.[initialFloor];
+  const pendingFirst=last && initialFloor===chat.length-1 && last.swipe_id===undefined &&
+    last.swipes===undefined && last.swipe_info===undefined;
+  const rows=chat?.map(m=>[m, msgText(m), m?.swipe_id, m?.is_user, m?.is_system, m?.role, m?.name]);
   return () => {
     const now=ctxInfo();
     return !!store && !!rows && simulationEpoch===epoch && now?.chatId===chatId &&
       now.characterId===characterId && now.groupId===groupId && now.chatMetadata===chatMetadata &&
       now.chatMetadata?.[CHAT_KEY]===store && (!watchState ||
         (store.state===state && revisions.get(store)===revision)) &&
-      now.chat?.length===rows.length && rows.every(([m,text,swipe],i)=>
-        now.chat[i]===m && msgText(m)===text && m?.swipe_id===swipe) &&
+      now.chat?.length===rows.length && rows.every(([m,text,swipe,user,system,role,name],i)=>
+        m?.is_user===user && m?.is_system===system && m?.role===role && m?.name===name &&
+        msgText(m)===text && (now.chat[i]===m || (i<receiptFloor && sameHistoryRow(m,now.chat[i]))) &&
+        (m?.swipe_id===swipe || (pendingFirst && i===initialFloor && m===last && m.swipe_id===0 &&
+          Array.isArray(m.swipes) && m.swipes.length===1 && m.swipes[0]===text &&
+          Array.isArray(m.swipe_info) && m.swipe_info.length===1 && m.swipe_info[0]!=null))) &&
       globalThis.__WORLD_ENGINE_API__?.ready===true;
   };
 }
@@ -665,7 +688,7 @@ async function maybeRunWorldAdvance(floor, store, cycle, reason='interval') {
       recordSkip('当前楼层属于场外/特殊模式（自动跳过）');
       return;
     }
-    provider = buildProvider(c,true,true);
+    provider = buildProvider(c,true,true,null,bindAdvance({initialFloor:floor}));
     if (!provider.isConfigured()) {
       c.logger?.warn('simulate', '副 API 未配置，世界推进已跳过');
       recordSkip('副 API 尚未配置完成（请到「副 API」页填写端点或选配置档并保存）');
@@ -1333,34 +1356,51 @@ function extractDeltaForMessage(msg, c) {
 
 // Only the host's final MESSAGE_RECEIVED can advance the cursor. Editing and
 // swipe events may rebuild the graph but never spend a new turn.
+const receiptReports=new WeakMap();
+function noteReceipt(store,idx,reason){
+  receiptReports.set(store,'最近回复 #'+idx+' · '+reason);
+  try { refs?.paintSim?.(); } catch {}
+}
 async function onStoryReceived(messageId, type) {
   const ctx=ctxInfo(), chat=ctx?.chat, store=chatStore(), s=settings();
   if (!Array.isArray(chat) || !store) return;
   const idx=Number.isInteger(Number(messageId)) && chat[messageId] ? Number(messageId) : chat.length-1;
   const m=chat[idx];
   if (!m || m.is_user || m.is_system || m.role==='system' || m.role==='tool') return;
-  const live=bindAdvance({watchState:false});
+  const live=bindAdvance({watchState:false,receiptFloor:idx});
   const c=await loadCore();
-  if (!live() || chatStore()!==store || ctxInfo()?.chat?.[idx]!==m) return;
-  const q=c.syncCadence(store,chat.length,s.simEveryTurns,s.cadenceEpoch);
-  const text=msgText(m).replace(/<ep_delta\b[^>]*>[\s\S]*?(?:<\/ep_delta>|$)/gi,'').trim();
+  if (!live() || chatStore()!==store || ctxInfo()?.chat?.[idx]!==m) {
+    if(chatStore()===store) noteReceipt(store,idx,'未计轮：聊天或回复版本已变化');
+    return;
+  }
+  // Lazy initialization must exclude the just-arrived reply from the old history.
+  const q=c.syncCadence(store,!store.cadence && idx===chat.length-1 ? idx : chat.length,s.simEveryTurns,s.cadenceEpoch);
+  const text=c.receiptText(msgText(m));
   const prev=chat[idx-1];
   const kind=typeof type==='string'?type:type?.type;
   const aux=c.isAuxiliaryToolRequest({type:kind,eventData:type}).isAux;
-  const valid=s.simEnabled && text && !lastTurnWasNonStory && !aux &&
-    !['first_message','swipe','regenerate','continue','quiet','impersonate'].includes(kind) &&
-    !/^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text) && !m.extra?.world_engine_non_story && !c.isNonStoryReply(text,m.extra) &&
-    !(prev?.is_user && c.isNonStoryUserInput(msgText(prev),prev.extra)) &&
-    !/^<(?:tableEdit|UpdateVariable|ep_delta|ta_graph_delta)\b[^>]*>[\s\S]*<\/[^>]+>\s*$/i.test(text);
+  const offstage=lastTurnWasNonStory || m.extra?.world_engine_non_story || c.isNonStoryReply(text,m.extra) ||
+    (prev?.is_user && c.isNonStoryUserInput(msgText(prev),prev.extra));
+  const skip = !s.simEnabled ? '自动推进已关闭'
+    : !text ? '未找到正文（空回复、草稿或仅建图）'
+    : aux ? '辅助请求'
+    : ['first_message','swipe','regenerate','continue','quiet','impersonate'].includes(kind) ? '开场、续写或重新生成'
+    : offstage ? '场外或特殊模式'
+    : /^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text) || c.isDataOnlyReply(text) ? '仅数据或世界事件'
+    : idx===0 ? '开场楼层' : idx<=q.through ? '重复楼层' : '';
+  const valid=!skip;
   const first=idx>q.through;
   const elapsed=msgText(m).match(/<ep_delta[^>]*>[\s\S]*?"(?:t|time)"\s*:\s*"([^"]+)"/)?.[1]||'';
   const due=c.countReply(q,idx,valid);
   const cycle=q.cycle;
+  noteReceipt(store,idx,skip ? '未计轮：'+skip : due ? '已计轮，达到周期' : '已计轮');
   saveChatState(store.state,store.lastGraph);
-  try { refs?.paintSim?.(); } catch {}
   if (aux || !text || /^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text)) return;
-  await onMessageReceived(idx);
-  if (!live()) return;
+  await onMessageReceived(idx,{receiptFloor:idx,offstage});
+  if (!live()) {
+    if(due && chatStore()===store) noteReceipt(store,idx,'已计轮，聊天变化，未启动推进');
+    return;
+  }
   if(first&&valid&&store===chatStore()&&store.state&&ctxInfo()?.chat?.[idx]===m){
     const state=store.state,l=c.life(state),prefs=c.preferences(store);
     c.noteContact(state,chat,idx,currentUserName());
@@ -1373,12 +1413,12 @@ async function onStoryReceived(messageId, type) {
     }
     saveChatState(state,store.lastGraph);
   }
-  if (due && store===chatStore() && q===store.cadence && ctxInfo()?.chat?.[idx]===m) {
+  if (due && store===chatStore() && q===store.cadence && q.cycle===cycle && q.through===idx && ctxInfo()?.chat?.[idx]===m) {
     void maybeRunWorldAdvance(idx,store,cycle);
   }
 }
 
-async function onMessageReceived(messageId) {
+async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) {
   const s = settings();
 
   try {
@@ -1400,14 +1440,16 @@ async function onMessageReceived(messageId) {
     }
     if (!msg || msg.is_user) return;
 
-    const current=bindAdvance();
+    const receiving=bindAdvance({receiptFloor});
     const c = await loadCore();
-    if (!current()) return;
+    if (!receiving()) return;
+    // Bind afresh to the live array. All asynchronous graph writes stay strict.
+    const current=bindAdvance();
     const { policy } = currentBridgeContext(c);
     const text = msgText(msg);
 
     // 场外/特殊模式楼层标记与安全跳过（配对标记上一条用户拷打输入 + 当前 AI 回复，防止下轮误读）
-    const nonStory = lastTurnWasNonStory || Boolean(c.isNonStoryReply?.(text, msg.extra));
+    const nonStory = offstage || lastTurnWasNonStory || Boolean(c.isNonStoryReply?.(text, msg.extra));
     lastTurnWasNonStory = false;
     if (nonStory) {
       try {
@@ -1658,7 +1700,7 @@ async function checkNotice(manual=false){
 const TEMPLATE = `
   <div class="we-panes">
     <div class="we-pane" data-tab="overview">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.11.3</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.11.4</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -4299,6 +4341,7 @@ async function buildPanel() {
     const usage=t=> '输入 '+(t?.input||0)+' · 输出 '+(t?.output||0)+' · 总计 '+(t?.total||0)+(t?.unknown?'（含估算）':'');
     $root.find('#we-cadence').text([
       s.simEnabled && q ? c.cadenceLabel(q) : s.simEnabled?'等待聊天加载':'自动推进已关闭',
+      receiptReports.get(chatStore()),
       '今日 Token '+usage(s.tokenDay?.date===todayKey()?s.tokenDay:null),
       '累计 Token '+usage(s.providerStats),
       last ? '周期 '+last.cycle+' · 选角 '+last.selected+' · 预计请求 '+last.estimate+' · 实发 '+last.calls+' '+(last.skip||(last.failed?'失败，已停止':'')) : '',

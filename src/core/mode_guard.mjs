@@ -225,8 +225,44 @@ const NON_STORY_PRESET_ID_RE = /^(?:opt_mode_(?:chat|quick|forge|recap)|mode_(?:
 const NON_STORY_PRESET_TEXT_RE = /(?:【本轮输出模式[:：]\s*(?:闲聊|轻对话|设定挖掘|剧情回顾|场外|OOC)|本轮不推进剧情|本轮不写故事|本轮不创作|模式[·・:\s]+(?:轻对话|闲聊|设定挖掘|剧情回顾|拷打|OOC))/i;
 const USER_OOC_RE = /^\s*(?:[\[(（【]\s*OOC[\s\])）】:：]?|\/ooc\b|ooc\s*[:：]|场外\s*[:：]|拷打(?:一下|AI|模式)?\s*[:：]|(?:先|本轮)?(?:别写|不写|暂停)正文|(?:停止|暂停)推进剧情)/i;
 
+// Remove complete auxiliary blocks before testing for a real story. An
+// unclosed or nested block must not promote embedded examples to dialogue.
+// Drafts sometimes mention an opening data tag without its closing tag.
+export function receiptText(raw) {
+  const visible=stripTagBlocks(stripFencedCodeAndComments(raw),[
+    'draft','erii_draft','think','thinking','thought','acg_think','recorder_thinking','gm_chain','analysis',
+  ]);
+  return stripTagBlocks(visible,['ep_delta']).trim();
+}
+
+export function isDataOnlyReply(text) {
+  const token=/<(\/?)(tableEdit|UpdateVariable|ep_delta|ta_graph_delta|graph_op|JSONPatch)(?:\s[^>]*)?>/gi;
+  const stack=[];
+  let outside='',end=0;
+  for(const m of text.matchAll(token)){
+    const key=m[2].toLowerCase();
+    if(!stack.length) outside+=text.slice(end,m.index);
+    if(!m[1]) stack.push(key);
+    else if(stack.at(-1)===key) stack.pop();
+    end=m.index+m[0].length;
+  }
+  if(!end) return !cleanText(text);
+  if(!stack.length) outside+=text.slice(end);
+  const visible=stripTagBlocks(stripFencedCodeAndComments(outside),[
+    ...NOISE_BLACKLIST_TAGS, ...SNAPSHOT_TAGS, 'WorldEvent',
+  ]);
+  return !cleanText(visible);
+}
+
 function unwrapUserInput(raw) {
   const s = String(raw || '');
+  const wrapped=s.match(/<Current round input>([\s\S]*?)<\/Current round input>/i);
+  if(wrapped) {
+    // Only drop the template's leading warning lines, never the user's later text.
+    const lines=wrapped[1].trim().split(/\r?\n/);
+    const first=lines.findIndex(line=>line.trim() && !/^\s*[（(]⚠[^\n]*[）)]\s*$/u.test(line));
+    return first<0 ? '' : lines.slice(first).join('\n').trim();
+  }
   const m = s.match(/<本轮用户输入>([\s\S]*?)<\/本轮用户输入>/);
   if (m) return m[1].trim();
   return s.replace(/<recall>[\s\S]*?<\/recall>/gi, '').trim();
@@ -338,11 +374,14 @@ export function extractStoryDigest(rawText, options = {}) {
     : [];
   const whitelist = [...STORY_WHITELIST_TAGS, ...extraStoryTags];
   const protectedTags = new Set([
+    'recorder_output',
     ...whitelist,
     ...PARALLEL_TAGS,
     ...SNAPSHOT_TAGS,
   ].map(t => t.toLowerCase()));
 
+  // Visual markup can outweigh the text in a tagged narrative.
+  // Apply data and custom exclusions before removing any layout tags.
   const sceneHits = extractTagContents(src, ['scene_card']);
   const parallelHits = includeParallel ? extractTagContents(src, PARALLEL_TAGS) : [];
   const memoHits = includeSnapshot ? extractTagContents(src, ['erii_memo']) : [];
@@ -355,6 +394,8 @@ export function extractStoryDigest(rawText, options = {}) {
     ...PARALLEL_TAGS,
     ...SNAPSHOT_TAGS,
   ]);
+  const hasStoryTag = whitelist.some(t=>new RegExp('<'+escRegex(t)+'(?:\\s[^>]*)?>','i').test(cleaned));
+  if (hasStoryTag) cleaned = cleaned.replace(/<\/?(?:span|div|font|p|article|section|strong|em|b|i|br)(?:\s[^>]*)?\/?>/gi,' ');
   cleaned = stripGenericAndDataBlocks(cleaned, protectedTags);
 
   // 层 2：白名单正文优先（优先最内层正文标签，避免 <recorder_body>/<content> 包裹 <gametxt>/<now_plot> 时重复抽取）
