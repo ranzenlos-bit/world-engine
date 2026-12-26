@@ -7,7 +7,7 @@ import { isPseudoActorName, isActorIgnored } from './delta.mjs';
 
 export const BAIBAI_BRIEFING_START = '〔记忆系统私密简报｜仅你可见〕';
 export const BAIBAI_BRIEFING_END = '〔私密简报结束〕';
-export const BAIBAI_SECTION_RE = /\[(历史剧情摘要|当前状态)\]/;
+export const BAIBAI_SECTION_RE = /\[(历史剧情摘要|当前状态|相关回忆)\]/;
 
 function clip(s, n) {
   const t = String(s || '').replace(/\s+/g, ' ').trim();

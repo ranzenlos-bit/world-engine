@@ -3,7 +3,7 @@
 
 export const WORLDFEED_MARK = '【世界动态】';
 export const WORLDFEED_ID = 'world-engine:world-feed';
-const WORLDFEED_GUIDE = '\n（以上为后台世界最新态势：正文推进或平行视角/与此同时模块请顺接此局势并在环境细节/风声中自然呼应，勿另编矛盾版本）';
+const WORLDFEED_GUIDE = '\n（以上是背景信息。正文和平行视角沿用角色卡与当前对话的语言风格，只在有依据时体现相关影响。角色只能使用自己有渠道获得的信息。）';
 
 /** 构造注入文本；summary 为空则返回空串 */
 export function buildWorldFeed(summary, options = {}) {

@@ -177,18 +177,18 @@ export function buildBatchPrompt(entries) {
     excerpt: excerpt(e),
   }));
   return [
-    '你是世界书随身字典整理助手。下面是一批世界书漏网条目，请逐条判断它描述的是什么（核心目标是补出漏网的真实人物，拒绝章回梗概与概念词）。',
+    '你是世界书随身字典整理助手。逐条识别世界书中的人物和其他条目。用简洁的现代中文概括，保留原名和直接引用的原文。',
     '对每一条输出：',
     '  name：归一化后的实体名（去掉作者名、分歧/章节前缀、方括号标签、emoji）',
     '  kind：actor（真实人物）/ place（地点）/ item（物品装备）/ skill（技能天赋）/ faction（组织势力）/ other（说不清）',
-    '  aliases：若 kind 为 "actor"，列出其别名/外号数组（最多 4 个），否则空数组',
-    '  profile：若 kind 为 "actor"，用 <=120 字精炼总结其身份、性格、外貌或核心目标，否则留空字符串',
-    '  parent：若它是某城/某势力的下属地点，写上级名称，否则留空字符串',
-    '  children：若它是包含多个子地点的城市/区域，列出子地点名，否则空数组',
+    '  aliases：如果 kind 为 "actor"，列出其别名/外号数组（最多 4 个），否则空数组',
+    '  profile：如果 kind 为 "actor"，用 <=120 字精炼总结其身份、性格、外貌或核心目标，否则留空字符串',
+    '  parent：如果是某个区域或组织的下属地点，写上级名称，否则留空字符串',
+    '  children：如果是包含多个子地点的城市/区域，列出子地点名，否则空数组',
     '  faction：所属势力名，否则留空字符串',
     '  confidence：0~1 的把握',
     '  evidence：从 excerpt 里原文摘出的、支持你判断的片段（必须逐字存在）',
-    '  重要排除：若条目属于剧情章节梗概、时间线总表、世界观词条、言灵/能力规则、文风说明、排版格式模板，即使文本里出现很多人名，也一律填 kind:"other" 且 confidence:0！',
+    '  重要排除：如果条目属于剧情章节梗概、时间线总表、世界观词条、能力规则、文风说明、排版格式模板，即使文本里出现很多人名，也一律填 kind:"other" 且 confidence:0！',
     '只输出 JSON，不要解释：',
     '{"items":[{"i":0,"name":"","kind":"other","aliases":[],"profile":"","parent":"","children":[],"faction":"","confidence":0.5,"evidence":""}]}',
     '',
@@ -197,29 +197,10 @@ export function buildBatchPrompt(entries) {
   ].join('\n');
 }
 
-/** 从模型输出里取出 JSON（容错：围栏、前后废话） */
+/** 仅接受一个完整对象或包住该对象的一对 Markdown 围栏。由调用者解析并核实字段。 */
 export function extractJson(text) {
-  const raw = String(text || '');
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const body = fenced ? fenced[1] : raw;
-  const start = body.indexOf('{');
-  if (start < 0) return null;
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < body.length; i++) {
-    const ch = body[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === '\\') esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === '{') depth++;
-    else if (ch === '}') { depth--; if (depth === 0) return body.slice(start, i + 1); }
-  }
-  return null;
+  const body=String(text||'').trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1').trim();
+  return body.startsWith('{')&&body.endsWith('}')?body:null;
 }
 
 /** 解析单批结果 */
@@ -227,7 +208,7 @@ export function parseBatchResult(text) {
   const json = extractJson(text);
   if (!json) return { items: [], error: '没有找到 JSON' };
   let obj;
-  try { obj = JSON.parse(json); } catch (e) { return { items: [], error: 'JSON 解析失败：' + e.message }; }
+  try { obj = JSON.parse(json); } catch {return {items:[],error:'补漏回复没有形成单个完整 JSON'}}
   const items = Array.isArray(obj?.items) ? obj.items : [];
   return {
     items: items.map(x => ({
@@ -297,7 +278,10 @@ export async function runFill(options = {}) {
     maxTokens = FILL_MAX_TOKENS,
     cache = {},
     shouldStop = null,
+    signal = undefined,
     onBatch = null,
+    canSend = null,
+    onProgress = null,
   } = options;
   if (!provider) throw new Error('缺少 provider：世界书补漏必须走副 API');
   if (!provider.isConfigured?.()) throw new Error('副 API 未配置：请在面板配置后再补漏');
@@ -319,46 +303,61 @@ export async function runFill(options = {}) {
   const failures = [];
   const succeededKeys = [];
   let executedBatches = 0;
-  let callsUsed = 0;
+  const meter = provider.meter?.run, initialCalls = meter?.calls ?? 0;
+  const sent = () => meter ? meter.calls - initialCalls : executedBatches;
   let stopped = false;
 
   for (let bi = 0; bi < limit; bi++) {
-    if (typeof shouldStop === 'function' && shouldStop()) {
+    if (shouldStop?.() || (canSend && !canSend())) {
       stopped = true;
       break;
     }
     const batch = allBatches[bi];
     executedBatches++;
-    callsUsed++;
+    let vetted;
     try {
       const prompt = buildBatchPrompt(batch);
-      const res = await provider.complete({ prompt, maxTokens, purpose: 'worldbook-fill' });
+      const res = await provider.complete({ prompt, maxTokens, purpose:'worldbook-fill', signal });
+      if (shouldStop?.()) { stopped = true; break; }
       const parsed = parseBatchResult(res.text);
-      if (parsed.error) { failures.push({ batch: bi, error: parsed.error }); continue; }
-      const vetted = vetBatch(parsed.items, batch);
-      accepted.push(...vetted.accepted);
-      review.push(...vetted.review);
-      dropped.push(...vetted.dropped);
-      const batchKeys = batch.map(e => fillCacheKey(e));
-      succeededKeys.push(...batchKeys);
-      if (onBatch) {
-        try {
-          await onBatch({
-            index: bi,
-            total: limit,
-            accepted: vetted.accepted.length,
-            batchAccepted: vetted.accepted,
-            batchSucceededKeys: batchKeys,
-            callsUsed,
-          });
-        } catch { /* ignore */ }
+      const indexes = new Set(parsed.items.map(x => x.i));
+      // The dictionary protocol requires one decision per entry. Empty or
+      // partial lists must not mark a whole book as already scanned.
+      if (res.ok === false || res.incomplete || res.truncated ||
+          (res.finishReason && !/^(stop|end_turn|stop_sequence|completed|complete|eos|eos_token|end)$/i.test(res.finishReason)) ||
+          parsed.error || parsed.items.length !== batch.length ||
+          parsed.items.some(x => !/^\d+$/.test(String(x.raw.i)) || !KINDS.includes(x.raw.kind)) ||
+          !batch.every((_, i) => indexes.has(i))) {
+        failures.push({ batch:bi, error:'补漏回复缺项或格式无效' });
+        continue;
       }
-    } catch (e) {
-      failures.push({ batch: bi, error: e?.message || String(e) });
+      vetted = vetBatch(parsed.items, batch);
+    } catch {
+      if (shouldStop?.()) { stopped = true; break; }
+      failures.push({ batch:bi, error:'补漏请求或解析失败' });
+      if (meter?.stopped) { stopped = true; break; }
+      continue;
     }
+
+    const batchKeys = batch.map(fillCacheKey);
+    const info = { index:bi, total:limit, accepted:vetted.accepted.length, callsUsed:sent() };
+    try {
+      const written = await onBatch?.({ ...info, batchAccepted:vetted.accepted, batchSucceededKeys:batchKeys });
+      if (written === false) throw Error('rejected');
+    } catch {
+      failures.push({ batch:bi, error:'字典或缓存拒绝写入' });
+      stopped = true;
+      break;
+    }
+    accepted.push(...vetted.accepted);
+    review.push(...vetted.review);
+    dropped.push(...vetted.dropped);
+    succeededKeys.push(...batchKeys);
+    try { await onProgress?.(Object.freeze(info)); } catch { /* display only */ }
   }
 
-  const remainingEntries = allBatches.slice(executedBatches).reduce((sum, b) => sum + b.length, 0);
+  const remainingEntries = pending.length - succeededKeys.length;
+  const callsUsed = sent();
 
   return {
     totalBatches: executedBatches,
@@ -380,7 +379,7 @@ export async function runFill(options = {}) {
  * 绝不向 state.actors 灌入未出场僵尸角色；后续正文提到或后台推进时 0 调用自动查卡/激活。
  */
 export function applyFillToDictionary(existingList = [], accepted = [], rawEntries = []) {
-  const list = Array.isArray(existingList) ? existingList.map(x => ({ ...x })) : [];
+  const list = Array.isArray(existingList) ? existingList.map(x => ({ ...x, ...(Array.isArray(x?.aliases) ? { aliases:[...x.aliases] } : {}) })) : [];
   const byName = new Map(list.map(x => [String(x?.name || '').trim().toLowerCase(), x]).filter(([k]) => k));
   const rawByUid = new Map();
   const rawByTitle = new Map();

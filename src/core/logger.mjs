@@ -44,6 +44,19 @@ export function createLogger(options = {}) {
   const capacity = Number(options.capacity) || 500;
   const buffer = [];
   let sink = null;
+  // Object identity survives both front-trimming buffers. Old chats' rows
+  // never become fresh merely because a buffer filled up or was reloaded.
+  let currentRows = null;
+  function beginScope() { currentRows = new WeakSet(); }
+  function inScope(entry) { return !currentRows || currentRows.has(entry); }
+
+  // Capture the scope before async work starts. A cancelled provider may report a
+  // failure after a switch/clear. It must not append to the new log or its sink.
+  function forScope() {
+    const origin = currentRows;
+    return Object.fromEntries(LEVELS.map(level => [level, (tag, message, detail) =>
+      origin === currentRows ? push(level, tag, message, detail) : undefined]));
+  }
 
   function push(level, tag, message, detail) {
     const entry = {
@@ -55,6 +68,7 @@ export function createLogger(options = {}) {
     if (detail !== undefined && detail !== null) {
       entry.detail = deepRedact(detail);
     }
+    currentRows?.add(entry);
     buffer.push(entry);
     if (buffer.length > capacity) buffer.splice(0, buffer.length - capacity);
     if (sink) { try { sink(entry); } catch { /* ignore */ } }
@@ -67,10 +81,12 @@ export function createLogger(options = {}) {
     info: (tag, msg, d) => push('info', tag, msg, d),
     warn: (tag, msg, d) => push('warn', tag, msg, d),
     error: (tag, msg, d) => push('error', tag, msg, d),
+    beginScope, inScope, forScope,
     entries: () => buffer.slice(),
+    scopedEntries: () => buffer.filter(inScope),
     recent: (n = 50) => buffer.slice(-n),
     countByLevel: () => buffer.reduce((acc, e) => { acc[e.level] = (acc[e.level] || 0) + 1; return acc; }, {}),
-    clear: () => { buffer.length = 0; },
+    clear: () => { buffer.length = 0; beginScope(); },
     exportPayload: (extra = {}) => ({
       exportedAt: new Date().toISOString(),
       app: 'world-engine',

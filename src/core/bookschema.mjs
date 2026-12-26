@@ -73,13 +73,14 @@ export function detectSchema(book, options = {}) {
 
 /** 条目是否已在世界书中禁用 */
 export function isDisabledEntry(e) {
-  return e?.disable === true || e?.enabled === false;
+  return e?.disable === true || e?.disabled === true || e?.enabled === false;
 }
 
 export const SYSTEM_NAMESPACE_RE = /(变量|命定系统|快捷功能|控制|格式|规则|模板|说明|预设|API|接口|脚本|正则|UI|界面|状态栏|提示词|插件|指南|教程)/i;
 
 /** 标题开头的 [标签] 前缀是否属于系统/变量/控制类命名空间 */
 export function isSystemNamespaceTitle(title) {
+  if (/TavernDB-ACU-/.test(title))return true;
   const m = String(title || '').match(/^(\s*\[[^\]]{1,24}\])+/);
   if (!m) return false;
   return SYSTEM_NAMESPACE_RE.test(m[0]);
@@ -107,6 +108,10 @@ export function titleOfEntry(entry) {
 export function looksLikeSystemContent(content) {
   const head = String(content || '').slice(0, 220);
   if (!head.trim()) return false;
+  // Database exports are consumed by the table reader, not as a single
+  // person/location profile. Preserve a normal character bio followed by a table.
+  if (/^\s*(?:#{1,6}[^\r\n]*\s+)?\|[^\r\n]*\|\s*\|[-:| \t]+\|/.test(head)) return true;
+  if (/^\s*<(?:最新数据与记录|重要角色索引|已登场角色|已发生的事件概览|记忆回溯)>/.test(head)) return true;
   if (/<[^>\n]{1,24}(?:规则|审查|系统|机制|提示|说明|模板|变量)[^>\n]*>/i.test(head)) return true;
   if (/^\s*(?:核心原则|刷新规则|系统规则|DM规则|使用说明|注意事项)\s*[:：]/m.test(head)) return true;
   return false;
@@ -116,6 +121,7 @@ export function looksLikeSystemContent(content) {
 export function looksLikeEntityTitle(title) {
   const raw = String(title || '');
   // 只匹配齿轮/扳手/钉子/警告等工具控制图标的基础码位，避免误包含变体选择符 U+FE0F 伤及 🗺️ 等地点图标
+  if (/TavernDB-ACU-/.test(raw))return false;
   if (/[\u2699\u26A0\u{1F527}\u{1F6E0}\u{1F4CB}\u{1F4CC}\u{1F6A8}]/u.test(raw)) return false;
   const t = normalizeEntityName(raw);
   if (!t) return false;

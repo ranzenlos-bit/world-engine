@@ -1,3 +1,4 @@
+import { appendGrant, witnessScope, grantKey, knowledgeView } from './knowledge.mjs';
 import { rewindLiving } from './living.mjs';
 // src/core/delta.mjs
 // 解析模型输出的 <ep_delta>，并合并进图谱状态；支持按楼层回滚。
@@ -135,7 +136,7 @@ export function parseDelta(messageText) {
         const obj = JSON.parse(attempt);
         if (obj && typeof obj === 'object' &&
             (Array.isArray(obj.f) || Array.isArray(obj.m) || Array.isArray(obj.i) ||
-             Array.isArray(obj.r) || Array.isArray(obj.alias) || obj.t)) {
+             Array.isArray(obj.r) || Array.isArray(obj.alias) || obj.t || typeof obj.time==='string')) {
           return { delta: normalizeDelta(obj), raw: attempt };
         }
       } catch { /* 继续尝试 */ }
@@ -147,11 +148,12 @@ export function parseDelta(messageText) {
 const VALID_SOURCE_TYPES = new Set(['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE']);
 
 function normalizeSourceType(raw) {
-  const up = String(raw || 'ACTOR').trim().toUpperCase();
+  const up = String(raw || '').trim().toUpperCase();
   if (VALID_SOURCE_TYPES.has(up)) return up;
   if (/^(SEEN|SAW|OBSERVE|OBSERVED)$/.test(up)) return 'WITNESS';
-  if (/^(HEARD|TOLD|RUMOR)$/.test(up)) return 'HEARSAY';
-  return 'HEARSAY';
+  if (/^(HEARD|TOLD)$/.test(up)) return 'HEARSAY';
+  if (up === 'RUMOR') return 'RUMOR_FALSE';
+  return null;
 }
 
 /** 把简写字段展开成稳定结构 */
@@ -159,28 +161,41 @@ export function normalizeDelta(obj) {
   const facts = Array.isArray(obj.f) ? obj.f : [];
   const moves = Array.isArray(obj.m) ? obj.m : [];
   return {
-    time: typeof obj.t === 'string' ? obj.t : null,
-    facts: facts.map(f => ({
-      content: String(f.c || '').trim(),
-      entities: (Array.isArray(f.e) ? f.e : []).map(e => {
-        if (e && typeof e === 'object') {
-          return { name: String(e.n || e.name || ''), type: e.t ? String(e.t).toLowerCase() : null };
-        }
-        return { name: String(e), type: null };
-      }).filter(e => e.name),
-      keywords: (Array.isArray(f.k) ? f.k : []).map(String),
-      isSecret: f.s === 1 || f.s === true,
-      isFalse: f.x === 1 || f.x === true,
-      requiresAbilities: (Array.isArray(f.a) ? f.a : []).map(String),
-      present: (Array.isArray(f.w) ? f.w : []).map(String).filter(Boolean),
-      grants: (Array.isArray(f.g) ? f.g : []).map(g => ({
-        actorName: String(g.a || '').trim(),
-        sourceType: normalizeSourceType(g.t),
-        distorted: g.d ? String(g.d) : null,
-        basis: (Array.isArray(g.b) ? g.b : []).map(String),
-        noticedCue: g.n ? String(g.n) : null,
-      })).filter(g => g.actorName),
-    })).filter(f => f.content),
+    time: typeof obj.t === 'string' ? obj.t : typeof obj.time === 'string' ? obj.time : null,
+    facts: facts.map(f => {
+      // A receipt is its own event at viewing time. Do not copy observers
+      // of the original action or leak its contents via an implicit witness.
+      if(!f||typeof f!=='object'||Array.isArray(f))return null;
+      if(Object.hasOwn(f,'observer')){
+        const who=typeof f.observer==='string'?f.observer.trim():'';
+        if(!who||who.length>48||/[<>\r\n|、，,]/u.test(who)||isPseudoActorName(who))return null;
+        f={...f,w:[who],g:[],s:1};
+      }
+      return {
+        ...(f.observer?{observationOnly:true}:{}),
+        content: String(f.c || '').trim(),
+        entities: (Array.isArray(f.e) ? f.e : []).map(e => {
+          if (e && typeof e === 'object') {
+            return { name: String(e.n || e.name || ''), type: e.t ? String(e.t).toLowerCase() : null };
+          }
+          return { name: String(e), type: null };
+        }).filter(e => e.name),
+        keywords: (Array.isArray(f.k) ? f.k : []).map(String),
+        isSecret: f.s === 1 || f.s === true,
+        isFalse: f.x === 1 || f.x === true,
+        requiresAbilities: (Array.isArray(f.a) ? f.a : []).map(String),
+        present: (Array.isArray(f.w) ? f.w : []).map(String).filter(Boolean),
+        grants: (Array.isArray(f.g) ? f.g : []).map(g => ({
+          actorName: String(g.a || '').trim(),
+          sourceType: g.t==='HISTORY' ? 'HISTORY' : normalizeSourceType(g.t),
+          ...(g.t === 'HISTORY' && typeof g.evidence === 'string' ? {evidence:g.evidence.trim()} : {}),
+          missingText: g.d !== undefined && g.d !== null && (typeof g.d !== 'string' || !g.d.trim()),
+          distorted: typeof g.d === 'string' ? g.d.trim() || null : null,
+          basis: (Array.isArray(g.b) ? g.b : []).map(String),
+          noticedCue: g.n ? String(g.n) : null,
+        })).filter(g => g.actorName),
+      };
+    }).filter(f => f?.content),
     moves: moves.map(m => ({
       actorName: String(m.n || '').trim(),
       placeName: m.p ? String(m.p) : null,
@@ -298,7 +313,9 @@ function ensureActor(state, rawName, floor = null) {
   if (isPseudoActorName(raw) || isPseudoActorName(name)) return null;
   if (isActorIgnored(state, raw) || isActorIgnored(state, name)) return null;
 
-  const id = `e_${slugEntityName(name) || slug(name)}`;
+  const prefix = 'e_' + (slugEntityName(name) || slug(name));
+  let id = prefix;
+  for (let suffix=2; state.actors.some(a=>a.id===id); suffix++) id=prefix+'_'+suffix;
   const entry = {
     id, name, aliases: [], place: null, goal: null, schedule: [],
     abilities: [], alive: true, lastSeenFloor: Number.isFinite(floor) ? floor : null,
@@ -308,6 +325,112 @@ function ensureActor(state, rawName, floor = null) {
   if (!state.entityKinds) state.entityKinds = {};
   state.entityKinds[id] = 'actor';
   return id;
+}
+
+// Collect remaining dependencies once per batch. Indexes (canonical, entityKinds)
+// are derived from actors, so their own entries cannot keep an actor alive.
+export function actorLinks(state, candidates, prefs = {}) {
+  const ids = new Set(), names = new Map(), keep = new Map();
+  // A single verified dependency suffices to block release.
+  const pin = (id,kind='identity') => { if (ids.has(id) && !keep.has(id)) keep.set(id,kind); };
+  const byName = name => {
+    if (typeof name !== 'string') return;
+    pin(name);
+    for (const id of names.get(name.trim()) || []) pin(id);
+  };
+  for (const a of candidates) {
+    if (!a?.id || ids.has(a.id)) return null;
+    ids.add(a.id);
+    for (const name of [a.name, ...(a.aliases || []), ...(a.identities || []).map(x=>x?.name)]) {
+      if (!name) continue;
+      if (!names.has(name)) names.set(name, []);
+      names.get(name).push(a.id);
+    }
+  }
+  if (!ids.size) return keep;
+  const unique = new Set();
+  for (const a of state.actors) {
+    if (!a?.id || unique.has(a.id)) return null;
+    unique.add(a.id);
+  }
+  for (const f of state.facts || []) for (const id of f.entities || []) pin(id,'fact');
+  for (const g of state.grants || []) {
+    pin(g.actorId,'knowledge'); pin(g.sourceNpcId,'knowledge'); pin(g.transit?.source,'message'); pin(g.transit?.target,'message');
+  }
+  for (const a of state.actors) {
+    for (const mask of a.identities || []) for (const id of mask.knownBy || []) pin(id);
+    if (a.identities?.length || a.moveSources?.length || a.relation || a.place || a.goal ||
+        Number.isFinite(a.lastSimFloor) || state.customAvatars?.[a.id]) pin(a.id);
+  }
+  for (const value of [prefs.protected,prefs.allow,prefs.preserve,...(state.ignoredActors || [])])
+    for (const n of String(value || '').split(/[、,，\n]/)) byName(n);
+  // Check structural references in saved data too. Include both ends of a
+  // message and names in older relation records. Do not search story text.
+  const seen = new Set();
+  function visit(row,kind) {
+    if (!row || typeof row !== 'object' || seen.has(row)) return;
+    seen.add(row);
+    for (const [k,v] of Object.entries(row)) {
+      if (!Array.isArray(row)) pin(k,kind);
+      if (typeof v === 'string') {
+        pin(v,kind);
+        if (['a','b','who','source','target','seeking','actor','name'].includes(k)) byName(v);
+      } else if (v && typeof v === 'object') visit(v,kind);
+    }
+  }
+  const kinds = new Map([['tasks','task'],['history','history'],['mail','message'],['review','review'],
+    ['arcs','cause'],['entryCues','cause'],['flags','protection']]);
+  for (const [k,v] of Object.entries(state)) {
+    if (['actors','canonical','entityKinds','facts','grants','places','customAvatars'].includes(k)) continue;
+    if (k==='living') {
+      for(const [key,rows] of Object.entries(v||{})) visit(rows,kinds.get(key));
+    } else visit(v,kinds.get(k));
+  }
+  return keep;
+}
+
+function discardUnaccepted(state, candidates, present, meta) {
+  if (!candidates.size) return;
+  const active = state.actors.filter(a => candidates.has(a) && !present.has(a.id));
+  if (!active.length) return;
+  const pins = actorLinks(state, active, meta.preferences);
+  if (!pins) return;
+  // This pass owns only rows staged solely to resolve grant names. Never
+  // call removeActor here: it could edit accepted history or ignored names.
+  let drop;
+  if (meta.planRetention) {
+    const plan = meta.planRetention({complete:true,
+      candidates:active.map(a=>({key:a.id,origin:'temporary'})),
+      refs:Array.from(pins,([key,kind])=>({key,kind}))});
+    if (!plan.ok) return;
+    drop = new Set(plan.rows.filter(r=>r.decision==='release').map(r=>r.key));
+  } else {
+    drop = new Set(active.filter(a=>!pins.has(a.id)).map(a=>a.id));
+  }
+  if (!drop.size) return;
+  state.actors = state.actors.filter(a=>!candidates.has(a) || !drop.has(a.id));
+  for (const id of drop) delete state.entityKinds[id];
+}
+
+// A second public observation can supply a missing witness. Matching text
+// alone cannot authorize a private, revised or historical fact.
+function supplementWitnesses(state, fact, f, meta, result, day) {
+  if (!f.present?.length || meta.archive || meta.history || !Number.isSafeInteger(fact.floor) ||
+      fact.origin !== 'ep_delta' || fact.day !== day || fact.isSecret !== false || f.isSecret ||
+      fact.isFalse || f.isFalse || fact.pendingHistory || f.pendingHistory || fact.retracted ||
+      fact.requiresAbilities?.length || f.requiresAbilities?.length || fact.backfillSource ||
+      fact.supersedesFactId || fact.world || fact.placeId || fact.entities?.length || f.entities?.length ||
+      state.facts.some(other=>other!==fact && other.floor===fact.floor && other.content===fact.content)) return;
+  const constrained = new Set((f.grants||[]).map(g=>findActorInState(state,g.actorName)?.id));
+  for(const name of f.present){
+    if (ambiguousName(state,name)) continue;
+    const who = findActorInState(state,name);
+    if(!who || who.world || constrained.has(who.id) ||
+       state.grants.some(g=>g.factId===fact.id && g.actorId===who.id))continue;
+    if(appendGrant(state,{factId:fact.id,actorId:who.id,sourceType:'WITNESS',sourceNpcId:null,
+      distortedContent:null,basisFactIds:[],noticedCue:null,knownAtDay:day,knownAtFloor:fact.floor}))
+      result.grantsAdded++;
+  }
 }
 
 /**
@@ -322,43 +445,69 @@ export function applyDelta(state, delta, meta = {}) {
   if (!delta) { result.errors.push('空增量'); return result; }
   if (!state.entityKinds) state.entityKinds = {};
 
-  if (delta.time) {
-    state.clock = state.clock || { day: 0, phase: '' };
-    state.clock.lastAdvance = delta.time;
+  if (floor !== null && !meta.history && !meta.archive) {
+    if (!Number.isSafeInteger(state.historyBefore)) state.historyBefore = state.facts.length || state.grants.length ? 0 : Math.max(0,floor);
+    else state.historyBefore = Math.min(state.historyBefore, Math.max(0,floor));
   }
+  // Only the selected foreground edition may publish time. An archive batch,
+  // untrusted tag or graph repair must never advance a clock or set a prompt hint.
 
   const actorsBefore = state.actors.length;
   const placesBefore = state.places.length;
 
+  const reordered=new Set();
   // 先处理移动，保证实体先建好
   for (const mv of delta.moves || []) {
     const aid = ensureActor(state, mv.actorName, floor);
     const pid = mv.placeName ? ensurePlace(state, mv.placeName, floor) : null;
     if (!aid) continue;
     const actor = state.actors.find(a => a.id === aid);
-    if (pid) actor.place = pid;
-    if (floor !== null) actor.lastSeenFloor = floor;
+    if(pid){
+      if(Number.isSafeInteger(floor)&&floor>=0){
+        const trail=actor.moveSources||=[];
+        const same=trail.find(x=>x.floor===floor);
+        const later=trail.find(x=>x.floor>floor);
+        const trip=state.facts.find(f=>f.journey&&f.floor>floor&&f.entities?.[0]===aid);
+        const next=later&&(!trip||later.floor<=trip.floor)?later:trip?.journey;
+        if(next)reordered.add(aid);
+        if(same)same.to=pid;
+        else trail.push({floor,from:next?next.from:actor.place??null,to:pid});
+      }
+      actor.place=pid;
+    }
+    if (floor !== null) actor.lastSeenFloor=Math.max(actor.lastSeenFloor??-1,floor);
     result.moves++;
   }
 
+  if(reordered.size)rewindPositions(state,state.facts,new Set(),()=>false,reordered);
   let seq = 0;
+  const provisional = new Set(), present = new Set();
 
   // 先把「在场者 w 与认知授权 g 里提到的角色」建档，再解析事实实体。
   // 否则只出现在事实文本或 w 列表里的人会被错归成 other/item。
   for (const f of delta.facts || []) {
     for (const wName of f.present || []) {
       const aid = ensureActor(state, wName, floor);
+      if (aid) present.add(aid);
       if (aid && floor !== null) {
         const actor = state.actors.find(a => a.id === aid);
-        if (actor) actor.lastSeenFloor = floor;
+        if (actor) actor.lastSeenFloor=Math.max(actor.lastSeenFloor??-1,floor);
       }
     }
-    for (const g of f.grants || []) ensureActor(state, g.actorName, floor);
+    for (const g of f.grants || []) {
+      const count = state.actors.length;
+      ensureActor(state, g.actorName, floor);
+      if (state.actors.length > count) provisional.add(state.actors[count]);
+    }
   }
 
   for (const f of delta.facts || []) {
+    if(f.observationOnly&&(!f.present?.length||ambiguousName(state,f.present[0])))continue;
     const dup = state.facts.find(x => x.content === f.content && x.floor === floor);
-    if (dup) continue;
+    if (dup) {
+      supplementWitnesses(state,dup,f,meta,result,day);
+      continue;
+    }
 
     seq++;
     const factId = `f_${floor ?? 'x'}_${seq}_${state.facts.length}`;
@@ -423,7 +572,10 @@ export function applyDelta(state, delta, meta = {}) {
       requiresAbilities: f.requiresAbilities,
       supersedesFactId: null,
       origin: 'ep_delta',
+      ...(f.pendingHistory ? {pendingHistory:true} : {}),
+      ...(f.observationOnly ? {observationOnly:true} : {}),
     };
+    const observation=witnessScope(fact,meta);
     state.facts.push(fact);
     result.factsAdded++;
 
@@ -440,28 +592,43 @@ export function applyDelta(state, delta, meta = {}) {
     }
 
     // ② 显式授权（用于不在场但听传/推断）
-    for (const g of [...autoGrants, ...f.grants]) {
+    // Explicit versions constrain generic presence on this floor, including aliases.
+    const explicitIds = new Set(f.grants.map(g => ensureActor(state, g.actorName, floor)).filter(Boolean));
+    const implicit = autoGrants.filter(g => !explicitIds.has(ensureActor(state, g.actorName, floor)));
+    for (const g of [...f.grants, ...implicit]) {
       const aid = ensureActor(state, g.actorName, floor);
-      if (!aid) continue;
-      const basis = (g.basis || []).filter(b => state.facts.some(x => x.id === b));
-      if (g.sourceType === 'INFERRED' && !basis.length) {
+      if (!aid || (!VALID_SOURCE_TYPES.has(g.sourceType) && g.sourceType !== 'HISTORY')) continue;
+      // Only the archive reader can supply source-unknown, explicitly established knowledge.
+      // An explicit but invalid grant still suppresses the generic presence grant.
+      const historical = g.sourceType === 'HISTORY';
+      if (historical && (meta.history !== true || g.distorted || g.missingText)) {
+        result.errors.push('历史认知不符合接入范围，已忽略');
+        continue;
+      }
+      const basis = g.basis || [];
+      if (g.sourceType === 'INFERRED' && (!basis.length || !basis.every(b => b !== factId && state.facts.some(x => x.id === b)))) {
         result.errors.push(`推断缺依据，已跳过：${g.actorName} → ${f.content.slice(0, 10)}…`);
         continue;
       }
-      const exists = state.grants.some(x => x.factId === factId && x.actorId === aid);
-      if (exists) continue;
-      state.grants.push({
+      const words = g.distorted?.replace(/[。！？]+$/, '');
+      const original = f.content.replace(/[。！？]+$/, '');
+      const needsReport = g.sourceType === 'HEARSAY' && (
+        g.missingText || ((meta.archive || meta.history) && !words) || (words && words !== original)
+      );
+      const added = appendGrant(state, {
         factId,
         actorId: aid,
-        sourceType: g.sourceType,
+        sourceType: historical ? 'HEARSAY' : g.sourceType,
+        ...(historical ? {historical:true} : {}),
+        ...(needsReport ? {requiresReport:true} : {}),
         sourceNpcId: null,
         distortedContent: g.distorted || null,
         basisFactIds: basis,
         noticedCue: g.noticedCue || null,
         knownAtDay: day,
-        knownAtFloor: floor,
-      });
-      result.grantsAdded++;
+        knownAtFloor: historical && Number.isSafeInteger(g.evidenceFloor) ? g.evidenceFloor : floor,
+      }, observation);
+      if (added) { result.grantsAdded++; present.add(aid); }
     }
   }
 
@@ -550,6 +717,10 @@ export function applyDelta(state, delta, meta = {}) {
 
   // ⑤ 多面身份 / 马甲归并（<ep_delta> alias）
   for (const al of delta.aliases || []) {
+    if (ambiguousName(state,al.from) || ambiguousName(state,al.to)) {
+      result.errors.push('身份指向不唯一，已保留原记录');
+      continue;
+    }
     const aFrom = findActorInState(state, al.from);
     const aTo = findActorInState(state, al.to);
     const isPublic = !al.isSecret;
@@ -561,6 +732,7 @@ export function applyDelta(state, delta, meta = {}) {
         floor,
       });
       if (m.ok) result.aliasesMerged = (result.aliasesMerged || 0) + 1;
+      else result.errors.push(m.error);
     } else if (aTo) {
       addActorIdentity(state, aTo.id, { name: al.from, isPublic, knownBy: al.knownBy, setActive: al.active, floor });
       result.aliasesMerged = (result.aliasesMerged || 0) + 1;
@@ -570,9 +742,47 @@ export function applyDelta(state, delta, meta = {}) {
     }
   }
 
+  discardUnaccepted(state, provisional, present, meta);
   result.actorsAdded = state.actors.length - actorsBefore;
   result.placesAdded = state.places.length - placesBefore;
   return result;
+}
+
+// Only host-confirmed edits, swipes and deletions invalidate checkpoints.
+// A new receipt or a duplicate message event is not evidence of an edit.
+function rewindCheckpoints(meta, hit) {
+  if (!meta || typeof meta !== 'object') return false;
+  const remove = new Set(), nodes = new Set();
+  let changed = false;
+  if (Array.isArray(meta.sources) && meta.sourceVersion === 1) {
+    meta.sources = meta.sources.filter(row => {
+      if (!Array.isArray(row?.floors)) return true;
+      const anchor = hit(row.anchor);
+      if (!anchor && !row.floors.some(hit)) return true;
+      changed = true;
+      if (row.kind === 'summary') {
+        if (meta.doneSummaryHash === row.hash) meta.doneSummaryHash = null;
+        return false;
+      }
+      if ((anchor && row.effects) || row.kind === 'baibai_digest') {
+        // Results from a batch are currently anchored to one floor. If that
+        // anchor was rolled back, the original range needs checking again.
+        for (const n of row.floors) remove.add(n);
+        if (Array.isArray(row.nodes)) for (const id of row.nodes) nodes.add(id);
+        return false;
+      }
+      row.floors = row.floors.filter(n => !hit(n));
+      return !!row.floors.length;
+    });
+  }
+  if (Array.isArray(meta.doneFloors)) {
+    const kept = meta.doneFloors.filter(n => !hit(n) && !remove.has(n));
+    if (kept.length !== meta.doneFloors.length) { changed = true; meta.doneFloors = kept; }
+  }
+  if (nodes.size && Array.isArray(meta.doneBaiBaiNodeIds)) {
+    meta.doneBaiBaiNodeIds = meta.doneBaiBaiNodeIds.filter(id => !nodes.has(id));
+  }
+  return changed;
 }
 
 /**
@@ -580,15 +790,56 @@ export function applyDelta(state, delta, meta = {}) {
  * options.exact === true 时只清 targetFloor 当楼（Swipe/编辑）；
  * 默认清 >= targetFloor 的所有楼层（删楼/截断）。
  */
+
+// The last activity may be an unrelated job. Reconstruct location only
+// from explicit foreground moves and verified journeys on this branch.
+export function rewindPositions(state,prior,removed,hit,refresh){
+  const trips=new Map();
+  for(const f of prior){
+    if(!f.journey||f.origin!=='sim'||!Number.isSafeInteger(f.floor))continue;
+    const id=f.entities?.[0];
+    if(!trips.has(id))trips.set(id,[]);
+    trips.get(id).push({floor:f.floor,from:f.journey.from,to:f.journey.to,record:f});
+  }
+  for(const actor of state.actors||[]){
+    const direct=Array.isArray(actor.moveSources)?actor.moveSources:[];
+    const steps=[...direct,...(trips.get(actor.id)||[])].sort((a,b)=>a.floor-b.floor);
+    if(!steps.length)continue;
+    const invalid=s=>s.record?removed.has(s.record.id):hit(s.floor);
+    if(!refresh?.has(actor.id)&&!steps.some(invalid))continue;
+    const path=[];
+    let place=steps[0].from;
+    for(const step of steps){
+      if(invalid(step))continue;
+      if(!step.record)path.push({floor:step.floor,from:place,to:step.to});
+      place=step.to;
+    }
+    if(path.length)actor.moveSources=path;else delete actor.moveSources;
+    actor.place=state.places.some(p=>p.id===place)?place:null;
+    // A subsequent rollback may use one of the remaining snapshots.
+    for(const frame of state.living?.history||[]){
+      const saved=frame.actors?.find(x=>x[0]===actor.id);
+      if(!saved||frame.floor<=steps[0].floor)continue;
+      const at=steps.findLast(s=>s.floor<frame.floor&&!invalid(s))?.to??steps[0].from;
+      saved[1]=state.places.some(p=>p.id===at)?at:null;
+      if(hit(saved[3])||steps.some(s=>s.record&&invalid(s)&&s.floor===saved[3]))
+        saved[3]=state.facts.findLast(f=>f.origin==='sim'&&f.floor<frame.floor&&f.entities?.[0]===actor.id)?.floor??null;
+    }
+  }
+}
+
 export function rollbackFloor(state, targetFloor, options = {}) {
   const empty = { factsRemoved: 0, grantsRemoved: 0, flagsRemoved: 0, actorsRemoved: 0, placesRemoved: 0 };
   if (!state || !Number.isFinite(targetFloor)) return empty;
 
   const exact = options.exact === true;
-  const hit = f => Number.isFinite(f) && (exact ? f === targetFloor : f >= targetFloor);
+  const hit = f => !options.timeOnly && Number.isFinite(f) && (exact ? f === targetFloor : f >= targetFloor);
 
+  if (!options.timeOnly && Number.isSafeInteger(state.historyBefore) && targetFloor < state.historyBefore)
+    state.historyBefore = Math.max(0,targetFloor);
+  const checkpointsChanged = options.keepCheckpoints !== true && rewindCheckpoints(state.backfillMeta, hit);
   const mw=state.macroWorld;
-  let macroChanged=rewindLiving(state,hit);
+  let macroChanged=!options.timeOnly&&rewindLiving(state,hit,{from:targetFloor,tail:!exact});
   if (mw) {
     const pos=mw.history?.findIndex(x=>hit(x.floor))??-1;
     if(pos>=0){
@@ -609,6 +860,7 @@ export function rollbackFloor(state, targetFloor, options = {}) {
     state.publicRipples=clean;
   }
   for(const actor of state.actors||[]){
+    if(options.keepGrowthTracked&&(actor.growth||!Array.isArray(actor.profileHistory)||(actor.profileHistory.length>=16&&actor.profileHistory[0]?.floor>targetFloor)||(exact&&((Number.isSafeInteger(actor.dynamicProfileFloor)&&actor.dynamicProfileFloor>targetFloor)||actor.profileHistory.some(x=>Number.isSafeInteger(x.floor)&&x.floor>targetFloor)))))continue;
     const history=actor.profileHistory;
     if(!Array.isArray(history)) continue;
     const idx=history.findIndex(x=>hit(x.floor));
@@ -619,15 +871,22 @@ export function rollbackFloor(state, targetFloor, options = {}) {
     actor.profileHistory=history.slice(0,idx);
     macroChanged=true;
   }
-  const factsBefore = (state.facts || []).length;
+  const prior=state.facts||[];
+  const factsBefore=prior.length;
   const removedFactIds = new Set();
   state.facts = (state.facts || []).filter(f => {
-    if (hit(f.floor)) { removedFactIds.add(f.id); return false; }
+    if ((hit(f.floor)&&!options.keepHere?.has(f.id))||options.withdrawn?.has(f.id)) {
+      removedFactIds.add(f.id); return false;
+    }
     return true;
   });
 
+  rewindPositions(state,prior,removedFactIds,hit);
   const grantsBefore = (state.grants || []).length;
-  state.grants = (state.grants || []).filter(g => !removedFactIds.has(g.factId) && !hit(g.knownAtFloor));
+  state.grants = (state.grants || []).filter(g =>
+    !removedFactIds.has(g.factId) && (!hit(g.knownAtFloor)||options.keepHere?.has(g.factId)) && !hit(g.sourceGrantFloor)
+    && !hit(g.sentAtFloor) && !removedFactIds.has(g.routeFactId)
+    && !(g.basisFactIds || []).some(id => removedFactIds.has(id)));
 
   const flagsBefore = (state.flags || []).length;
   state.flags = (state.flags || []).filter(fl => !hit(fl.floor));
@@ -641,7 +900,8 @@ export function rollbackFloor(state, targetFloor, options = {}) {
   }
   for (const a of state.actors || []) {
     if (hit(a.lastSeenFloor)) {
-      a.lastSeenFloor = remainingGrantsByActor.has(a.id) ? remainingGrantsByActor.get(a.id) : null;
+      const seen=Math.max(remainingGrantsByActor.get(a.id)??-1,a.moveSources?.at(-1)?.floor??-1);
+      a.lastSeenFloor=seen<0?null:seen;
     }
   }
 
@@ -652,13 +912,13 @@ export function rollbackFloor(state, targetFloor, options = {}) {
     for (const eid of f.entities || []) referencedInFacts.add(eid);
     if (f.placeId) referencedPlaces.add(f.placeId);
   }
-  const referencedActors = new Set(state.grants.map(g => g.actorId));
+  const referencedActors = actorLinks(state, state.actors.filter(a => hit(a.createdFloor)), options.preferences);
 
   const removedIds = new Set();
   const actorsBefore = (state.actors || []).length;
   state.actors = (state.actors || []).filter(a => {
-    const isDynamic = !a.fromWorldbook && !a.fromTable && !a.fromLlm && !a.fromHaro;
-    if (isDynamic && hit(a.createdFloor) && !referencedActors.has(a.id) && !referencedInFacts.has(a.id)) {
+    const isDynamic = !a.fromWorldbook && !a.fromTable && !a.fromLlm && !a.fromHaro && !a.fromBaiBai && !a.knotsId;
+    if (isDynamic && hit(a.createdFloor) && referencedActors && !referencedActors.has(a.id) && !referencedInFacts.has(a.id)) {
       removedIds.add(a.id);
       return false;
     }
@@ -691,7 +951,7 @@ export function rollbackFloor(state, targetFloor, options = {}) {
   }
 
   return {
-    macroChanged, factsRemoved: factsBefore - state.facts.length,
+    macroChanged, checkpointsChanged, factsRemoved: factsBefore - state.facts.length,
     grantsRemoved: grantsBefore - state.grants.length,
     flagsRemoved: flagsBefore - state.flags.length,
     actorsRemoved: actorsBefore - state.actors.length,
@@ -720,6 +980,7 @@ export function removeActor(state, actorId, options = {}) {
   const actor = state.actors[idx];
   const actorName = actor.name || actorId;
   const matchNames = new Set([actor.id, actor.name, ...(Array.isArray(actor.aliases) ? actor.aliases : [])].filter(Boolean));
+  const beforeRemoval = knowledgeView(state);
   state.actors.splice(idx, 1);
 
   // 绝不删 state.facts，只清除 entities 数组里对该角色的引用
@@ -734,7 +995,14 @@ export function removeActor(state, actorId, options = {}) {
   state.grants = (state.grants || []).filter(g => {
     if (!g) return false;
     if (g.actorId === actorId) return false;
-    if (g.sourceNpcId === actorId) g.sourceNpcId = null;
+    if (g.sourceNpcId === actorId) {
+      const v = beforeRemoval.forGrant(g);
+      // Detaching a speaker must not promote their partial account to a full report.
+      if (!v && g.sourceType === 'HEARSAY') return false;
+      if (v && !v.original) { g.distortedContent = v.content; g.requiresReport = true; }
+      delete g.sourceGrantFloor;
+      g.sourceNpcId = null;
+    }
     return true;
   });
 
@@ -779,7 +1047,17 @@ export function removeActor(state, actorId, options = {}) {
   };
 }
 
-const GRANT_PRIORITY = { ACTOR: 5, WITNESS: 4, INFERRED: 3, HEARSAY: 2, RUMOR_FALSE: 1 };
+function ambiguousName(state, raw) {
+  const label=normalizeEntityName(raw) || raw;
+  let found=false;
+  for (const a of state.actors) {
+    if (a.id!==raw && ![a.name,...(a.aliases||[]),...(a.identities||[]).map(i=>i.name)]
+      .some(n=>n===raw || normalizeEntityName(n)===label)) continue;
+    if (found) return true;
+    found=true;
+  }
+  return false;
+}
 
 function findActorInState(state, ref) {
   if (!state || !Array.isArray(state.actors) || !ref) return null;
@@ -939,8 +1217,114 @@ export function addActorIdentity(state, actorIdOrName, {
   return { ok: true, actorId: actor.id, maskName, isPublic: Boolean(isPublic), knownBy: resolvedKnown };
 }
 
+// Same components as the queue. Decide before rebinding either endpoint.
+function deliveryKey(route, report, map) {
+  return JSON.stringify([map(route.source),map(route.target),report.factId,report.sourceGrantFloor,route.route]);
+}
+
+// Validate the whole merge before touching either actor. Only an explicit
+// confirmation can reconcile different knowledge of a third party's alias.
+function mergeConflict(state, from, to, confirmed) {
+  if (from.world && to.world && from.world !== to.world) return '两人属于不同世界，已保留原记录';
+  const a=from.id, b=to.id;
+  for (const actor of state.actors) {
+    if (actor===from || actor===to) continue;
+    for (const identity of actor.identities || []) {
+      if (identity.isPublic===true) continue;
+      const members=identity.knownBy ?? [];
+      if (!Array.isArray(members) || (!confirmed && members.includes(a)!==members.includes(b)))
+        return '身份知情范围需要本人确认，已保留原记录';
+    }
+  }
+  for (const snap of state.living?.history || []) {
+    const first=snap.actors?.find(r=>r[0]===a), second=snap.actors?.find(r=>r[0]===b);
+    if (first && second && JSON.stringify(first.slice(1))!==JSON.stringify(second.slice(1)))
+      return '两人在同一份回退记录里的状态不同，已保留原记录';
+  }
+  for (const l of [state.living,...(state.living?.history||[]).map(h=>h.data)]) {
+    const tasks=l?.tasks || [];
+    if(tasks.some(t=>t.id===a && tasks.some(u=>u.id===b && t.world===u.world)))
+      return '两人有各自的待办，已保留原记录';
+  }
+  const collapse=m=>m && ((m.source===a&&m.target===b)||(m.source===b&&m.target===a));
+  if (state.living?.mail?.some(collapse) || state.grants?.some(g=>collapse(g.transit)))
+    return '两人之间还有消息需要核对，已保留原记录';
+  const deliveries=new Set();
+  const map=id=>id===a?b:id;
+  function conflict(route,report) {
+    if(!route || ![a,b].includes(route.source) && ![a,b].includes(route.target))return false;
+    if(!report)return true;
+    const key=deliveryKey(route,report,map);
+    if(deliveries.has(key))return true;
+    deliveries.add(key);
+    return false;
+  }
+  if (state.living?.mail?.some(m=>conflict(m,m.report)) ||
+      state.grants?.some(g=>conflict(g.transit,g)))
+    return '合并会使不同送达记录共用编号，已保留原记录';
+  return '';
+}
+
+function rebindLife(state, source, target) {
+  const old=source.id, next=target.id;
+  const map=id=>id===old?next:id;
+  const ids=list=>[...new Set(list.map(map))];
+  for (const actor of state.actors) for (const x of actor.identities || []) {
+    if (Array.isArray(x.knownBy) && x.knownBy.includes(old)) x.knownBy=ids(x.knownBy);
+  }
+  for (const flag of state.flags || []) if (Array.isArray(flag.entities)) flag.entities=ids(flag.entities);
+  function rewrite(l) {
+    if (!l) return;
+    for (const task of l.tasks||[]) {
+      // The other identity's simulation history never handled this receipt.
+      if ((task.id===old || task.id===next) && task.heldCue && typeof task.heldCue==='object')
+        task.heldCue.rebound=true;
+      if (task.id===old)task.id=next;
+    }
+    for (const row of l.contacts||[]) if(row.id===old)row.id=next;
+    for (const task of l.tasks || []) if(task.seeking===source.name)task.seeking=target.name;
+    for (const row of [...l.seen||[],...l.review||[],...l.signals||[]]) {
+      if (row.actorId===old)row.actorId=next;
+      for(const k of ['who','target','source'])if(row[k]===source.name)row[k]=target.name;
+    }
+  }
+  rewrite(state.living);
+  for (const h of state.living?.history || []) {
+    rewrite(h.data);
+    if (h.actors?.some(r=>r[0]===old)) {
+      if (h.actors.some(r=>r[0]===next)) h.actors=h.actors.filter(r=>r[0]!==old);
+      else for(const row of h.actors)if(row[0]===old)row[0]=next;
+    }
+    for(const arc of h.arcs||[])if(Array.isArray(arc.actors))arc.actors=ids(arc.actors);
+  }
+  // Preserve the send/receive state. Rebuild only the composite deduplication
+  // key for messages whose endpoint changed. Never turn a queued report into a grant.
+  function rekey(route, report) {
+    const key=deliveryKey(route,report,map);
+    route.source=map(route.source);
+    route.target=map(route.target);
+    return key;
+  }
+  for (const m of state.living?.mail || []) {
+    if (m.source!==old && m.target!==old)continue;
+    if (m.report) {
+      if (m.report.actorId===old)m.report.actorId=next;
+      if (m.report.sourceNpcId===old)m.report.sourceNpcId=next;
+      m.id=rekey(m,m.report);
+    } else {
+      if(m.source===old)m.source=next;
+      if(m.target===old)m.target=next;
+    }
+  }
+  for (const g of state.grants || []) {
+    if (g.transit && (g.transit.source===old || g.transit.target===old))
+      g.deliveryId=rekey(g.transit,g);
+  }
+}
+
 /** 无损将 source 身份并入 target 本体（记忆/认知边/暗线/入场线索全部合流，保留身份面具与知情边界） */
 export function mergeActors(state, sourceIdOrName, targetIdOrName, {
+  confirmed = false,
   isPublic = false, knownBy = [], note = '', setActive = false, floor = null,
 } = {}) {
   if (!state || typeof state !== 'object') return { ok: false, error: 'invalid state' };
@@ -949,6 +1333,9 @@ export function mergeActors(state, sourceIdOrName, targetIdOrName, {
   if (!source || !target) return { ok: false, error: '找不到要合并的角色' };
   if (source.id === target.id) return { ok: false, error: '不能将同一角色合并到自己' };
 
+  const conflict = mergeConflict(state,source,target,confirmed===true);
+  if (conflict) return {ok:false,error:conflict};
+  rebindLife(state,source,target);
   const sourceId = source.id;
   const targetId = target.id;
   const sourceName = source.name;
@@ -1011,8 +1398,8 @@ export function mergeActors(state, sourceIdOrName, targetIdOrName, {
     }
   }
 
-  // 迁移认知边（同 factId + targetId 去重，保留最高证据等级）
-  const bestGrantByFact = new Map();
+  // 合并身份只去掉重复记录，不能把“先听错、后目击”压成一条。
+  const seenGrants = new Set();
   const keptGrants = [];
   let migratedGrants = 0;
   for (const g of state.grants || []) {
@@ -1022,21 +1409,9 @@ export function mergeActors(state, sourceIdOrName, targetIdOrName, {
       g.actorId = targetId;
       migratedGrants++;
     }
-    if (g.actorId === targetId) {
-      const prev = bestGrantByFact.get(g.factId);
-      if (!prev) {
-        bestGrantByFact.set(g.factId, g);
-        keptGrants.push(g);
-      } else {
-        const curP = GRANT_PRIORITY[g.sourceType] || 0;
-        const prevP = GRANT_PRIORITY[prev.sourceType] || 0;
-        if (curP > prevP) {
-          Object.assign(prev, g);
-        }
-      }
-    } else {
-      keptGrants.push(g);
-    }
+    const key = grantKey(g);
+    if (!seenGrants.has(key)) keptGrants.push(g);
+    seenGrants.add(key);
   }
   state.grants = keptGrants;
 
@@ -1072,7 +1447,7 @@ export function mergeActors(state, sourceIdOrName, targetIdOrName, {
   addActorIdentity(state, targetId, {
     name: sourceName,
     isPublic: Boolean(isPublic),
-    knownBy,
+    knownBy: (knownBy || []).map(id=>id===sourceId?targetId:id),
     note,
     setActive,
     floor,

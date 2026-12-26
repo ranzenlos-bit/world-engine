@@ -250,7 +250,7 @@ function actorNameKeys(actor) {
   for (const r of raw) {
     const k = normalizeAvatarKey(r);
     if (k && !out.includes(k)) out.push(k);
-    // 也兼容 "维兰·伊格尼斯" 匹配 "维兰"
+    // 也兼容 "艾拉·洛维尔" 匹配 "艾拉"
     const s = String(r || '').trim();
     if (s.includes('·')) {
       const head = normalizeAvatarKey(s.split('·')[0]);

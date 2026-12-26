@@ -66,6 +66,9 @@ export function shouldImportEntry(e, title) {
   if (NOT_ENTITY_TITLE.test(title)) return false;
   const content = String(e.content || '').trim();
   if (content.length < 4) return false;
+  if (e.disable || e.disabled || e.enabled===false || /TavernDB-ACU-/.test(title)) return false;
+  // Never turn a generated sheet into a public lore fact.
+  if (/^[ \t]*\|[-:| \t]+\|/m.test(content)) return false;
   return true;
 }
 

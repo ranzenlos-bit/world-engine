@@ -221,18 +221,141 @@ export function isAuxiliaryToolRequest({ type = '', eventData = null, messages =
   return { isAux: false, reason: '' };
 }
 
-const NON_STORY_PRESET_ID_RE = /^(?:opt_mode_(?:chat|quick|forge|recap)|mode_(?:ooc|chat|recap|forge|quick))$/i;
-const NON_STORY_PRESET_TEXT_RE = /(?:【本轮输出模式[:：]\s*(?:闲聊|轻对话|设定挖掘|剧情回顾|场外|OOC)|本轮不推进剧情|本轮不写故事|本轮不创作|模式[·・:\s]+(?:轻对话|闲聊|设定挖掘|剧情回顾|拷打|OOC))/i;
+const NON_STORY_PRESET_ID_RE = /^(?:destined-discussion-toggle|opt_mode_(?:chat|quick|forge|recap)|mode_(?:ooc|chat|recap|forge|quick))$/i;
+// Match the switch itself, never mentions such as "开拷打时关闭" in ordinary prompts.
+const NON_STORY_SWITCH = /^(?:(?:模式[·・:：\s]+)?(?:轻对话|闲聊|设定挖掘|剧情回顾|拷打(?:模式)?|场外(?:模式|讨论)?|讨论模式|OOC(?:模式)?)(?:[（(][^()（）]*[）)])?|AI对话[（(]拷打[^()（）]*[）)])$/iu;
+function explicitOffstagePrompt(name,content) {
+  const label=name.replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s·丨|]+/u,'').trim();
+  if(NON_STORY_SWITCH.test(label))return true;
+  // Some presets put the chat or summary command on an assistant entry.
+  // A short RP reply or an empty summary slot must keep normal protection.
+  const directive=content.slice(0,600);
+  if(/^聊天模式[0-9]*$/u.test(label) && /别写什么故事|不写故事|不进行创作|本人上线直接聊/u.test(directive))return true;
+  if(/^(?:分析[\/／])?助手模式$/u.test(label) && /以助手身份|停止输出正文|停止创作/u.test(directive))return true;
+  if(/^(?:新摘要)?大总结(?:模式|助手|[-－].*)?$/u.test(label) &&
+    /不再输出正文|不会进行创作|暂停小说创作|核心任务已更改.{0,12}总结/u.test(directive))return true;
+  // Read directives, not a quoted example or a conditional in a long prompt.
+  const start=content.trimStart().replace(/^(?:META\s*[:：]\s*)?(?:\{\{setvar::mode_contract::\s*)?/iu,'');
+  return /^(?:【本轮输出模式[:：]\s*(?:闲聊|轻对话|设定挖掘|剧情回顾|场外|OOC|讨论模式)】|本轮不(?:推进剧情|写故事|创作)(?:[。，,、！\s]|$))/iu.test(start)
+    || /^【暂停创作】\s*\**\s*(?:IMPORTANT!+\s*)?(?:暂停小说创作任务[，,]\s*)?进入分析模式/u.test(start);
+}
+
+// Only the selected turn may suspend masking. Logged discussion in an older
+// floor, a quoted XML fragment or a memory block is not a mode switch.
+export function isDiscussionRecord(text,extra) {
+  if(extra?.destined_discussion?.mode==='discussion')return true;
+  if(typeof text!=='string'||!text.includes('<')||!/<discussion_record>/iu.test(text))return false;
+  const s=text.trim();
+  return /^<discussion_record>/iu.test(s) && /<\/discussion_record>$/iu.test(s)
+    && !/<\/?discussion_record>/iu.test(s.slice('<discussion_record>'.length,-'</discussion_record>'.length));
+}
 const USER_OOC_RE = /^\s*(?:[\[(（【]\s*OOC[\s\])）】:：]?|\/ooc\b|ooc\s*[:：]|场外\s*[:：]|拷打(?:一下|AI|模式)?\s*[:：]|(?:先|本轮)?(?:别写|不写|暂停)正文|(?:停止|暂停)推进剧情)/i;
 
 // Remove complete auxiliary blocks before testing for a real story. An
 // unclosed or nested block must not promote embedded examples to dialogue.
 // Drafts sometimes mention an opening data tag without its closing tag.
+// Studio and some presets put examples of the graph protocol in nested
+// review blocks. Preserve actual final markup, drop incomplete draft tails.
+export function finalMarkup(raw) {
+  const s=String(raw||'');
+  const stack=[];
+  let out='',cursor=0;
+  const tags=/<(\/?)(draft|review|critique|erii_draft|think|thinking|thought|acg_think|recorder_thinking|gm_chain|analysis)(?:\s[^>]*)?>/gi;
+  for(const m of s.matchAll(tags)){
+    const name=m[2].toLowerCase();
+    if(!stack.length)out+=s.slice(cursor,m.index);
+    if(m[1]){
+      if(stack.length&&stack.at(-1)!==name)return out;
+      stack.pop();
+    }else if(!m[0].endsWith('/>'))stack.push(name);
+    cursor=m.index+m[0].length;
+  }
+  return out+(stack.length?'':s.slice(cursor));
+}
+// Scope graph intake independently from the permissive JSON reader used by
+// manual imports. Example blocks may be valid JSON and appear after the story.
+export function graphMarkup(raw) {
+  let text=finalMarkup(raw);
+  if(!/<(?:ep_delta|ta_graph_delta|graph_op)\b/i.test(text))return text;
+  // A fence INSIDE an actual graph may delimit its JSON. Remove only samples
+  // surrounding graph tags, never the fence around the payload itself.
+  const sample=/\x60{3}[\s\S]*?(?:\x60{3}|$)|~~~[\s\S]*?(?:~~~|$)|<!--[\s\S]*?(?:-->|$)|\x60[^\x60\r\n]*\x60|<(code|pre|example|examples|script|style|tableEdit|UpdateVariable|JSONPatch|ta_plan)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+  text=text.replace(sample,part=>/<(?:ep_delta|ta_graph_delta|graph_op)\b/i.test(part)?'\n':part);
+  const complete=/<(ep_delta|ta_graph_delta|graph_op)\b[^>]*>(?:(?!<(?:ep_delta|ta_graph_delta|graph_op)\b)[\s\S])*?<\/\1\s*>/gi;
+  // Only take a complete tagged block. No recovery of a truncated tail or
+  // selection of arbitrary JSON elsewhere in the narrative.
+  const parts=[];
+  let cursor=0;
+  for(const m of text.matchAll(complete)){
+    const gap=text.slice(cursor,m.index);
+    if(/<(?:ep_delta|ta_graph_delta|graph_op)\b/i.test(gap))break;
+    const example=/(?:格式示例|建图示例|示例|样例|example)\s*[：:]?\s*$/iu.test(gap.slice(-60));
+    parts.push(gap,example?'\n':m[0]);
+    cursor=m.index+m[0].length;
+  }
+  const tail=text.slice(cursor);
+  const cut=tail.search(/<(?:ep_delta|ta_graph_delta|graph_op)\b/i);
+  parts.push(cut<0?tail:tail.slice(0,cut));
+  return parts.join('');
+}
+
+// Keep only a foreground time source. A fenced JSON payload is valid inside
+// an ep_delta tag, while a code sample containing that tag is never evidence.
+export function clockMarkup(finalText,customExcludeTags=[]){
+  const text=String(finalText||'').replace(/<ep_delta>\s*```(?:json)?\s*({[\s\S]*?})\s*```\s*<\/ep_delta>/gi,
+    (_,json)=>'<ep_delta>'+json+'</ep_delta>');
+  const clean=stripFencedCodeAndComments(text).replace(/(?:```|<!--)[\s\S]*$/,'');
+  const excluded=new Set([...NOISE_BLACKLIST_TAGS.filter(k=>k!=='ep_delta'),...SNAPSHOT_TAGS,...PARALLEL_TAGS,
+    'WorldEvent','private_memory',...customExcludeTags].map(k=>k.toLowerCase()));
+  const stack=[],parts=[];
+  let cursor=0;
+  for(const m of clean.matchAll(/<(\/?)([^\s<>/]+)(?:\s[^>]*)?>/gu)){
+    const tag=m[2].toLowerCase();
+    if(!excluded.has(tag))continue;
+    if(!stack.length)parts.push(clean.slice(cursor,m.index));
+    if(m[1]){if(stack.pop()!==tag)return ''}
+    else if(!m[0].endsWith('/>'))stack.push(tag);
+    cursor=m.index+m[0].length;
+  }
+  if(!stack.length)parts.push(clean.slice(cursor));
+  return parts.join('\n');
+}
+// Foreground cues use the same protected markup boundaries as the clock.
+// Keep rows in place: removing a row would extend recent-history windows.
+export function selectionText(m,options={}){
+  if(!m||m.is_system||m.extra?.is_hidden||m.extra?.world_engine_non_story||m.extra?.isSmallSys||
+     m.extra?.tool_invocations?.length||['system','tool'].includes(m.role))return '';
+  const source=String(m.mes??m.content??'');
+  if(isDiscussionRecord(source,m.extra))return '';
+  const raw=clockMarkup(finalMarkup(source).replace(/~~~[\s\S]*?(?:~~~|$)/gu,'\n'),['ep_delta','ta_graph_delta','graph_op','bbi_image',...(options.customExcludeTags||[])]);
+  return extractStoryDigest(raw,{...options,includeParallel:false,includeSnapshot:false});
+}
 export function receiptText(raw) {
-  const visible=stripTagBlocks(stripFencedCodeAndComments(raw),[
-    'draft','erii_draft','think','thinking','thought','acg_think','recorder_thinking','gm_chain','analysis',
-  ]);
+  const visible=graphMarkup(stripFencedCodeAndComments(raw));
   return stripTagBlocks(visible,['ep_delta']).trim();
+}
+
+// Both cadence modes reject structured payloads. Relaxation may unwrap
+// unfamiliar presentation tags, never bypass protected or custom exclusions.
+export function onlyPayload(text) {
+  const s=cleanText(stripTagBlocks(stripFencedCodeAndComments(text),
+    [...NOISE_BLACKLIST_TAGS,...SNAPSHOT_TAGS,'WorldEvent','draft','review','critique']));
+  if(!s||s==='...'||s==='…')return true;
+  if(/^[{\[]/.test(s)){
+    try{JSON.parse(s);return true}catch{return /^(?:\{\s*"[^"]+"\s*:|\[\s*\{)/.test(s)}
+  }
+  return false;
+}
+export function relaxedStory(text,options={}) {
+  if(onlyPayload(text)||isDataOnlyReply(text)||isNonStoryReply(text))return '';
+  const body=options.promptOnlyRegexes?.length?applyPromptOnlyCleanupRegexes(text,options.promptOnlyRegexes):text;
+  let s=stripTagBlocks(stripFencedCodeAndComments(body),[
+    ...NOISE_BLACKLIST_TAGS,...SNAPSHOT_TAGS,...PARALLEL_TAGS,...(options.customExcludeTags||[]),
+    'WorldEvent','draft','review','critique',
+  ]);
+  if(/<\/?[\w.-]*(?:analysis|think|draft|update|variable|command|log|status|system|meta|data|patch|规则|状态栏|审稿|变量|日志)\b/i.test(s))return '';
+  s=cleanText(s);
+  return s&&!onlyPayload(s)&&!isDataOrHtmlShell(s)&&/[\p{L}]/u.test(s)?s:'';
 }
 
 export function isDataOnlyReply(text) {
@@ -277,16 +400,16 @@ function enabledPresetPrompts(ctx) {
   const orderMap = new Map();
   if (Array.isArray(oai.prompt_order)) {
     // SillyTavern 中最后一个或默认激活字符的 prompt_order 映射
-    const activeCharId = oai.prompt_order.find(x => x?.character_id === 100001) || oai.prompt_order[oai.prompt_order.length - 1];
-    const items = activeCharId?.order || [];
+    const activeCharId = oai.prompt_order.find(x => String(x?.character_id) === '100001') || oai.prompt_order[oai.prompt_order.length - 1];
+    const items = Array.isArray(activeCharId?.order) ? activeCharId.order : [];
     for (const item of items) {
-      if (item?.identifier) orderMap.set(item.identifier, Boolean(item.enabled));
+      if (item?.identifier) orderMap.set(item.identifier, item.enabled === true);
     }
   }
   return oai.prompts.filter(p => {
     if (!p) return false;
     if (orderMap.has(p.identifier)) return orderMap.get(p.identifier) === true;
-    return p.enabled === true;
+    return !orderMap.size && p.enabled === true;
   });
 }
 
@@ -307,14 +430,21 @@ export function detectNonStoryMode({ ctx = null, userInput = '', manualOoc = 'of
     const id = String(p.identifier || '');
     const name = String(p.name || '');
     const content = String(p.content || '');
-    if (NON_STORY_PRESET_ID_RE.test(id) || NON_STORY_PRESET_TEXT_RE.test(name) || NON_STORY_PRESET_TEXT_RE.test(content)) {
+    if (NON_STORY_PRESET_ID_RE.test(id) || explicitOffstagePrompt(name,content)) {
       const label = name.replace(/^[\p{Emoji_Presentation}\s·]+/u, '').trim() || id;
       return { isNonStory: true, reason: `预设特殊模式（${label}）` };
     }
   }
 
   // 层 3：用户输入 OOC 探测
-  const cleanUser = unwrapUserInput(userInput);
+  const current=ctx?.chat?.at(-1);
+  const live=current && !current.is_system && !current.extra?.is_hidden && !current.extra?.isSmallSys &&
+    (current.is_user || current.role==='user') && !current.extra?.tool_invocations?.length;
+  const raw=live ? messageText(current) : current ? '' : userInput;
+  if (isDiscussionRecord(raw,live ? current.extra : null)) {
+    return {isNonStory:true,reason:'本轮讨论模式'};
+  }
+  const cleanUser = unwrapUserInput(raw);
   if (cleanUser && USER_OOC_RE.test(cleanUser)) {
     return { isNonStory: true, reason: '用户输入场外/拷打指令' };
   }
@@ -328,7 +458,7 @@ const NON_STORY_REPLY_RE = /(?:今天不走草稿本|本轮不推进剧情|转�
  * 事后判断一条历史 AI 回复是否属于场外/拷打/假设讨论/剧情回顾楼层。
  */
 export function isNonStoryReply(rawText, msgExtra = null) {
-  if (msgExtra?.world_engine_non_story === true) return true;
+  if (msgExtra?.world_engine_non_story === true || isDiscussionRecord(rawText,msgExtra)) return true;
   const txt = String(rawText || '');
   if (!txt.trim()) return false;
   const hasWhitelistStory = STORY_WHITELIST_TAGS.some(tag => {
@@ -343,7 +473,7 @@ export function isNonStoryReply(rawText, msgExtra = null) {
  * 判断一条历史用户消息是否属于明确的场外/拷打 AI/暂停正文输入。
  */
 export function isNonStoryUserInput(rawText, msgExtra = null) {
-  if (msgExtra?.world_engine_non_story === true) return true;
+  if (msgExtra?.world_engine_non_story === true || isDiscussionRecord(rawText,msgExtra)) return true;
   const cleanUser = unwrapUserInput(rawText);
   if (!cleanUser) return false;
   return USER_OOC_RE.test(cleanUser);
@@ -357,7 +487,7 @@ export function isNonStoryUserInput(rawText, msgExtra = null) {
  *  4) 清理明确黑名单标签及用户自定义排除标签。
  */
 export function extractStoryDigest(rawText, options = {}) {
-  const original = String(rawText || '');
+  const original = finalMarkup(rawText);
   if (!original.trim()) return '';
 
   const src = Array.isArray(options.promptOnlyRegexes) && options.promptOnlyRegexes.length

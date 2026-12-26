@@ -3,7 +3,9 @@
 //   1. 「人物关系」模式（默认）：仿王者荣耀英雄关系网星盘——以焦点角色为中心，
 //      四周环绕关联角色星徽、双层发光贝塞尔弧线、线上关系标签胶囊，支持点击看双人关系档案与切换焦点中心。
 //   2. 「知情星轨」模式：地点-角色-事实三环知识溯源图，排查谁知道/不知道哪些秘密事实。
-import { visibleFactIds } from '../core/filter.mjs';
+import { knowledgeView } from '../core/knowledge.mjs';
+import { nameMark, closeView, playChart } from './star_chart.mjs';
+export { nameMark };
 
 const VIEW_W = 720;
 const VIEW_H = 440;
@@ -38,14 +40,7 @@ function shortLabel(s, max = 7) {
   return `${txt.slice(0, max - 1)}…`;
 }
 
-function heroGlyph(name) {
-  const clean = String(name || '?').trim();
-  if (!clean) return '?';
-  const head = clean.split(/[·•\s]/)[0] || clean;
-  if (/^[A-Za-z0-9]+$/.test(head)) return head.slice(0, 2).toUpperCase();
-  if (head.length <= 2) return head;
-  return head.slice(0, 1);
-}
+const heroGlyph = nameMark;
 
 function hashStr(str) {
   let h = 2166136261;
@@ -184,7 +179,7 @@ function parseTableRelations(actor) {
  * 聚合焦点角色与单个目标角色之间在图谱中的多维关系与秘密信息差。
  */
 function summarizePairRelation(state, centerActor, otherActor, helpers) {
-  const { centerKnown, otherKnown, placeById, actorGrantsMap, factById } = helpers;
+  const { centerKnown, otherKnown, placeById, actorGrantsMap, factById, knowledge } = helpers;
   const explicitRels = [];
   const sharedFacts = [];
   const sharedSecrets = [];
@@ -223,7 +218,7 @@ function summarizePairRelation(state, centerActor, otherActor, helpers) {
     hearsayItems.push({
       dir: 'to_other',
       isRumor: g.sourceType === 'RUMOR_FALSE',
-      text: g.distortedContent || f.content,
+      text: knowledge.forGrant(g)?.content || '转述内容未确认',
     });
   }
   for (const g of actorGrantsMap.get(centerActor.id) || []) {
@@ -237,7 +232,7 @@ function summarizePairRelation(state, centerActor, otherActor, helpers) {
     hearsayItems.push({
       dir: 'to_center',
       isRumor: g.sourceType === 'RUMOR_FALSE',
-      text: g.distortedContent || f.content,
+      text: knowledge.forGrant(g)?.content || '转述内容未确认',
     });
   }
 
@@ -379,10 +374,12 @@ export function buildHeroStarMap(state, options = {}) {
     actorGrantsMap.get(g.actorId).push(g);
   }
 
+  const knowledge = knowledgeView(state);
   const actorKnownMap = new Map();
   const actorBlindMap = new Map();
   for (const a of rawActors) {
-    const known = visibleFactIds(state, a.id);
+    const known = new Set();
+    for (const [fid,v] of knowledge.forActor(a.id)) if (v.original) known.add(fid);
     actorKnownMap.set(a.id, known);
     let blind = 0;
     for (const f of rawFacts) {
@@ -391,13 +388,20 @@ export function buildHeroStarMap(state, options = {}) {
     actorBlindMap.set(a.id, blind);
   }
 
+  // Only promote an existing, uniquely identified actor. No synthetic graph
+  // node or grant, and no implicit change to the user's chosen perspective.
+  const persona=normalizeQuery(options.personaName);
+  const matches=persona?rawActors.filter(a=>[a.name,...(Array.isArray(a.aliases)?a.aliases:[])].some(n=>normalizeQuery(n)===persona)):[];
+  const self=matches.length===1?matches[0]:null;
   // 决定焦点中心人物
   let focusActor = options.focusActorId
     ? rawActors.find(a => a.id === options.focusActorId) || null
     : null;
 
   if (!focusActor && q) {
-    focusActor = rawActors.find(a => matchesText(q, a.name, (a.aliases || []).join(' '))) || null;
+    const exact=rawActors.filter(a=>[a.name,...(Array.isArray(a.aliases)?a.aliases:[])].some(n=>normalizeQuery(n)===q));
+    if(exact.length===1)focusActor=exact[0];
+    else if(!exact.length)focusActor = rawActors.find(a => matchesText(q, a.name, (a.aliases || []).join(' '))) || null;
   }
 
   if (!focusActor) {
@@ -418,7 +422,7 @@ export function buildHeroStarMap(state, options = {}) {
   }
 
   const centerKnown = actorKnownMap.get(focusActor.id) || new Set();
-  const helpers = { centerKnown, otherKnown: new Set(), placeById, actorGrantsMap, factById };
+  const helpers = { centerKnown, otherKnown: new Set(), placeById, actorGrantsMap, factById, knowledge };
 
   const others = rawActors
     .filter(a => a.id !== focusActor.id)
@@ -536,6 +540,8 @@ export function buildHeroStarMap(state, options = {}) {
   const dropdownActors = [...rawActors]
     .sort((a, b) => {
       if (a.id === focusActor.id) return -1;
+      if (a===self) return -1;
+      if (b===self) return 1;
       if (b.id === focusActor.id) return 1;
       const sa = (actorKnownMap.get(a.id)?.size || 0) * 5 + (actorGrantsMap.get(a.id)?.length || 0) * 3 + (a.fromWorldbook ? 0 : 12);
       const sb = (actorKnownMap.get(b.id)?.size || 0) * 5 + (actorGrantsMap.get(b.id)?.length || 0) * 3 + (b.fromWorldbook ? 0 : 12);
@@ -550,6 +556,7 @@ export function buildHeroStarMap(state, options = {}) {
     width: VIEW_W,
     height: VIEW_H,
     focusActor: centerNode,
+    personaId:self?.id??null,
     dropdownActors,
     nodes,
     links,
@@ -562,7 +569,7 @@ export function buildHeroStarMap(state, options = {}) {
  * 知情星轨模式数据布局（兼容既有单测与知识溯源排错）。
  * @returns {{ width:number, height:number, nodes:Array, edges:Array, stats:Object }}
  */
-export function buildGraphLayout(state, options = {}) {
+export function buildGraphLayout(state, options = {}, sharedKnowledge) {
   const showPlaces = options.showPlaces !== false;
   const onlySecret = options.onlySecret === true;
   const maxPlaces = Number(options.maxPlaces) > 0 ? Number(options.maxPlaces) : 10;
@@ -593,10 +600,12 @@ export function buildGraphLayout(state, options = {}) {
   const placeById = new Map(rawPlaces.map(p => [p.id, p]));
   const actorById = new Map(rawActors.map(a => [a.id, a]));
 
+  const knowledge = sharedKnowledge || knowledgeView(state);
   const actorKnownMap = new Map();
   const actorBlindMap = new Map();
   for (const a of rawActors) {
-    const known = visibleFactIds(state, a.id);
+    const known = new Set();
+    for (const [fid,v] of knowledge.forActor(a.id)) if (v.original) known.add(fid);
     actorKnownMap.set(a.id, known);
     let blind = 0;
     for (const f of rawFacts) {
@@ -1053,10 +1062,12 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
 
   const rawActors = Array.isArray(state?.actors) ? state.actors : [];
   let vs = viewStates.get(containerEl);
+  if (vs && options.owner !== undefined && vs.owner !== options.owner) vs = null;
   if (!vs) {
     const defaultMode = options.mode
       || ((options.onlySecret === true || (rawActors.length === 0 && state?.places?.length)) ? 'epistemic' : 'relations');
     vs = {
+      owner: options.owner, leaf: 0, wide: false, event: null,
       mode: defaultMode,
       focusActorId: options.focusActorId || null,
       showUnlinked: options.showUnlinked === true,
@@ -1076,7 +1087,11 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     if (typeof options.onlySecret === 'boolean') vs.onlySecret = options.onlySecret;
     if (options.selectedId !== undefined) vs.selectedId = options.selectedId;
   }
-
+  const queryKey=normalizeQuery(options.query);
+  if(vs.queryKey!==queryKey) {
+    vs.queryKey=queryKey;vs.leaf=0;vs.event=null;vs.selectedId=options.selectedId||null;
+  }
+  const evidence=vs.mode==='epistemic'?knowledgeView(state):null;
   const computeViewBox = () => {
     const w = Math.round((VIEW_W / vs.zoom) * 10) / 10;
     const h = Math.round((VIEW_H / vs.zoom) * 10) / 10;
@@ -1093,8 +1108,12 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   let layoutResult = null;
 
   if (vs.mode === 'relations') {
+    const query=normalizeQuery(options.query);
+    const searchChanged=query&&query!==vs.lastQuery;
+    vs.lastQuery=query;
     const map = buildHeroStarMap(state, {
-      focusActorId: vs.focusActorId,
+      personaName: options.personaName,
+      focusActorId: searchChanged && options.focusActorId===undefined ? null : vs.focusActorId,
       query: options.query || '',
       showUnlinked: vs.showUnlinked,
       avatarResolver: options.avatarResolver || null,
@@ -1114,7 +1133,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       ? map.dropdownActors
       : rawActors.slice(0, 80);
     const focusOptions = focusPool
-      .map(a => `<option value="${escHtml(a.id)}" ${a.id === map.focusActor?.rawId ? 'selected' : ''}>中心：${escHtml(a.name)}</option>`)
+      .map(a => `<option value="${escHtml(a.id)}" ${a.id === map.focusActor?.rawId ? 'selected' : ''}>${a.id===map.personaId?'自己':'中心'}：${escHtml(a.name)}</option>`)
       .join('');
 
     barFiltersHtml = `
@@ -1172,13 +1191,13 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
           return `
             <circle class="we-hero-disc" cx="${n.x}" cy="${n.y}" r="${n.r}" fill="url(#we-sg-hue-${n.hueSlot})"></circle>
             <image class="we-hero-img" href="${escHtml(n.avatarUrl)}" x="${n.x - imgR}" y="${n.y - imgR}" width="${imgR * 2}" height="${imgR * 2}" clip-path="url(#${clipId})" preserveAspectRatio="xMidYMid slice"></image>
-            <text class="we-hero-glyph ${isBig ? 'we-hero-glyph-lg' : ''} we-hero-glyph-fallback" style="display:none" x="${n.x}" y="${n.y + (isBig ? 6 : 4.5)}" text-anchor="middle">${escHtml(n.glyph)}</text>
+            <text class="we-hero-glyph ${isBig ? 'we-hero-glyph-lg' : ''} we-hero-glyph-fallback" style="display:none;font-size:${n.glyph.length>2?9:isBig?24:14}px" x="${n.x}" y="${n.y + (isBig ? 6 : 4.5)}" text-anchor="middle">${escHtml(n.glyph)}</text>
             <circle class="we-hero-ring-top" cx="${n.x}" cy="${n.y}" r="${n.r}"${ringStyle}></circle>
           `;
         }
         return `
           <circle class="we-hero-disc" cx="${n.x}" cy="${n.y}" r="${n.r}" fill="url(#we-sg-hue-${n.hueSlot})"${ringStyle}></circle>
-          <text class="we-hero-glyph ${isBig ? 'we-hero-glyph-lg' : ''}" x="${n.x}" y="${n.y + (isBig ? 6 : 4.5)}" text-anchor="middle">${escHtml(n.glyph)}</text>
+          <text class="we-hero-glyph ${isBig ? 'we-hero-glyph-lg' : ''}" x="${n.x}" y="${n.y + (isBig ? 6 : 4.5)}" style="font-size:${n.glyph.length>2?(isBig?16:9):isBig?24:14}px" text-anchor="middle">${escHtml(n.glyph)}</text>
         `;
       };
 
@@ -1257,7 +1276,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       showPlaces: vs.showPlaces,
       onlySecret: vs.onlySecret,
       avatarResolver: options.avatarResolver || null,
-    });
+    }, evidence);
     layoutResult = layout;
 
     if (vs.selectedId && !layout.nodes.some(n => n.id === vs.selectedId)) {
@@ -1327,9 +1346,9 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
             const clipId = `we-clip-ep-${idx}`;
             const imgR = 12;
             epClips.push(`<clipPath id="${clipId}"><circle cx="${n.x}" cy="${n.y}" r="${imgR}"></circle></clipPath>`);
-            shape = `${halo}<circle class="we-g-shape" cx="${n.x}" cy="${n.y}" r="13"></circle><image class="we-hero-img" href="${escHtml(n.avatarUrl)}" x="${n.x - imgR}" y="${n.y - imgR}" width="${imgR * 2}" height="${imgR * 2}" clip-path="url(#${clipId})" preserveAspectRatio="xMidYMid slice"></image><circle class="we-hero-ring-top" cx="${n.x}" cy="${n.y}" r="13"></circle>`;
+            shape = `${halo}<circle class="we-g-shape" cx="${n.x}" cy="${n.y}" r="13"></circle><image class="we-hero-img" href="${escHtml(n.avatarUrl)}" x="${n.x - imgR}" y="${n.y - imgR}" width="${imgR * 2}" height="${imgR * 2}" clip-path="url(#${clipId})" preserveAspectRatio="xMidYMid slice"></image><text class="we-hero-glyph we-hero-glyph-fallback" style="display:none;font-size:${n.glyph.length>2?5:9}px" x="${n.x}" y="${n.y+3}" text-anchor="middle">${escHtml(n.glyph)}</text><circle class="we-hero-ring-top" cx="${n.x}" cy="${n.y}" r="13"></circle>`;
           } else {
-            shape = `${halo}<circle class="we-g-shape" cx="${n.x}" cy="${n.y}" r="13"></circle>`;
+            shape = `${halo}<circle class="we-g-shape" cx="${n.x}" cy="${n.y}" r="13"></circle><text class="we-hero-glyph" style="font-size:${n.glyph.length>2?5:9}px" x="${n.x}" y="${n.y+3}" text-anchor="middle">${escHtml(n.glyph)}</text>`;
           }
         } else {
           const r = n.isSecret ? 9.5 : 8;
@@ -1363,29 +1382,40 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     detailHtml = formatEpistemicDetailHtml(selectedNode, layout.stats);
   }
 
+  const sky=vs.wide?'':closeView(layoutResult,state,vs,evidence);
+  const hasFocus=vs.mode==='relations'?!!layoutResult.focusActor:layoutResult.nodes.some(n=>n.kind==='fact');
+  const zoomTools=vs.wide||!sky;
+  const inChart=containerEl.ownerDocument?.activeElement;
+  const refocus=inChart&&containerEl.contains?.(inChart)?inChart:null;
   containerEl.innerHTML = `
-    <div class="we-canvas-wrap">
+    <div class="we-canvas-wrap ${sky?'we-sk-active':'we-sk-overview'}">
       <div class="we-canvas-bar">
         <div class="we-canvas-modes">
           <button type="button" class="menu_button menu_button_small we-canvas-toggle ${vs.mode === 'relations' ? 'we-active' : ''}" data-act="mode-relations">✦ 人物关系</button>
           <button type="button" class="menu_button menu_button_small we-canvas-toggle ${vs.mode === 'epistemic' ? 'we-active' : ''}" data-act="mode-epistemic">知情星轨</button>
-          ${barFiltersHtml}
+          <details class="we-sk-filters" ${vs.filtersOpen?'open':''}><summary>筛选与搜索</summary><div>${barFiltersHtml}</div></details>
         </div>
         <div class="we-canvas-right">
           <span class="we-canvas-count">${escHtml(countText)}</span>
-          <div class="we-canvas-zoom">
+          ${hasFocus&&vs.wide?'<button type="button" data-sky="full">返回近景</button>':''}
+          <div class="we-canvas-zoom" ${zoomTools?'':'hidden'}>
             <button type="button" class="menu_button menu_button_small" data-act="zoom-out" title="缩小">−</button>
             <button type="button" class="menu_button menu_button_small" data-act="zoom-reset" title="重置视图">${Math.round(vs.zoom * 100)}%</button>
             <button type="button" class="menu_button menu_button_small" data-act="zoom-in" title="放大">+</button>
           </div>
         </div>
       </div>
-      <div class="we-canvas-stage we-mode-${escHtml(vs.mode)}">${stageHtml}</div>
-      <div class="we-canvas-legend">${legendHtml}</div>
-      <div class="we-canvas-detail">${detailHtml}</div>
+      ${sky||`<div class="we-canvas-stage we-mode-${escHtml(vs.mode)}">${stageHtml}</div>
+      <div class="we-canvas-legend">${legendHtml}</div>`}
+      ${sky?`<details class="we-sk-extra"><summary>查看完整档案与操作</summary><div class="we-canvas-detail">${detailHtml}</div></details>`:`<div class="we-canvas-detail">${detailHtml}</div>`}
     </div>
   `;
-
+  if(refocus){
+    const id=refocus.dataset;
+    const target=Array.from(containerEl.querySelectorAll('button,select')).find(b=>
+      ['act','sky','skyNode','skyEvent'].some(k=>id?.[k]!==undefined&&id[k]===b.dataset?.[k]));
+    target?.focus?.({preventScroll:true});
+  }
   if (!containerEl.__weCanvasBound) {
     containerEl.__weCanvasBound = true;
     let panDragging = false;
@@ -1399,6 +1429,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       const ctx = containerEl.__weCanvasRenderArgs;
       const cur = viewStates.get(containerEl);
       if (!ctx || !cur) return;
+      cur.filtersOpen=!!containerEl.querySelector?.('.we-sk-filters')?.open;
       renderGraphCanvas(containerEl, ctx.state, {
         ...ctx.options,
         mode: cur.mode,
@@ -1441,12 +1472,21 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     containerEl.addEventListener('pointerup', endPan);
     containerEl.addEventListener('pointercancel', endPan);
 
+    containerEl.addEventListener('toggle', e => {
+      const cur=viewStates.get(containerEl);
+      if(cur && e.target?.classList?.contains('we-sk-filters'))cur.filtersOpen=e.target.open;
+    },true);
     containerEl.addEventListener('change', e => {
+      if(e.target?.closest?.('[data-sky-event]')){
+        const cur=viewStates.get(containerEl);
+        cur.event=e.target.value;cur.leaf=0;cur.selectedId=null;
+        rerender();return;
+      }
       const sel = e.target?.closest?.('.we-canvas-focus-sel');
       if (!sel) return;
       const cur = viewStates.get(containerEl);
       if (!cur) return;
-      cur.focusActorId = sel.value || null;
+      cur.leaf=0;cur.focusActorId = sel.value || null;
       cur.selectedId = null;
       rerender();
     });
@@ -1465,6 +1505,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     // 头像图片加载失败时隐藏图元并显示兜底首字印记
     containerEl.addEventListener('error', e => {
       const target = e.target;
+      if(target?.matches?.('.we-sk-disc img')){target.remove();return;}
       if (target?.classList?.contains('we-hero-img')) {
         try { target.style.display = 'none'; } catch { /* ignore */ }
         const fb = target.parentNode?.querySelector?.('.we-hero-glyph-fallback');
@@ -1476,7 +1517,20 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       const ctx = containerEl.__weCanvasRenderArgs;
       const cur = viewStates.get(containerEl);
       if (!ctx || !cur) return;
-
+      const control=e.target?.closest?.('[data-sky],[data-sky-node]');
+      if(control){
+        const {sky,skyNode}=control.dataset;
+        if(sky==='play'){playChart(containerEl);return}
+        if(sky==='full'){cur.wide=!cur.wide;}
+        else if(sky==='prev'||sky==='next'){
+          const pages=Number(control.parentNode?.dataset?.pages)||1;
+          cur.leaf=(cur.leaf+pages+(sky==='next'?1:-1))%pages;
+          cur.selectedId=null;
+        }else if(skyNode){cur.selectedId=skyNode;}
+        rerender();
+        if(skyNode)playChart(containerEl,skyNode);
+        return;
+      }
       const editAvatarBtn = e.target?.closest?.('[data-edit-avatar]');
       if (editAvatarBtn) {
         const aid = editAvatarBtn.dataset?.editAvatar;
@@ -1510,6 +1564,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
         if (aid) {
           cur.mode = 'relations';
           cur.focusActorId = aid;
+          cur.leaf = 0;
           cur.selectedId = null;
           rerender();
         }
@@ -1519,6 +1574,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       const actBtn = e.target?.closest?.('[data-act]');
       if (actBtn) {
         const act = actBtn.dataset?.act;
+        if (act?.startsWith('mode-') || act?.startsWith('toggle-')) cur.leaf = 0;
         if (act === 'mode-relations') { cur.mode = 'relations'; cur.selectedId = null; }
         else if (act === 'mode-epistemic') { cur.mode = 'epistemic'; cur.selectedId = null; }
         else if (act === 'toggle-unlinked') cur.showUnlinked = !cur.showUnlinked;

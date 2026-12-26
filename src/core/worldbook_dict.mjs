@@ -13,7 +13,7 @@ import {
   titleOfEntry,
 } from './bookschema.mjs';
 import { buildCanonical, normalizeEntityName, slugEntityName } from './normalize.mjs';
-import { isPseudoActorName, isActorIgnored } from './delta.mjs';
+import { isPseudoActorName, isActorIgnored, actorLinks } from './delta.mjs';
 
 export const MAX_PROFILE_SNIPPET_CHARS = 180;
 export const MAX_RICH_PROFILE_CHARS = 520;
@@ -242,7 +242,8 @@ export function buildWorldbookDictionary(books, options = {}) {
 
   for (const book of list) {
     for (const rawEntry of entryArray(book)) {
-      if(rawEntry?.disable || rawEntry?.disabled || rawEntry?.enabled===false)continue;
+      if(rawEntry?.disable || rawEntry?.disabled || rawEntry?.enabled===false||
+          rawEntry?.constant===false||rawEntry?.currentSelection&&!rawEntry.nameOnly||/<%|%>|{{|}}|^\s*@@/m.test(rawEntry?.content))continue;
       rawEntries++;
       const rawTitle = titleOfEntry(rawEntry);
       if (!isLikelyCharacterEntry(rawEntry, rawTitle)) {
@@ -255,6 +256,16 @@ export function buildWorldbookDictionary(books, options = {}) {
         continue;
       }
 
+      // A host-selected static profile is only a name to check against
+      // actual story text. No aliases, profile, faction or warm-up.
+      if(rawEntry.nameOnly){
+        if(name===rawTitle&&!byKey.has(keyLower(name))){
+          const item={name,kind:'actor',aliases:[],keywords:[name],nameOnly:true,
+            profileSnippet:'',richProfile:'',faction:'',region:'',rawLen:0};
+          entries.push(item);indexEntryKeys(byKey,item);
+        }
+        continue;
+      }
       const rawKeys = collectRawKeys(rawEntry);
       const parenAliases = extractParenAliases(rawTitle, rawEntry.content, rawKeys);
       const bodyAliases = extractBodyAliases(rawEntry.content, name);
@@ -313,6 +324,7 @@ export function buildWorldbookDictionary(books, options = {}) {
 
   // 并入持久化的「副 API 字典补漏」补充人物卡（0 污染图谱，按需激活照常生效）
   for (const extra of Array.isArray(options.extraEntries) ? options.extraEntries : []) {
+    if(/<%|%>|^\s*@@/m.test([extra?.name,extra?.richProfile,extra?.profile,extra?.profileSnippet].join('\n')))continue;
     const name = normalizeEntityName(extra?.name || '');
     if (!name || isPseudoActorName(name)) continue;
     const aliasList = (Array.isArray(extra?.aliases) ? extra.aliases : [])
@@ -531,7 +543,7 @@ export function pickWarmupActorsFromDict(state, dict, options = {}) {
 
   const scored = [];
   for (const entry of dict.entries) {
-    if (!entry?.name || isPseudoActorName(entry.name) || isActorIgnored(state, entry.name)) continue;
+    if (entry?.nameOnly || !entry?.name || isPseudoActorName(entry.name) || isActorIgnored(state, entry.name)) continue;
     const keys = [entry.name, ...(entry.aliases || [])].map(keyLower).filter(Boolean);
     if (keys.some(k => existingKeys.has(k) || excludeLower.has(k))) continue;
 
@@ -576,50 +588,35 @@ export function pickWarmupActorsFromDict(state, dict, options = {}) {
  * 一键清理旧存档中「批量导入但从未出场、无任何事实/认知边/暗线关联」的世界书僵尸角色。
  * 绝不删除任何事实、认知边或活跃角色。
  */
-export function pruneZombieWorldbookActors(state) {
+export function pruneZombieWorldbookActors(state, prefs = {}) {
   if (!state || !Array.isArray(state.actors)) {
     return { removedActors: 0, removedNames: [], remainingActors: 0, keptFacts: state?.facts?.length || 0 };
   }
 
-  const referencedIds = new Set();
-  for (const f of state.facts || []) {
-    for (const eid of f?.entities || []) {
-      if (typeof eid === 'string' && eid) referencedIds.add(eid);
-    }
-  }
-  for (const g of state.grants || []) {
-    if (g?.actorId) referencedIds.add(g.actorId);
-    if (g?.sourceNpcId) referencedIds.add(g.sourceNpcId);
-  }
-  for (const arc of state.arcs || []) {
-    for (const aid of arc?.actors || []) {
-      if (aid) referencedIds.add(aid);
-    }
-  }
-  for (const fl of state.flags || []) {
-    if (fl?.actorId) referencedIds.add(fl.actorId);
-    for (const eid of fl?.entities || []) {
-      if (eid) referencedIds.add(eid);
-    }
-  }
-
+  // Manual cleanup may release only recognisable, never-activated imports.
+  // New or private fields can carry ownership that this version cannot verify.
+  const plain = new Set(['id','name','aliases','place','faction','goal','schedule','abilities',
+    'alive','lastSeenFloor','fromWorldbook','fromLlm','activatedFromText']);
+  const selected = state.actors.filter(a=>a && (a.fromWorldbook || a.fromLlm) &&
+    a.id && a.name && a.alive!==false && !a.activatedFromText && a.lastSeenFloor==null &&
+    Object.keys(a).every(key=>plain.has(key)));
+  const referenced = actorLinks(state,selected,prefs);
+  const remove = new Set(referenced ? selected.filter(a=>!referenced.has(a.id)) : []);
   const removedNames = [];
   const kept = [];
   for (const a of state.actors) {
-    if (!a) continue;
-    const isImported = Boolean(a.fromWorldbook || a.fromLlm);
-    const hasActivity = referencedIds.has(a.id)
-      || Number.isFinite(a.lastSeenFloor)
-      || a.activatedFromText === true;
-
-    if (isImported && !hasActivity) {
-      removedNames.push(a.name || a.id);
-      continue;
-    }
-    kept.push(a);
+    if (!remove.has(a)) { kept.push(a); continue; }
+    removedNames.push(a.name || a.id);
+    if (state.entityKinds) delete state.entityKinds[a.id];
   }
-
-  state.actors = kept;
+  if (removedNames.length) {
+    const ids = new Set([...remove].map(a=>a.id));
+    for (const [key,id] of Object.entries(state.canonical||{})) {
+      if (ids.has(id)) delete state.canonical[key];
+    }
+    state.actors = kept;
+    buildCanonical(state);
+  }
   return {
     removedActors: removedNames.length,
     removedNames,

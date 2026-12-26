@@ -56,20 +56,27 @@ export function importKnots(state,preview){
  }
  return count;
 }
-export function protectKnots(messages,bridge,mask){
- try{
-  if(bridge?.getStatus?.()?.status!=='ready')return;
+export function knotSources(bridge,hostChatId) {
+ try {
+  const status=bridge?.getStatus?.();
+  if(status?.status!=='ready')return [];
   const q=bridge.getPromptSnapshot?.();
-  if(q?.status!=='ready')return;
-  for(const block of [q.recall?.text,q.prequel?.text]){
-   if(!block||typeof block!=='string')continue;
-   for(const m of messages){
-    if((m.role==='system'||m.is_system)&&typeof m.content==='string'&&m.content.includes(block)){
-     m.content=m.content.split(block).join(block.split(/(<[^>]*>|\n)/g).map(x=>!x.trim()||x.startsWith('<')?x:mask(x)).join(''));
-    }
-   }
-  }
- }catch{}
+  if(q?.status!=='ready')return [];
+  if(q.scope==='latest-prepared' && hostChatId!=null && status.identity?.hostChatId!=null &&
+     String(status.identity.hostChatId)!==String(hostChatId))return [];
+  if(q.scope==='latest-prepared' && ['qqjChatId','hostChatId'].some(k=>status.identity?.[k]!=null&&q.identity?.[k]!==status.identity[k]))return [];
+  return [q.recall?.text,q.prequel?.text].filter(v=>typeof v==='string'&&v.trim());
+ } catch {return [];}
+}
+export function protectKnots(messages,bridge,mask){
+ for(const block of new Set(knotSources(bridge))){
+  const hits=messages.filter(m=>(m.role==='system'||m.is_system)&&typeof m.content==='string'&&m.content.includes(block));
+  if(hits.length!==1)continue;
+  const m=hits[0], i=m.content.indexOf(block);
+  if(i!==m.content.lastIndexOf(block))continue;
+  const body=block.split(/(<[^>]*>|\n)/g).map(x=>!x.trim()||x.startsWith('<')?x:mask(x)).join('');
+  m.content=m.content.slice(0,i)+body+m.content.slice(i+block.length);
+ }
 }
 export function initSlots(s){
  if(!Array.isArray(s.apiSlots)||s.apiSlots.length!==3){

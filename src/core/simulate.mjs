@@ -5,11 +5,22 @@
 // - 深度剧场档（runDeepWorldPipeline）：1) 总导演选角(1) -> 2) N 位角色各自独立知情视角演绎(N) -> 3) 合流汇总官(1)（2+N 次调用）
 // 硬约束：不造实体、传谣须过知情硬校验、独立视角物理防全知、必须传 provider（严禁回落主线）。
 import { describeCandidate } from './heat.mjs';
-import { visibleFactIds } from './filter.mjs';
+import { knowledgeView, narrativeText, relay, appendGrant, witnessScope, effectiveDynamicProfile, effectiveActorGoal } from './knowledge.mjs';
 import { ensureArcs, activeArcs, applyDirectorUpdates, needsCompaction, applyCompaction } from './arcs.mjs';
 import { extractStoryDigest, isNonStoryReply, isNonStoryUserInput } from './mode_guard.mjs';
 import { lookupActorProfile, expandExcludeAliases, pickWarmupActorsFromDict, isInvalidWorldbookPlaceName } from './worldbook_dict.mjs';
 import { formatMacroWorldBrief, extractWorldLoreSummary } from './macro_world.mjs';
+// Legacy prompt rendering reads only the persisted deadline. Keep both
+// clocks aligned with the domain check without importing application code.
+function expiredInPrompt(fact, state) {
+  const change = fact.dailyChange;
+  if (!change) return false;
+  const day = state.clock?.day;
+  if (change.expiresOnDay != null && Number.isSafeInteger(day) && day >= change.expiresOnDay) return true;
+  if (change.expiresAtHours == null) return false;
+  const hours = state.living?.worlds?.find(w => w?.name === fact.world)?.hours;
+  return Number.isFinite(hours) && hours >= change.expiresAtHours;
+}
 
 export const MAX_EVENTS = 6;
 export const MAX_MOVES = 8;
@@ -55,8 +66,9 @@ function resolveSimReadConfig({ recentFloorCount, maxContextChars, defaultBaseTu
 }
 
 /** 滚动更新角色「当前动态状态与成长演进」（800 字防失控安全阀，不腰斩正常成长段落） */
-export function updateActorDynamicProfile(actor, shiftText, { floor = null } = {}) {
+export function updateActorDynamicProfile(actor, shiftText, { floor = null, growth = null, state = null, world = null } = {}) {
   if (!actor || typeof actor !== 'object') return false;
+  if (growth?.apply) return growth.apply(actor, { state, floor, world });
   const clean = String(shiftText || '').replace(/\s+/g, ' ').trim();
   if (!clean) return false;
   if(Number.isFinite(floor) && actor.dynamicProfileFloor!==floor){
@@ -69,7 +81,7 @@ export function updateActorDynamicProfile(actor, shiftText, { floor = null } = {
   return true;
 }
 
-export function applyProfileShifts(state, shifts = [], { floor = null } = {}) {
+export function applyProfileShifts(state, shifts = [], { floor = null, gate = null, world = null } = {}) {
   if (!state || !Array.isArray(state.actors) || !Array.isArray(shifts) || !shifts.length) return 0;
   let count = 0;
   for (const item of shifts) {
@@ -77,7 +89,10 @@ export function applyProfileShifts(state, shifts = [], { floor = null } = {}) {
     const profile = String(item?.profile || item?.dynamicProfile || '').trim();
     if (!who || !profile) continue;
     const actor = state.actors.find(a => a && (a.name === who || (Array.isArray(a.aliases) && a.aliases.includes(who))));
-    if (actor && updateActorDynamicProfile(actor, profile, { floor })) count++;
+    if (!actor) continue;
+    const growth = gate?.forActor ? gate.forActor(actor.name) : null;
+    if (gate?.forActor && !growth) continue;
+    if (updateActorDynamicProfile(actor, profile, { floor, growth, state, world })) count++;
   }
   return count;
 }
@@ -103,48 +118,52 @@ function validPlacesText(state, limit = 60) {
     .join('、') || '（无）';
 }
 
+const RECORD_STYLE = '用简洁、自然的现代中文记录事实。沿用原作的称呼、时代和表达习惯，不替角色卡指定叙事风格。';
 export const DEFAULT_SIM_PROMPTS = Object.freeze({
   director: [
-    '你是后台世界导演。请依据当前已发生剧情、各角色自身动机与局势推进暗线与短期目标，只做全局调度，不写具体台词。',
+    '你是后台世界导演。根据已经发生的事和人物动机安排下一步，只做计划，不写对白。',
+    RECORD_STYLE,
     '',
     '规则：',
-    '1. 只能使用「候选角色」和「已知地点」中已有的名字，严禁创造新人物或新地点；严禁推演主角本人或当前正与主角同场对话的同伴，仅在存在合理动机时才令角色牵涉主角。',
-    '2. 严格贴合当前聊天的世界观、时间跨度与题材，不串戏、不重复最近剧情（含「平行视角/与此同时」）已演过的内容；若平行视角已写某人刚做完某事，请顺接下一步，勿倒带重演。',
-    '3. 进行中的暗线最多 5 条；已有暗线推进时用 arcUpdates 更新（status 仅取 active / paused / resolved / abandoned），确有新冲突且未满 5 条再添 newArcs。',
-    '4. 角色短期意图有变化时用 actorGoals 更新，并只将有必要行动的候选人原名写入 focusActors，无需行动时返回空数组；若某角色在最近剧情中出现明显性格成长/立场转折，或新登场原创角色首次展露鲜明性情，可用可选字段 profileShifts 记录其最新性格状态（无明显变化不写）。',
+    '1. 只能用候选角色和已知地点。不要安排玩家或与玩家同场的角色行动。其他人只有在动机充分时才会联系玩家。',
+    '2. 遵循当前题材和故事时间。最近剧情或平行视角已经写过的事不要重演，从已确认的结果继续。',
+    '3. 最多保留 5 条进行中的线索。已有线索用 arcUpdates 更新，status 只能填 active、paused、resolved 或 abandoned。确有新冲突且还有空位时才填 newArcs。',
+    '4. 目标变化写入 actorGoals。focusActors 只列本轮有行动依据的角色原名，允许空数组。只有剧情证实的性格或立场变化才写入 profileShifts。',
     '5. 只输出 JSON，不要解释。',
     '',
     '输出格式：',
-    '{"arcUpdates":[{"id":"arc_xxx","stage":2,"status":"active","summary":"进度描述","nextHook":"下一步伏笔"}],',
-    ' "newArcs":[{"title":"暗线标题","actors":["角色名"],"places":["地点名"],"maxStage":4,"summary":"起因","nextHook":"下一步动向"}],',
+    '{"arcUpdates":[{"id":"arc_xxx","stage":2,"status":"active","summary":"进度描述","nextHook":"下一步线索"}],',
+    ' "newArcs":[{"title":"线索标题","actors":["角色名"],"places":["地点名"],"maxStage":4,"summary":"起因","nextHook":"下一步动向"}],',
     ' "actorGoals":[{"who":"角色名","goal":"短期目标"}],',
-    ' "profileShifts":[{"who":"角色名","profile":"可选：最新性格状态/成长演进（无重大变化则省略该项）"}],',
+    ' "profileShifts":[{"who":"角色名","profile":"可选：性格或立场的变化（无重大变化则省略该项）"}],',
     ' "focusActors":["角色名"],',
     ' "directorNote":"本轮局势要点"}',
   ].join('\n'),
 
   actorSim: [
-    '你是后台角色演绎器。依据导演调度与当前局势，推演各角色在暗处的行动、位置移动与消息传播。',
+    '你是后台角色演绎器。根据计划和当前情况，记录每个角色做了什么、去了哪里、把哪些信息告诉了谁。',
+    RECORD_STYLE,
     '',
     '规则：',
-    '1. 只能使用「候选角色」和「已知地点」中出现过的名字，禁止发明新人物或新地点；严禁让主角本人或当前正与主角同场的同伴作为后台事件主体。',
-    '2. 贴合当前题材，不重复或倒带「最近剧情」与「平行视角/与此同时」已发生的事（若已写过某人刚做完某事，只顺接下一步或写他人）。',
-    '3. events 最多 6 条：what 直接以动作开头（不重复写人名、地名或句号）；私密行动标 "isSecret":true 并用 "visibleClue" 写路人可见的表面痕迹（不泄密）。',
+    '1. 使用候选角色和已知地点中的名字。不要新建人物或地点，不要安排玩家和当前同场的角色在后台行动。',
+    '2. 沿用当前题材。最近剧情或平行视角写过的行动不重复，只记录之后的变化。',
+    '3. events 最多 6 条。what 以动作开头，不重复人名、地名或句号。私密行动标记 "isSecret":true。visibleClue 只写旁人能观察到的痕迹，不透露秘密。',
     '4. keywords 填 1~3 个具体动作或物件词（至少两字），不要只填人名或地名。',
-    '5. moves 写角色移动；spreads 写知情者把「现有可传播事实」的 factId 传给他人，严禁不知情者传播！mode 仅取 HEARSAY（转述）或 RUMOR_FALSE（谣言）。',
-    '6. 世界自主运转，若有重大动向会自然外溢成普通人也能察觉的公开风声/异象，请用 publicRipple 写一句公开风声（路人议论、告示、商队异动或远处可见光痕；严禁泄露任何私密阴谋，没有可留空）。',
+    '5. 移动时在 events 和 moves 使用一致的地点和依据。spreads 写知情者把「现有可传播事实」的 factId 传给他人，严禁不知情者传播！mode 仅取 HEARSAY（转述）或 RUMOR_FALSE（谣言）。',
+    '6. publicRipple 可写一句当地人能核实的公开变化，比如某处暂停开放。不要公开原因不明的内部信息，没有就留空。',
     '7. 只输出 JSON，不要解释。',
     '',
     '输出格式：',
     '{"events":[{"who":"角色名","where":"地点名","what":"动作描述","keywords":["关键词"],"witnesses":["在场角色名"],"isSecret":false,"visibleClue":""}],',
-    ' "moves":[{"who":"角色名","to":"已知地点名"}],',
+    ' "moves":[{"who":"角色名","to":"已知地点名","basisFactId":"已有出发记录编号"}],',
     ' "spreads":[{"from":"传播者","to":"接收者","factId":"已有事实id","mode":"HEARSAY","distortedContent":"听到的版本或谣言，忠实转述可留空"}],',
-    ' "publicRipple":"一句话公开外溢风声（不泄密，没有可留空）",',
+    ' "publicRipple":"一句话公开变化（不泄密，没有可留空）",',
     ' "summary":"一句世界概况"}',
   ].join('\n'),
 
   compactor: [
-    '你是世界账本整理压缩官。请把既有背景进展与已完结暗线提炼为简明纪要，并精简仍在进行的暗线文本。',
+    '你负责整理已有记录。概括已经发生的事，简化仍在进行中的线索，保持人物、时间和因果一致。',
+    RECORD_STYLE,
     '',
     '规则：',
     '1. worldDigest 不超过 220 字，概括长期有效的大局变化；',
@@ -155,13 +174,14 @@ export const DEFAULT_SIM_PROMPTS = Object.freeze({
   ].join('\n'),
 
   lite: [
-    '你是世界后台的推演器。根据下面的剧情，推测同一时间段里主角视野之外的其他角色在做什么。',
+    '你负责推演玩家视野以外的角色。只考虑这段时间内他们有条件完成的事。',
+    RECORD_STYLE,
     '',
     '规则：',
-    '1. 只能使用「候选角色」和「已知地点」里出现过的名字；不要发明新人物或新地点；严禁推演主角本人或当前正与主角同场的同伴。',
-    '2. 每位角色一件事，最多 6 条。what 直接以动作开头，只写客观发生的事，不写心理活动和猜测，必须推进到新状态/新去向，禁止重复上轮已演过的动作或「平行视角/与此同时」已写完的事件。',
+    '1. 只使用候选角色和已知地点中的名字。不要添加人物和地点，不要安排玩家或同场的角色行动。',
+    '2. 每位角色最多一件事，共不超过 6 条。what 以动作开头，写明实际变化。不要写心理猜测，也不要重复最近剧情或平行视角中的行动。',
     '3. witnesses 填当时真正看见的人，没有别人就只填他自己。',
-    '4. keywords 填 1~3 个具体事件词（动作或物件，至少两字），不要只填地名或人名；可用 publicRipple 写一句公开外溢风声（不泄密）。',
+    '4. keywords 选 1 到 3 个具体动作或物品词，每个至少两个字。publicRipple 只写他人有机会知道的公开变化，没有则留空。',
     '5. 如果这一轮没有值得记的事，返回 {"events":[],"summary":""}。',
     '6. 只输出 JSON，不要解释。',
     '',
@@ -170,62 +190,65 @@ export const DEFAULT_SIM_PROMPTS = Object.freeze({
   ].join('\n'),
 
   deepDirector: [
-    '你是深度剧场模式的总导演。请统筹主角视野之外的暗线大局，并在不触碰主角与在场同伴的前提下，点名本轮要独立登场的 N 位离线角色、戏剧切入点及人物交锋/传讯编排。',
+    '你是深度剧场模式的总导演。根据人物动机、时间和地点，选择需要在后台独立行动的角色，说明行动原因及可能的联系。不要代替玩家或同场角色行动。',
+    RECORD_STYLE,
     '',
     '规则：',
-    '1. 只能使用「候选角色」和「已知地点」里已有的名字；严禁点名主角本人或当前与主角同场的同伴，仅在存在合理动机时才令角色行动牵涉主角。',
-    '2. 按需挑选有行动依据的离线角色，不必凑满；无行动需求时返回空 cast 并在 directorNote 说明原因，优先避开刚演过的「冷却」角色；每位角色都要给出具体且区别于上轮的实质新冲突/新行动切入点（hook，写清因果与动机），严禁原地重复。',
-    '3. 进行中暗线最多 5 条；推进已有暗线写 arcUpdates，确有新矛盾且未满 5 条再添 newArcs，同时写清楚逼近主线的 nextHook。',
-    '4. 如需安排两位角色在本轮产生交涉/会面/传讯（interactions，最多 2 条），同区可用 "in_person"，异地请用 "message"，严格用候选角色名与议题。',
-    '5. 仅当最新剧情反映出某角色发生明显性格成长/立场转变或新角色首次展露鲜明性情时，可用可选字段 profileShifts 记录（平时省略）。',
+    '1. 用候选表中的角色名和已知地点名。只有角色确有理由时才让行动与玩家相关。',
+    '2. 按实际需要选人，不凑人数。无需行动时返回空 cast，在 directorNote 说明原因。尽量避免刚行动过的角色。hook 写明这次行动的原因和新进展。',
+    '3. 进行中的线索最多 5 条。已有线索用 arcUpdates，有新冲突且未满 5 条才用 newArcs。nextHook 写下一步可能出现的联系。',
+    '4. 需要联系时填 interactions，最多 2 条。当面交谈用 in_person，异地实时联系用 message 并填 via 和 routeFactId。写明双方姓名与话题，未送达的消息不得当场回应。',
+    '5. 只有最新剧情明确显示性格或立场变化时才填写 profileShifts。',
     '6. 只输出 JSON，不要解释。',
     '',
     '输出格式：',
-    '{"cast":[{"who":"角色名","hook":"本轮必须推进的新冲突、动机或行动切入点","placeHint":"已知地点名"}],',
-    ' "interactions":[{"from":"发起角色","to":"响应角色","channel":"in_person","topic":"交涉议题"}],',
-    ' "arcUpdates":[{"id":"arc_xxx","stage":2,"status":"active","summary":"进度","nextHook":"下一步伏笔"}],',
-    ' "newArcs":[{"title":"暗线标题","actors":["角色名"],"places":["地点名"],"maxStage":4,"summary":"起因","nextHook":"下一步动向"}],',
+    '{"cast":[{"who":"角色名","hook":"已有行动依据","dependsOn":[],"placeHint":"已知地点名"}],',
+    ' "interactions":[{"from":"发起角色","to":"响应角色","channel":"in_person","topic":"联系内容"}],',
+    ' "arcUpdates":[{"id":"arc_xxx","stage":2,"status":"active","summary":"进度","nextHook":"下一步线索"}],',
+    ' "newArcs":[{"title":"线索标题","actors":["角色名"],"places":["地点名"],"maxStage":4,"summary":"起因","nextHook":"下一步动向"}],',
     ' "actorGoals":[{"who":"角色名","goal":"更新后短期目标"}],',
-    ' "profileShifts":[{"who":"角色名","profile":"可选：最新性格状态与成长演进"}],',
+    ' "profileShifts":[{"who":"角色名","profile":"可选：性格或立场的变化"}],',
     ' "directorNote":"本轮宏观与后台局势要点"}',
   ].join('\n'),
 
   deepActor: [
-    '你是后台单一角色的独立扮演者。请依据「当前性格状态」「个人记忆」「时间跨度」与「当前客观局势切入点」自然推演行动。',
+    '你是后台单一角色的独立扮演者。根据这个人知道的事、当前性格和实际经过的时间，判断他会怎么做。',
+    RECORD_STYLE,
     '',
     '规则（红线）：',
-    '1. 严守知情边界与设定优先：你不知道他人未告知你的秘密！若上方给出「当前性格状态与成长演进」，其优先级高于「早期初始背景」；若要散播消息（spreads），factId 必须严格来自「本人可转述事实」，严禁编造。',
-    '2. 写出有实质因果与画面感的推进：events 中 what 直接以动作开头，写清【具体动作 + 关键物件/话术 + 产生的新局面】，避免空洞电报句；若有私密谋划标 "isSecret":true，并用 "visibleClue" 写旁人可见的客观痕迹（不泄密）。仅在存在合理动机时才牵涉主角，严禁替主角做决定。',
-    '3. 地点仅限「已知地点」表内已有名字；moveTo 填移动去向地名（无移动留空）；goal 填更新后短期目标（无变化留空）。',
-    '4. 若需当面回应或发消息给另一角色，用 messageTo；若确实打算近期接近主角或现身当前主线场景，填 approachCue，否则置 null；若经历本轮出现明显性格/立场转折（或你无早期背景需要定格当前性格特征），可用 profileShift 更新一句话/一段话当前性格状态（无重大变化留空）。',
-    '5. 若行动外溢成路人能察觉的声响/动静/传闻，用 rippleHint 写不泄密的感官风声（没有可留空）。',
+    '1. 只使用本人知道的信息。当前性格和经历优先于早期背景。spreads 中的 factId 只能来自本人可转述的事实列表。',
+    '2. events 的 what 以动作开头，写出具体做法和实际结果。私下行动标记 "isSecret":true，visibleClue 只写外人能观察到的现象。没有合理动机就不要牵涉玩家。',
+    '3. 移动时用 moveTo 填已知地点。goal 写更新后的短期目标。没有变化的字段留空。',
+    '4. 实际发出的消息或当面回应写入 messageTo。近期有明确计划进入当前场景才填 approachCue，否则为 null。性格或立场有明确变化时才填写 profileShift。',
+    '5. rippleHint 只写其他人可以观察到的变化，不说明秘密。没有就留空。',
     '6. 只输出 JSON，不要解释。',
     '',
     '输出格式：',
-    '{"events":[{"where":"已知地点名","what":"以动作开头、含具体细节与结果的新进展","keywords":["动作或物件词"],"witnesses":["在场角色名"],"isSecret":false,"visibleClue":""}],',
+    '{"dependsOn":[],"events":[{"where":"已知地点名","what":"以动作开头、含具体细节与结果的新进展","keywords":["动作或物件词"],"witnesses":["在场角色名"],"isSecret":false,"visibleClue":""}],',
     ' "moveTo":"已知地点名或空",',
     ' "goal":"更新后短期目标或空",',
     ' "profileShift":"",',
     ' "spreads":[{"to":"已知角色名","factId":"本人知情的factId","mode":"HEARSAY","distortedContent":""}],',
     ' "messageTo":[{"to":"已知角色名","content":"实际发出的信息或当面说的话"}],',
-    ' "approachCue":{"intent":"仅当你确定近期主动接近主角或现身主线场景时填写意图与由头，否则整项填null","channel":"登门/埋伏/传讯","urgency":"medium"},',
-    ' "rippleHint":"可感知的外界风声线索或空"}',
+    ' "approachCue":{"intent":"仅当你确定近期主动接近主角或现身主线场景时填写目的和理由，否则整项填null","channel":"符合设定的联系方式","urgency":"medium"},',
+    ' "rippleHint":"可观察到的外部变化或空"}',
   ].join('\n'),
 
   deepSynth: [
-    '你是深度剧场模式的合流汇总官。多位离线角色刚刚在各自独立知情视角下完成了本轮行动，请收束大局：更新暗线推进与即将汇入主线的伏笔，并提炼具象感官型公开风声供主线正文自然承接。',
+    '你负责汇总本轮已经完成的行动，更新相关线索，区分内部事实和外部可以观察到的结果。',
+    RECORD_STYLE,
     '',
     '规则：',
-    '1. 进行中暗线严格最多 5 条；根据本轮角色实际行动推进已有暗线 stage 或补充 nextHook（写明下一步如何与主角所在局势交汇），无必要不乱开新线。',
-    '2. publicRipples 输出 0~3 条有证据且普通路人、新闻/通讯、巡逻或环境层面能察觉的具象外界风声（严禁泄露角色未公开的阴谋或秘密！）。',
-    '3. summary 清晰完整地概括本轮世界后台最新态势与各条线的因果去向（建议 120~350 字），不强求压缩成一句电报。',
+    '1. 同时进行的线索最多 5 条。根据已完成的行动更新 stage 或 nextHook。没有新依据时保持原状。',
+    '2. publicRipples 只写有证据、普通人能直接观察到或通过可靠渠道听到的变化，共 0 到 3 条。不要泄露未公开的计划或秘密。',
+    '3. summary 用 120 到 350 字概括变化及原因，区分已经发生的事和后续可能性。',
     '4. 只输出 JSON，不要解释。',
     '',
     '输出格式：',
-    '{"arcUpdates":[{"id":"arc_xxx","stage":2,"status":"active","summary":"进度","nextHook":"即将逼近主线的伏笔"}],',
+    '{"arcUpdates":[{"id":"arc_xxx","stage":2,"status":"active","summary":"进度","nextHook":"与当前剧情的可能联系"}],',
     ' "newArcs":[],',
-    ' "publicRipples":["具象外界风声1","具象外界风声2"],',
-    ' "summary":"本轮后台最新大局态势与因果脉络"}',
+    ' "publicRipples":["公开变化1","公开变化2"],',
+    ' "summary":"本轮变化及原因"}',
   ].join('\n'),
 });
 
@@ -315,46 +338,67 @@ export function recentTurns(chat, turns = RECENT_TURNS, options = {}) {
   return out;
 }
 
-function recentSimFactsForCandidates(state, candidates = [], limit = 5) {
-  const candIds = new Set((candidates || []).map(c => c?.actor?.id).filter(Boolean));
+function castContext(state, candidates = [], floor) {
+  const knowledge = knowledgeView(state,floor);
+  const ids = candidates.map(c => c.actor.id);
+  const excerpt = (s, limit) => clip(knowledge.redact(s, ids), limit);
+  // Redact dynamic fields that bypass recent-turn extraction as well.
+  const render = (value, limit) => knowledge.redact(value,ids).slice(0,limit);
+  return { knowledge, excerpt, render };
+}
+
+// Macro work has no individual viewer. Use the same reader before clipping.
+export function publicExcerpt(state,floor){
+  return castContext(state,[],floor).render;
+}
+
+function recentSimFactsForCandidates(state, candidates, limit, knowledge) {
+  const candIds = (candidates || []).map(c => c?.actor?.id).filter(Boolean);
   const out = [];
   for (let i = (state?.facts || []).length - 1; i >= 0 && out.length < limit; i--) {
     const f = state.facts[i];
     if (!f || f.origin !== 'sim') continue;
-    if (candIds.size && f.entities?.[0] && !candIds.has(f.entities[0])) continue;
-    out.push(`- ${clip(f.content, 65)}`);
+    if (f.entities?.[0] && !candIds.includes(f.entities[0])) continue;
+    const v = knowledge.shared(candIds, f.id);
+    if (v) {
+      const expired = expiredInPrompt(f, state);
+      const prefix = expired ? '[已过期历史，不再作为现行安排] ' : '';
+      out.push('- ' + prefix + clip(narrativeText(v), 65));
+    }
   }
   return out.join('\n');
 }
 
 /** 组装精简模式单步推演提示词 */
-export function buildSimPrompt({
+export function buildSimPrompt({floor,
   state, chat, candidates, snippets = [], worldbookDict = null, summarySoFar = '',
   customPrompt = '', customStoryTags = [], customExcludeTags = [], promptOnlyRegexes = [],
   worldLore = '', books = null, recentFloorCount, maxContextChars,
 }) {
   const cfg = resolveSimReadConfig({ recentFloorCount, maxContextChars, defaultBaseTurns: RECENT_TURNS });
+  const { knowledge, excerpt, render } = castContext(state, candidates, floor);
   const turns = recentTurns(chat, cfg.turns, { customStoryTags, customExcludeTags, promptOnlyRegexes });
   const turnText = turns
-    .map(t => `【${t.isUser ? '玩家' : t.name}】${clip(t.text, cfg.turnCap)}`)
+    .map(t => `【${t.isUser ? '玩家' : t.name}】${excerpt(t.text, cfg.turnCap)}`)
     .join('\n');
 
   const candLines = (candidates || [])
-    .map(x => `- ${describeCandidate(state, x, worldbookDict ? { worldbookDict, snippetLen: cfg.snippetLen } : undefined)}`)
+    .map(x => `- ${describeCandidate(state, x, {worldbookDict,snippetLen:cfg.snippetLen,visible:render})}`)
     .join('\n');
 
   const snippetText = (snippets || [])
-    .map(s => `- ${clip(s.title || '', 40)}：${clip(s.content || '', 300)}`)
+    .map(s => `- ${excerpt(s.title || '', 40)}：${excerpt(s.content || '', 300)}`)
     .join('\n');
-  const prevSim = recentSimFactsForCandidates(state, candidates, 4);
-  const macroBrief = formatMacroWorldBrief(state, { maxItems: 4, maxChars: cfg.richProfileMode ? 1200 : 340 });
+  const prevSim = recentSimFactsForCandidates(state, candidates, 4, knowledge);
+  const macroBrief = formatMacroWorldBrief(state, { visible:render, maxItems: 4, maxChars: cfg.richProfileMode ? 1200 : 340 });
   const loreText = worldLore || (books && cfg.loreCap > 0 ? extractWorldLoreSummary(books, { maxChars: cfg.loreCap }) : '');
 
   const prompt = [
     DEFAULT_SIM_PROMPTS.lite,
     formatCustomClause(customPrompt),
-    macroBrief ? '\n当前宏观大世界局势（供外部背景联动，勿剧透）：\n' + macroBrief : '',
-    loreText ? '\n世界观与势力设定（0调用摘要）：\n' + loreText : '',
+    '已有共同依据及编号（只可引用现有记录）\n'+buildSpreadCandidatesText(state,candidates,knowledge),
+    macroBrief ? '\n当前世界动态（仅限公开背景）：\n' + macroBrief : '',
+    loreText ? '\n背景和组织设定摘要：\n' + loreText : '',
     '',
     '已知地点：',
     validPlacesText(state, 60),
@@ -363,36 +407,19 @@ export function buildSimPrompt({
     candLines || '（无）',
     snippetText ? '\n相关设定：\n' + snippetText : '',
     prevSim ? '\n上轮已演过（严禁原地复读）：\n' + prevSim : '',
-    summarySoFar ? '\n上一轮世界概况：' + clip(summarySoFar, 260) : '',
+    summarySoFar ? '\n上一轮世界概况：' + excerpt(summarySoFar, 260) : '',
     '',
     '最近剧情：',
     turnText || '（无）',
   ].filter(v => v !== '').join('\n');
 
-  return prompt.length > cfg.budget ? prompt.slice(0, cfg.budget) : prompt;
+  return render(prompt, cfg.budget);
 }
 
-/** 容错取 JSON */
+/** 仅接受一个完整对象或包住该对象的一对 Markdown 围栏。由调用者解析并核实字段。 */
 export function extractJson(text) {
-  const raw = String(text || '');
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const body = fenced ? fenced[1] : raw;
-  const start = body.indexOf('{');
-  if (start < 0) return null;
-  let depth = 0, inStr = false, esc = false;
-  for (let i = start; i < body.length; i++) {
-    const ch = body[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === '\\') esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === '{') depth++;
-    else if (ch === '}') { depth--; if (!depth) return body.slice(start, i + 1); }
-  }
-  return null;
+  const body=String(text||'').trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1').trim();
+  return body.startsWith('{')&&body.endsWith('}')?body:null;
 }
 
 /** 解析精简模式推演结果 */
@@ -515,13 +542,25 @@ export function applySimEvents(state, events, meta = {}) {
       ? clip(e.visibleClue, 240)
       : null;
 
-    state.facts.push({
+    const effect=meta.gate?.effectFor?.(e);
+    const groups=meta.gate?.basisFor?.(e);
+    const single=groups?.length===1&&groups[0].length===1?groups[0][0]:null;
+    const basis=e.advanceBasis||single;
+    const fact={
       id: fid, floor: floor ?? null, day, placeId,
       content, entities: [whoActor?.id || e.who, placeId || e.where].filter(Boolean),
       keywords: buildSimKeywords(e),
       isSecret, isFalse: false, visibleClue, requiresAbilities: [],
       supersedesFactId: null, origin: 'sim',
-    });
+      ...(effect?{effectKey:effect.key}:{}),
+      ...(effect?.daily?{dailyChange:effect.daily}:{}),
+      ...(basis?{advanceBasis:basis}:{}),
+      ...(groups?.length&&(!single||basis!==single)?{causeGroups:groups}:{}),
+      ...(e.journey?{journey:e.journey,world:e.journey.world}:(effect?.world?{world:effect.world}:{})),
+    };
+    const observation=witnessScope(fact,meta);
+    state.facts.push(fact);
+    meta.created?.push({who:e.who,fact});
     if (whoActor) {
       if (Number.isFinite(floor)) whoActor.lastSimFloor = floor;
       if (placeId && !VIRTUAL_PLACE_RE.test(where)) whoActor.place = placeId;
@@ -532,19 +571,134 @@ export function applySimEvents(state, events, meta = {}) {
       const actor = (state.actors || []).find(a => a.name === name);
       if (!actor) continue;
       if ((state.grants || []).some(g => g.factId === fid && g.actorId === actor.id)) continue;
-      state.grants.push({
+      const recorded=appendGrant(state,{
         factId: fid, actorId: actor.id,
         sourceType: idx === 0 && name === e.who ? 'ACTOR' : 'WITNESS',
         sourceNpcId: null, distortedContent: null, basisFactIds: [],
         noticedCue: null, knownAtDay: day, knownAtFloor: floor ?? null,
-      });
-      result.grants++;
+      },observation);
+      if(recorded)result.grants++;else result.skipped++;
     }
   }
   return result;
 }
 
 /** 精简模式：1 次副 API 调用推演（兼容测试与 lite 设置） */
+// A written action, a deliberate decision to wait, and an unresolved action
+// have different consequences. A director's plan never counts as evidence.
+function readable(result) {
+  if (!result || result.ok===false || result.incomplete || result.truncated ||
+      result.finishReason&&!/^(stop|end_turn|stop_sequence|completed|complete|eos|eos_token|end)$/i.test(result.finishReason))
+    throw Error('推演回执不完整');
+  return result.text;
+}
+function metadata(result){
+  try {return JSON.parse(extractJson(result.text))||{}}catch {return {}}
+}
+const byteCount=text=>new TextEncoder().encode(text).length;
+const tagsOf=value=>value===undefined?[]:Array.isArray(value)&&value.every(v=>typeof v==='string'&&v.trim())?
+  value.map(v=>v.trim()):[null];
+function actionScope(state,queue,failed,knowledge,floor) {
+  const accepted=new Set(),waiting=new Set(),unresolved=new Map();
+  for(const item of queue) {
+    const {who,proof,deps,wait}=item;
+    if(failed.has(who))continue;
+    const actor=state.actors.find(x=>x.name===who);
+    if(proof){
+      const f=state.facts.find(x=>x.id===proof);
+      if(!actor||!f||f.isFalse||f.retracted||f.floor>floor||!knowledge.get(actor.id,f.id)?.original){
+        failed.set(who,'独立依据不可用');continue;
+      }
+    }
+    if(wait)waiting.add(who);
+    unresolved.set(who,new Set(deps));
+  }
+  // Only previously accepted prerequisites can justify a result. Cycles
+  // and missing participants cannot validate one another.
+  let changed=true;
+  while(changed){
+    changed=false;
+    for(const [who,needs] of unresolved){
+      if([...needs].some(dep=>!accepted.has(dep)||waiting.has(dep)))continue;
+      accepted.add(who);unresolved.delete(who);changed=true;
+    }
+  }
+  for(const who of unresolved.keys())failed.set(who,'所依赖的行动未成立');
+  return {accepted,completed:[...accepted].filter(x=>!waiting.has(x)),idle:[...accepted].filter(x=>waiting.has(x)),
+    deferred:[...failed].map(([who,reason])=>({who,reason})),partial:failed.size>0};
+}
+// Contemporaneous actions add mandatory links, never new witnesses. A
+// dependency without a fact must not be treated as an independent result.
+function linkActions(created,dependencies){
+  if(!dependencies)return;
+  for(const {who,fact} of created){
+    const needs=dependencies.get(who);
+    if(!needs?.size)continue;
+    const ids=created.filter(x=>needs.has(x.who)).map(x=>x.fact.id);
+    if(ids.length)fact.causeGroups=(fact.causeGroups||[[]]).map(g=>[...new Set([...g,...ids])]);
+    fact.coaction=true;
+  }
+}
+function bindJourney(state,e,gate){
+  const path=gate?.trips?.get(e.who);
+  if(!path||!state.places.some(p=>p.id===path.to&&p.name===e.where))return;
+  e.journey=path;e.advanceBasis=path.basis;
+}
+// A previously verified face-to-face opportunity is enough to greet someone.
+ // Do not infer a reverse dependency on the recipient's as-yet unwritten reply.
+function mentionsPeer(e,name,gate){
+  const effect=gate?.effectFor?.(e);
+  if(effect?.kind==='social'&&effect.peer===name)return false;
+  return e.what?.includes(name)||e.witnesses?.includes(name)||e.to===name;
+}
+function batchScope(state,candidates,result,vetted,floor,selected=true) {
+  const names=candidates.map(x=>x.actor.name),failed=new Map(result.gate?.denied),raw=metadata(result);
+  if(!Array.isArray(raw.events))throw Error('缺少有效的行动列表');
+  const decisions=Array.isArray(raw.decisions)?raw.decisions:[];
+  const actions=[...vetted.events,...(vetted.moves||[]),...(vetted.spreads||[])];
+  for(const x of [...(vetted.droppedEvents||[]),...(vetted.droppedMoves||[]),...(vetted.droppedSpreads||[])]){
+    if(names.includes(x.who||x.from))failed.set(x.who||x.from,'本人的行动未通过校验');
+  }
+  if(actions.some(x=>!names.includes(x.who||x.from)))throw Error('行动超出选角范围');
+  const queue=names.map((who,index)=>{
+    const action=actions.filter(x=>(x.who||x.from)===who);
+    const d=decisions.find(x=>x?.who===who);
+    const wait=!action.length&&d?.action==='wait'&&!!String(d.reason||'').trim();
+    if(selected&&!wait&&!action.length&&(actions.length||failed.size))failed.set(who,'未返回完整个人结果');
+    const entries=[...raw.events,...(raw.moves||[]),...(raw.spreads||[]),...decisions].filter(x=>(x?.who||x?.from)===who);
+    const deps=[...tagsOf(candidates[index].task?.dependsOn),...entries.flatMap(x=>tagsOf(x.dependsOn))];
+    for(const other of names)if(other!==who&&action.some(e=>mentionsPeer(e,other,result.gate)))deps.push(other);
+    return {who,deps,wait,proof:entries.find(x=>x.basisFactId)?.basisFactId,explicit:entries.some(x=>Array.isArray(x.dependsOn))};
+  });
+  if(failed.size)for(const row of queue)if(!row.wait&&!row.proof&&!row.explicit&&!failed.has(row.who))
+    failed.set(row.who,'缺少独立行动依据');
+  const scope=actionScope(state,queue,failed,knowledgeView(state,floor),floor);
+  for(const k of ['events','moves','spreads'])if(vetted[k])vetted[k]=vetted[k].filter(x=>scope.accepted.has(x.who||x.from));
+  for(const e of vetted.events){
+    delete e.advanceBasis;
+    const source=queue.find(x=>x.who===e.who);
+    if(source?.proof&&!source.deps.length&&scope.accepted.has(e.who)&&!result.gate?.basisFor)e.advanceBasis=source.proof;
+    bindJourney(state,e,result.gate);
+  }
+  if(result.gate?.partial)scope.partial=true;
+  if(scope.partial&&!scope.accepted.size)throw Error('必要行动均未通过校验');
+  // An empty events array is a valid no-change reply, but is not proof of
+  // deliberate inaction and cannot enact the director's goals.
+  const acted=scope.completed.filter(who=>actions.some(x=>(x.who||x.from)===who));
+  result.acceptPolicy?.([...acted,...scope.idle],scope.partial);
+  const dependencies=new Map(queue.map(x=>[x.who,new Set(x.deps)]));
+  return {completed:acted,checked:scope.completed,idle:scope.idle,deferred:scope.deferred,partial:scope.partial,dependencies};
+}
+
+function directorFor(plan,names,whole) {
+  const selected=rows=>(rows||[]).filter(row=>names.includes(row?.who));
+  return {
+    actorGoals:selected(plan.actorGoals),profileShifts:selected(plan.profileShifts),
+    arcUpdates:whole?plan.arcUpdates:[],
+    newArcs:whole?plan.newArcs?.filter(a=>!a.actors||a.actors.every(n=>names.includes(n))):[],
+  };
+}
+
 export async function runSimulation(options = {}) {
   const {
     provider, state, chat, candidates = [], snippets = [], worldbookDict = null, summarySoFar = '',
@@ -556,27 +710,31 @@ export async function runSimulation(options = {}) {
   if (!provider.isConfigured?.()) throw new Error('副 API 未配置：世界推进已禁用（不会改用主线）');
   if (!candidates.length) return { ok: true, skipped: '没有候选角色', callsUsed: 0, events: [], summary: '' };
 
-  const prompt = buildSimPrompt({
+  const prompt = options.publicBrief || buildSimPrompt({floor,
     state, chat, candidates, snippets, worldbookDict, summarySoFar, customPrompt,
     customStoryTags, customExcludeTags, promptOnlyRegexes, worldLore, books, recentFloorCount, maxContextChars,
+    ...options.material?.(candidates),
   });
   const started = Date.now();
-  const res = await provider.complete({ prompt, maxTokens: 3072, purpose: 'world-advance' });
-  const parsed = parseSimResult(res.text);
+  const res = await provider.complete({ prompt, maxTokens:3072, purpose:'world-advance', cast:candidates.map(x=>x.actor.name) });
+  const parsed = parseSimResult(readable(res));
   if (parsed.error) return { ok: false, callsUsed: 1, error: parsed.error, events: [], summary: '' };
 
-  const vetted = vetEvents(parsed.events, state, { excludeActorIds, excludeActorNames, worldbookDict });
-  const applied = applySimEvents(state, vetted.accepted, { floor });
+  const rows=vetActorSimResult({events:parsed.events,spreads:res.gate&&!options.publicBrief?
+    parseActorSimResult(res.text).spreads:[]},state,{floor,excludeActorIds,excludeActorNames,worldbookDict,candidates});
+  const {dependencies,...outcome}=batchScope(state,candidates,res,rows,floor,!!options.publicBrief);
+  const applied=applyActorSimResult(state,rows,{floor,gate:res.gate,dependencies});
+  if(outcome.partial){parsed.summary='';parsed.publicRipple=''}
   if (parsed.publicRipple) recordPublicRipple(state, parsed.publicRipple, floor);
   if (parsed.summary) state.worldDigest = clip(parsed.summary, 500);
 
   return {
-    ok: true,
-    callsUsed: 1,
+    ok:true,...outcome,
+    callsUsed:1,
     elapsedMs: Date.now() - started,
     promptChars: prompt.length,
-    events: vetted.accepted,
-    dropped: vetted.dropped,
+    events:rows.events,spreads:rows.spreads,
+    dropped:[...rows.droppedEvents,...rows.droppedSpreads],
     publicRipple: parsed.publicRipple || '',
     summary: parsed.summary,
     applied,
@@ -586,52 +744,57 @@ export async function runSimulation(options = {}) {
 
 /* ───────── 标准模式（2~3 步管线：世界导演 -> 角色演绎与传谣 -> 按需压缩整理）───────── */
 
-function formatActiveArcs(state) {
-  const arcs = activeArcs(state);
+function formatActiveArcs(state, sanitize = clip) {
+  const arcs = activeArcs({...state});
   if (!arcs.length) return '（暂无进行中的暗线）';
   return arcs.map(a =>
-    `- [${a.id}] ${a.title}（阶段 ${a.stage}/${a.maxStage}）｜简介：${clip(a.summary, 60) || '无'}｜下一步伏笔：${clip(a.nextHook, 50) || '无'}`,
+    `- [${a.id}] ${sanitize(a.title, 120)}（阶段 ${a.stage}/${a.maxStage}）｜简介：${sanitize(a.summary, 60) || '无'}｜下一步伏笔：${sanitize(a.nextHook, 50) || '无'}`,
   ).join('\n');
 }
 
 /** Step 1：组装「世界导演」提示词 */
-export function buildDirectorPrompt({
+export function buildDirectorPrompt({floor,
   state, chat, candidates = [], worldbookDict = null, summarySoFar = '',
   customPrompt = '', customStoryTags = [], customExcludeTags = [], promptOnlyRegexes = [],
   worldLore = '', books = null, recentFloorCount, maxContextChars,
 }) {
   const cfg = resolveSimReadConfig({ recentFloorCount, maxContextChars, defaultBaseTurns: 4 });
+  const { knowledge, excerpt, render } = castContext(state, candidates, floor);
   const turnText = recentTurns(chat, cfg.turns, { customStoryTags, customExcludeTags, promptOnlyRegexes })
-    .map(t => `【${t.isUser ? '玩家' : t.name}】${clip(t.text, cfg.turnCap)}`)
+    .map(t => `【${t.isUser ? '玩家' : t.name}】${excerpt(t.text, cfg.turnCap)}`)
     .join('\n');
   const candLines = (candidates || [])
-    .map(x => `- ${describeCandidate(state, x, worldbookDict ? { worldbookDict, snippetLen: cfg.snippetLen } : undefined)}`)
+    .map(x => `- ${describeCandidate(state, x, {worldbookDict,snippetLen:cfg.snippetLen,visible:render})}`)
     .join('\n');
   const places = validPlacesText(state, 60);
   const digest = String(state?.worldDigest || '').trim();
-  const prevSim = recentSimFactsForCandidates(state, candidates, 4);
-  const macroBrief = formatMacroWorldBrief(state, { maxItems: 4, maxChars: cfg.richProfileMode ? 1400 : 380 });
+  const prevSim = recentSimFactsForCandidates(state, candidates, 4, knowledge);
+  const macroBrief = formatMacroWorldBrief(state, { visible:render, maxItems: 4, maxChars: cfg.richProfileMode ? 1400 : 380 });
   const loreText = worldLore || (books && cfg.loreCap > 0 ? extractWorldLoreSummary(books, { maxChars: cfg.loreCap }) : '');
-  const timeNote = state?.clock?.lastAdvance ? `\n距上次推进时间跨度：${state.clock.lastAdvance}` : '';
 
   const prompt = [
     DEFAULT_SIM_PROMPTS.director,
     formatCustomClause(customPrompt),
-    timeNote,
     '',
     '当前活跃暗线：',
-    formatActiveArcs(state),
-    macroBrief ? `\n当前宏观大世界局势（大局环境联动）：\n${macroBrief}` : '',
-    loreText ? `\n世界观与势力设定（0调用摘要）：\n${loreText}` : '',
-    digest ? `\n世界背景纪要：${clip(digest, 360)}` : '',
-    summarySoFar ? `\n上轮世界概况：${clip(summarySoFar, 300)}` : '',
+    formatActiveArcs(state, excerpt),
+    macroBrief ? `\n当前世界动态：\n${macroBrief}` : '',
+    loreText ? `\n背景和组织设定摘要：\n${loreText}` : '',
+    digest ? `\n世界背景纪要：${excerpt(digest, 360)}` : '',
+    summarySoFar ? `\n上轮世界概况：${excerpt(summarySoFar, 300)}` : '',
     prevSim ? `\n上轮后台已演（禁止重复）：\n${prevSim}` : '',
     `\n已知地点：${places}`,
     `\n候选角色：\n${candLines || '（无）'}`,
     `\n最近剧情：\n${turnText || '（无）'}`,
   ].filter(Boolean).join('\n');
 
-  return prompt.length > cfg.budget ? prompt.slice(0, cfg.budget) : prompt;
+  return render(prompt, cfg.budget);
+}
+
+function noCastReason(reply,proposals){
+  if(reply.policyBlocked)return '选角未通过当前存档的保护规则，未演绎';
+  if(proposals.length)return '导演选角未匹配到可行动的候选角色，未演绎';
+  return '导演未选出需要行动的角色';
 }
 
 /** 解析「世界导演」结果 */
@@ -653,36 +816,29 @@ export function parseDirectorResult(text) {
   };
 }
 
-function buildSpreadCandidatesText(state) {
+function buildSpreadCandidatesText(state, candidates, knowledge) {
   const facts = state?.facts || [];
-  if (!facts.length) return '（无可用事实）';
-  const actorMap = new Map((state.actors || []).map(a => [a.id, a.name]));
-  const grantsByFact = new Map();
-  for (const g of state.grants || []) {
-    if (!['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE'].includes(g.sourceType)) continue;
-    if (!grantsByFact.has(g.factId)) grantsByFact.set(g.factId, []);
-    const nm = actorMap.get(g.actorId);
-    if (nm && !grantsByFact.get(g.factId).includes(nm)) grantsByFact.get(g.factId).push(nm);
-  }
+  const ids = candidates.map(c => c.actor.id);
   const picked = [];
   for (let i = facts.length - 1; i >= 0 && picked.length < 12; i--) {
     const f = facts[i];
-    if (!f?.id || !f.content) continue;
-    const knowers = grantsByFact.get(f.id) || [];
-    if (!knowers.length) continue;
-    picked.push(`- [${f.id}] ${clip(f.content, 65)}（目前知情：${knowers.slice(0, 5).join('、')}）`);
+    if(f.retracted||f.pendingHistory)continue;
+    if(expiredInPrompt(f, state))continue;
+    const shared = knowledge.shared(ids, f.id);
+    if (shared) picked.push('- [' + f.id + '] ' + clip(narrativeText(shared), 65));
   }
   return picked.length ? picked.join('\n') : '（无可用事实）';
 }
 
 /** Step 2：组装「角色演绎与传谣」提示词（已获导演要点时精简旧概况与剧情轮次，省额度去重） */
-export function buildActorSimPrompt({
+export function buildActorSimPrompt({floor,
   state, chat, candidates = [], directorOut = {}, worldbookDict = null, summarySoFar = '',
   customPrompt = '', customStoryTags = [], customExcludeTags = [], promptOnlyRegexes = [], recentFloorCount, maxContextChars,
 }) {
   const cfg = resolveSimReadConfig({ recentFloorCount, maxContextChars, defaultBaseTurns: 2 });
+  const { knowledge, excerpt, render } = castContext(state, candidates, floor);
   const turnText = recentTurns(chat, cfg.turns, { customStoryTags, customExcludeTags, promptOnlyRegexes })
-    .map(t => `【${t.isUser ? '玩家' : t.name}】${clip(t.text, cfg.turnCap)}`)
+    .map(t => `【${t.isUser ? '玩家' : t.name}】${excerpt(t.text, cfg.turnCap)}`)
     .join('\n');
   const focusSet = new Set(Array.isArray(directorOut?.focusActors) ? directorOut.focusActors : []);
   const ordered = [...(candidates || [])].sort((a, b) => {
@@ -690,27 +846,27 @@ export function buildActorSimPrompt({
     const fb = focusSet.has(b.actor.name) ? 1 : 0;
     return fb - fa;
   });
-  const candLines = ordered.map(x => `- ${describeCandidate(state, x, worldbookDict ? { worldbookDict, snippetLen: cfg.snippetLen } : undefined)}`).join('\n');
+  const candLines = ordered.map(x => `- ${describeCandidate(state, x, {worldbookDict,snippetLen:cfg.snippetLen,visible:render})}`).join('\n');
   const places = validPlacesText(state, 60);
-  const prevSim = recentSimFactsForCandidates(state, ordered, 4);
-  const macroBrief = formatMacroWorldBrief(state, { maxItems: 4, maxChars: cfg.richProfileMode ? 1200 : 340 });
+  const prevSim = recentSimFactsForCandidates(state, ordered, 4, knowledge);
+  const macroBrief = formatMacroWorldBrief(state, { visible:render, maxItems: 4, maxChars: cfg.richProfileMode ? 1200 : 340 });
 
   const prompt = [
     DEFAULT_SIM_PROMPTS.actorSim,
     formatCustomClause(customPrompt),
     '',
-    directorOut?.directorNote ? `导演调度要点：${clip(directorOut.directorNote, 260)}` : (summarySoFar ? `上一轮概况：${clip(summarySoFar, 220)}` : ''),
+    directorOut?.directorNote ? `导演调度要点：${excerpt(directorOut.directorNote, 260)}` : (summarySoFar ? `上一轮概况：${excerpt(summarySoFar, 220)}` : ''),
     '当前活跃暗线：',
-    formatActiveArcs(state),
-    macroBrief ? `\n当前宏观大世界局势：\n${macroBrief}` : '',
-    prevSim ? `\n上轮后台已演（严禁复读，必须顺接下一步）：\n${prevSim}` : '',
+    formatActiveArcs(state, excerpt),
+    macroBrief ? `\n当前世界动态：\n${macroBrief}` : '',
+    prevSim ? `\n上次已完成的行动（不要重复）：\n${prevSim}` : '',
     `\n已知地点：${places}`,
     `\n候选角色：\n${candLines || '（无）'}`,
-    `\n现有可传播事实：\n${buildSpreadCandidatesText(state)}`,
+    `\n现有可传播事实：\n${buildSpreadCandidatesText(state, ordered, knowledge)}`,
     `\n最近剧情：\n${turnText || '（无）'}`,
   ].filter(Boolean).join('\n');
 
-  return prompt.length > cfg.budget ? prompt.slice(0, cfg.budget) : prompt;
+  return render(prompt, cfg.budget);
 }
 
 /** 解析 Step 2「角色演绎与传谣」结果 */
@@ -777,11 +933,8 @@ export function vetActorSimResult(parsed, state, options = {}) {
 
   const spreads = [];
   const droppedSpreads = [];
-  const visCache = new Map();
-  const getVis = id => {
-    if (!visCache.has(id)) visCache.set(id, visibleFactIds(state, id));
-    return visCache.get(id);
-  };
+  const knowledge = knowledgeView(state,options.floor);
+  const cast = options.candidates?.map(x => x.actor.id);
 
   for (const sp of parsed?.spreads || []) {
     if (spreads.length >= MAX_SPREADS) { droppedSpreads.push({ ...sp, reason: '超过传谣上限' }); continue; }
@@ -791,9 +944,17 @@ export function vetActorSimResult(parsed, state, options = {}) {
     if (!toActor) { droppedSpreads.push({ ...sp, reason: `未知接收者：${sp.to}` }); continue; }
     if (fromActor.id === toActor.id) { droppedSpreads.push({ ...sp, reason: '不能自己传给自己' }); continue; }
     if (!factSet.has(sp.factId)) { droppedSpreads.push({ ...sp, reason: `未知事实：${sp.factId}` }); continue; }
-    if (!getVis(fromActor.id).has(sp.factId)) {
+    const source = knowledge.get(fromActor.id, sp.factId);
+    if (!source || (cast && (!cast.includes(fromActor.id) || !knowledge.shared(cast, sp.factId)))) {
       droppedSpreads.push({ ...sp, reason: `传播者不知情：${sp.from} 未获知 ${sp.factId}` });
       continue;
+    }
+    if (!['HEARSAY','RUMOR_FALSE'].includes(sp.mode || 'HEARSAY')) {
+      droppedSpreads.push({...sp,reason:'传播类型未知'});continue;
+    }
+    // Only a sender's actual evidence may appear in a statement to a recipient.
+    if (sp.distortedContent && knowledge.redact(sp.distortedContent,[fromActor.id])!==sp.distortedContent) {
+      droppedSpreads.push({...sp,reason:'转述超出发送者所知'});continue;
     }
     spreads.push({
       ...sp,
@@ -814,6 +975,10 @@ export function vetActorSimResult(parsed, state, options = {}) {
 }
 
 /** 将 Step 2 已核验结果写入图谱（位置移动 + 后台事实 + 传谣认知边） */
+export function receiveMail(state,floor,actions){
+  if(!state.living?.mail?.length)return false;
+  return actions.refreshMail(state,floor,true,appendGrant,knowledgeView(state,floor));
+}
 export function applyActorSimResult(state, vetted, meta = {}) {
   const result = { facts: 0, grants: 0, moves: 0, spreads: 0, skipped: 0 };
   if (!state || !vetted) return result;
@@ -830,27 +995,31 @@ export function applyActorSimResult(state, vetted, meta = {}) {
     }
   }
 
-  const evStat = applySimEvents(state, vetted.events || [], { floor });
+  const created=meta.created||[];
+  const evStat = applySimEvents(state, vetted.events || [], {floor,gate:meta.gate,created});
+  if(!meta.created)linkActions(created,meta.dependencies);
   result.facts += evStat.facts;
   result.grants += evStat.grants;
   result.skipped += evStat.skipped;
 
+  const knowledge = knowledgeView(state,floor);
   for (const sp of vetted.spreads || []) {
-    if ((state.grants || []).some(g => g.factId === sp.factId && g.actorId === sp.toId)) {
+    const report = relay(knowledge.get(sp.fromId, sp.factId), sp.mode, sp.distortedContent);
+    if (!report || sp.fromId === sp.toId || !state.actors.some(a => a.id === sp.toId)) {
       result.skipped++;
       continue;
     }
-    state.grants.push({
-      factId: sp.factId,
-      actorId: sp.toId,
-      sourceType: sp.mode === 'RUMOR_FALSE' ? 'RUMOR_FALSE' : 'HEARSAY',
-      sourceNpcId: sp.fromId,
-      distortedContent: sp.distortedContent || null,
-      basisFactIds: [],
-      noticedCue: null,
-      knownAtDay: day,
-      knownAtFloor: floor,
-    });
+    const channel=meta.gate?.delivery(sp);
+    if(meta.gate&&!channel){result.skipped++;continue}
+    const letter={factId:sp.factId,actorId:sp.toId,...report,sourceNpcId:sp.fromId,simulated:true,
+      basisFactIds:[],noticedCue:null};
+    if(channel?.ms>0){
+      if(meta.gate.queue(state,channel,letter,floor))result.spreads++;
+      else result.skipped++;
+      continue;
+    }
+    const added=appendGrant(state,{...letter,routeFactId:channel?.route,knownAtDay:day,knownAtFloor:floor});
+    if (!added) { result.skipped++; continue; }
     result.spreads++;
     result.grants++;
   }
@@ -859,26 +1028,27 @@ export function applyActorSimResult(state, vetted, meta = {}) {
 }
 
 /** Step 3：组装「整理压缩官」提示词（仅在积压过多或暗线需归档时调用） */
-export function buildCompactPrompt({ state }) {
-  const arcsText = ensureArcs(state).map(a =>
-    `- [${a.id}]（${a.status} ${a.stage}/${a.maxStage}）${a.title}｜摘要：${a.summary || '无'}｜伏笔：${a.nextHook || '无'}`,
+export function buildCompactPrompt({floor, state }) {
+  const visible=publicExcerpt(state,floor);
+  const arcsText = ensureArcs({...state}).map(a =>
+    `- [${a.id}]（${a.status} ${a.stage}/${a.maxStage}）${visible(a.title)}｜摘要：${visible(a.summary) || '无'}｜伏笔：${visible(a.nextHook) || '无'}`,
   ).join('\n') || '（无）';
 
   const recentSimFacts = (state?.facts || [])
-    .filter(f => f.origin === 'sim')
+    .filter(f => f.origin === 'sim' && !f.isSecret && !f.isFalse && !f.requiresAbilities?.length)
     .slice(-25)
-    .map(f => `- ${clip(f.content, 80)}`)
+    .map(f => `- ${clip(visible(f.content), 80)}`)
     .join('\n') || '（无）';
 
   const prompt = [
     DEFAULT_SIM_PROMPTS.compactor,
     '',
-    state?.worldDigest ? `既有世界纪要：${clip(state.worldDigest, 220)}` : '',
+    state?.worldDigest ? `既有世界纪要：${clip(visible(state.worldDigest), 220)}` : '',
     `\n全部暗线：\n${arcsText}`,
     `\n近期后台事件：\n${recentSimFacts}`,
   ].filter(Boolean).join('\n');
 
-  return prompt.length > MAX_CONTEXT_CHARS ? prompt.slice(0, MAX_CONTEXT_CHARS) : prompt;
+  return knowledgeView(state,floor).redact(prompt, []).slice(0, MAX_CONTEXT_CHARS);
 }
 
 /** 解析 Step 3「整理压缩官」结果 */
@@ -914,8 +1084,8 @@ export async function runWorldPipeline(options = {}) {
   if (!candidates.length) {
     return { ok: true, skipped: '没有候选角色', callsUsed: 0, steps: [], events: [], dropped: [], moves: [], spreads: [], summary: '' };
   }
-  if (budgetRemaining < 1) {
-    return { ok: false, error: '今日副 API 额度不足', callsUsed: 0, steps: [], events: [], dropped: [], moves: [], spreads: [], summary: '' };
+  if (budgetRemaining < 2) {
+    return {ok:true, skipped:'剩余额度不足以完成选角和行动，未发出请求', callsUsed:0, steps:[], events:[]};
   }
 
   ensureArcs(state);
@@ -925,14 +1095,25 @@ export async function runWorldPipeline(options = {}) {
   let lastModel = '';
 
   // Step 1：世界导演
-  const dirPrompt = buildDirectorPrompt({
+  const dirPrompt = buildDirectorPrompt({floor,
     state, chat, candidates, worldbookDict, summarySoFar, customPrompt,
     customStoryTags, customExcludeTags, promptOnlyRegexes, worldLore, books, recentFloorCount, maxContextChars,
+    ...options.material?.(candidates),
   });
+  if(provider.reserve){
+    // Price all potentially visible spans before asking the director. A single
+    // chosen perspective can see more evidence than the full cast shares.
+    const actor=buildActorSimPrompt({floor,...options,...options.material?.(candidates),directorOut:{directorNote:'占'.repeat(260)}});
+    const count=Math.min(16,state.facts.length);
+    const variable=candidates.length>1?(count*(215+Math.max(0,...state.facts.slice(-16).map(f=>byteCount(String(f.id)))))+
+      state.facts.filter(x=>x.isSecret||x.requiresAbilities?.length).reduce((n,x)=>n+byteCount(String(x.content||'')),0)):0;
+    await provider.reserve([{purpose:'world-director',prompt:dirPrompt},
+      {purpose:'world-actor-sim',prompt:actor,extraBytes:Math.min(variable,3*(maxContextChars||MAX_CONTEXT_CHARS))}]);
+  }
   const res1 = await provider.complete({ prompt: dirPrompt, maxTokens: 3072, purpose: 'world-director' });
   callsUsed++;
   lastModel = res1.model || '';
-  const dirParsed = parseDirectorResult(res1.text);
+  const dirParsed = parseDirectorResult(readable(res1));
   if (dirParsed.error) {
     return {
       ok: false,
@@ -946,46 +1127,30 @@ export async function runWorldPipeline(options = {}) {
     };
   }
   steps.push('director:ok');
-  const arcsChanged = applyDirectorUpdates(state, dirParsed, { floor });
-  applyProfileShifts(state, dirParsed.profileShifts, { floor });
+
 
   const chosen = candidates.filter(x => dirParsed.focusActors.includes(x.actor.name));
   if (provider.meter) provider.meter.run.selected = chosen.length;
-  if (!chosen.length) return {ok:true, skipped:'导演未选出需要行动的角色', callsUsed, steps, arcsChanged,
+  if (!chosen.length) return {ok:true, skipped:noCastReason(res1,dirParsed.focusActors), callsUsed, steps, arcsChanged:{created:0,updated:0},
     events:[], dropped:[], moves:[], spreads:[], cast:[], summary:dirParsed.directorNote || summarySoFar, model:lastModel};
 
-  // 预算仅够 1 次时安全收尾
-  if (budgetRemaining - callsUsed < 1) {
-    steps.push('actor-sim:budget-skip');
-    return {
-      ok: true,
-      callsUsed,
-      steps,
-      elapsedMs: Date.now() - started,
-      events: [], dropped: [], moves: [], spreads: [],
-      arcsChanged,
-      compacted: null,
-      summary: dirParsed.directorNote || summarySoFar,
-      applied: { facts: 0, grants: 0, moves: 0, spreads: 0, skipped: 0 },
-      model: lastModel,
-    };
-  }
 
   // Step 2：角色演绎与传谣
-  const simPrompt = buildActorSimPrompt({
+  const simPrompt = buildActorSimPrompt({floor,
     state, chat, candidates:chosen, directorOut: dirParsed, worldbookDict, summarySoFar,
+    ...options.material?.(chosen),
     customPrompt, customStoryTags, customExcludeTags, promptOnlyRegexes, recentFloorCount, maxContextChars,
   });
   let res2;
   try {
-    res2 = await provider.complete({ prompt: simPrompt, maxTokens: 3072, purpose: 'world-actor-sim' });
+    res2 = await provider.complete({ prompt: simPrompt, maxTokens: 3072, purpose: 'world-actor-sim',cast:chosen.map(x=>x.actor.name) });
   } catch (err) {
     err.callsUsed = callsUsed;
     throw err;
   }
   callsUsed++;
   if (res2.model) lastModel = res2.model;
-  const simParsed = parseActorSimResult(res2.text);
+  const simParsed = parseActorSimResult(readable(res2));
   if (simParsed.error) {
     return {
       ok: false,
@@ -994,25 +1159,30 @@ export async function runWorldPipeline(options = {}) {
       error: '演绎步骤解析失败：' + simParsed.error,
       elapsedMs: Date.now() - started,
       events: [], dropped: [], moves: [], spreads: [],
-      arcsChanged,
-      summary: dirParsed.directorNote || '',
+      arcsChanged:{created:0,updated:0},
+      summary: summarySoFar,
       model: lastModel,
     };
   }
   steps.push('actor-sim:ok');
-  const vetted = vetActorSimResult(simParsed, state, { excludeActorIds, excludeActorNames, worldbookDict });
-  const applied = applyActorSimResult(state, vetted, { floor });
-  if (simParsed.publicRipple) recordPublicRipple(state, simParsed.publicRipple, floor);
+  const vetted = vetActorSimResult(simParsed, state, { floor,excludeActorIds, excludeActorNames, worldbookDict, candidates:chosen });
+  const {dependencies,...outcome}=batchScope(state,chosen,res2,vetted,floor);
+  const plan=directorFor(dirParsed,res2.gate?.delayed||res2.gate?.partial?[]:outcome.completed,!res2.gate?.delayed&&!outcome.partial&&outcome.completed.length>0);
+  const arcsChanged=applyDirectorUpdates(state,plan,{floor});
+  applyProfileShifts(state,plan.profileShifts,{floor,gate:res1.growthGate,world:options.world});
+  const applied=applyActorSimResult(state,vetted,{floor,gate:res2.gate,dependencies});
+  if(outcome.partial){simParsed.summary='';simParsed.publicRipple=''}
+  if(simParsed.publicRipple)recordPublicRipple(state,simParsed.publicRipple,floor);
 
   // Step 3：整理压缩官（仅在触发压缩阈值且今日预算允许时执行）
   let compacted = null;
-  if (needsCompaction(state) && (budgetRemaining - callsUsed) >= 1) {
+  if (!outcome.partial && !res2.gate?.delayed && !options.isolated && needsCompaction(state) && (budgetRemaining - callsUsed) >= 1) {
     try {
-      const compactPrompt = buildCompactPrompt({ state });
+      const compactPrompt = buildCompactPrompt({floor,state:options.material?{...state,arcs:[],worldDigest:''}:state});
       const res3 = await provider.complete({ prompt: compactPrompt, maxTokens: 1600, purpose: 'world-compactor' });
       callsUsed++;
       if (res3.model) lastModel = res3.model;
-      const compactParsed = parseCompactResult(res3.text);
+      const compactParsed = parseCompactResult(readable(res3));
       if (!compactParsed.error) {
         compacted = applyCompaction(state, compactParsed);
         steps.push('compactor:ok');
@@ -1024,13 +1194,16 @@ export async function runWorldPipeline(options = {}) {
     }
   }
 
-  const outSummary = simParsed.summary || dirParsed.directorNote || summarySoFar;
-  if (!compacted && (simParsed.summary || dirParsed.directorNote)) {
-    state.worldDigest = clip(simParsed.summary || dirParsed.directorNote, 500);
+  const outSummary=simParsed.summary||summarySoFar;
+  if(!compacted&&simParsed.summary){
+    state.worldDigest=clip(simParsed.summary,500);
   }
 
   return {
     ok: true,
+    ...outcome,
+    partial:outcome.partial||steps.some(s=>s==='compactor:error'||s==='compactor:fail'),
+    optional:steps.some(s=>s==='compactor:error'||s==='compactor:fail')?['可选整理未完成']:[],
     callsUsed,
     steps,
     elapsedMs: Date.now() - started,
@@ -1056,44 +1229,43 @@ function clampInt(val, min, max, fallback) {
 }
 
 /** 阶段 1：组装深度剧场「总导演」提示词 */
-export function buildDeepDirectorPrompt({
+export function buildDeepDirectorPrompt({floor,
   state, chat = [], candidates = [], worldbookDict = null,
   targetActors = 3, summarySoFar = '', customPrompt = '', customStoryTags = [],
   customExcludeTags = [], promptOnlyRegexes = [], worldLore = '', books = null, recentFloorCount, maxContextChars,
 }) {
   const cfg = resolveSimReadConfig({ recentFloorCount, maxContextChars, defaultBaseTurns: 4 });
+  const { knowledge, excerpt, render } = castContext(state, candidates, floor);
   const turnText = recentTurns(chat, cfg.turns, { customStoryTags, customExcludeTags, promptOnlyRegexes })
-    .map(t => `【${t.isUser ? '玩家' : t.name}】${clip(t.text, cfg.turnCap)}`)
+    .map(t => `【${t.isUser ? '玩家' : t.name}】${excerpt(t.text, cfg.turnCap)}`)
     .join('\n');
   const candLines = (candidates || [])
-    .map(x => `- ${describeCandidate(state, x, worldbookDict ? { worldbookDict, snippetLen: cfg.snippetLen } : undefined)}`)
+    .map(x => `- ${describeCandidate(state, x, {worldbookDict,snippetLen:cfg.snippetLen,visible:render})}`)
     .join('\n');
   const places = validPlacesText(state, 60);
   const digest = String(state?.worldDigest || '').trim();
-  const prevSim = recentSimFactsForCandidates(state, candidates, 5);
-  const macroBrief = formatMacroWorldBrief(state, { maxItems: 4, maxChars: cfg.richProfileMode ? 1600 : 400 });
+  const prevSim = recentSimFactsForCandidates(state, candidates, 5, knowledge);
+  const macroBrief = formatMacroWorldBrief(state, { visible:render, maxItems: 4, maxChars: cfg.richProfileMode ? 1600 : 400 });
   const loreText = worldLore || (books && cfg.loreCap > 0 ? extractWorldLoreSummary(books, { maxChars: cfg.loreCap }) : '');
-  const timeNote = state?.clock?.lastAdvance ? `\n距上次推进时间跨度：${state.clock.lastAdvance}` : '';
 
   const prompt = [
     DEFAULT_SIM_PROMPTS.deepDirector,
     `\n本轮最多选择 ${targetActors} 位离线角色，可少选或不选。`,
     formatCustomClause(customPrompt),
-    timeNote,
     '',
     '当前活跃暗线：',
-    formatActiveArcs(state),
-    macroBrief ? `\n当前宏观大世界局势（用于统筹背景与大局冲突）：\n${macroBrief}` : '',
-    loreText ? `\n世界观与势力设定（0调用摘要）：\n${loreText}` : '',
-    digest ? `\n世界背景纪要：${clip(digest, 360)}` : '',
-    summarySoFar ? `\n上轮世界概况：${clip(summarySoFar, 300)}` : '',
-    prevSim ? `\n上轮后台已演（禁止点名复读，必须给新切入点）：\n${prevSim}` : '',
+    formatActiveArcs(state, excerpt),
+    macroBrief ? `\n当前世界动态：\n${macroBrief}` : '',
+    loreText ? `\n背景和组织设定摘要：\n${loreText}` : '',
+    digest ? `\n世界背景纪要：${excerpt(digest, 360)}` : '',
+    summarySoFar ? `\n上轮世界概况：${excerpt(summarySoFar, 300)}` : '',
+    prevSim ? `\n上次已完成的行动（不要重复）：\n${prevSim}` : '',
     `\n已知地点：${places}`,
     `\n候选离线角色（已自动排除主角与在场同伴）：\n${candLines || '（无）'}`,
     `\n最近主线剧情：\n${turnText || '（无）'}`,
   ].filter(Boolean).join('\n');
 
-  return prompt.length > cfg.budget ? prompt.slice(0, cfg.budget) : prompt;
+  return render(prompt, cfg.budget);
 }
 
 /** 解析深度剧场「总导演」结果 */
@@ -1108,7 +1280,10 @@ export function parseDeepDirectorResult(text) {
     .map(item => ({
       who: String(item?.who || '').trim(),
       hook: clip(item?.hook || '', 300),
-      placeHint: String(item?.placeHint || '').trim(),
+      placeHint: clip(item?.placeHint||'',80),
+      dependsOn:tagsOf(item?.dependsOn),
+      explicit:Array.isArray(item?.dependsOn),
+      basisFactId:item?.basisFactId,
     }))
     .filter(x => x.who);
   const interactions = (Array.isArray(obj?.interactions) ? obj.interactions : [])
@@ -1116,7 +1291,7 @@ export function parseDeepDirectorResult(text) {
     .map(it => ({
       from: String(it?.from || '').trim(),
       to: String(it?.to || '').trim(),
-      channel: String(it?.channel || '').toLowerCase() === 'message' ? 'message' : 'in_person',
+      channel: String(it?.channel || '').trim().toLowerCase(),
       topic: clip(it?.topic || '', 120),
     }))
     .filter(it => it.from && it.to && it.from !== it.to);
@@ -1134,10 +1309,12 @@ export function parseDeepDirectorResult(text) {
 
 /**
  * 校验导演安排的互动路线并做空间可行性检查：
- * 若两名角色不在同地/同大区，则强行把 'in_person' 降级为 'message'（隔空传讯），杜绝瞬移碰面。
+ * 当面交流需要同地证据。异地传讯必须单独提出，不能把见面计划自动改成已送达的消息。
  */
 export function vetInteractions(interactions = [], state = {}, options = {}) {
-  const actorsByName = new Map((state?.actors || []).map(a => [a.name, a]));
+  const actorsByName = new Map();
+  for(const a of state?.actors || []) if(a?.name)
+    actorsByName.set(a.name,actorsByName.has(a.name)?null:a);
   const placeMap = new Map((state?.places || []).map(p => [p.id, p]));
   const excluded = buildExcludeNameSet(state, options);
   const out = [];
@@ -1148,25 +1325,16 @@ export function vetInteractions(interactions = [], state = {}, options = {}) {
     if (!fromA || !toA || fromA.id === toA.id) continue;
     if (excluded.has(fromA.name.toLowerCase()) || excluded.has(toA.name.toLowerCase())) continue;
 
-    let channel = it.channel === 'message' ? 'message' : 'in_person';
-    let downgraded = false;
+    const channel = it.channel;
+    if (channel !== 'message' && channel !== 'in_person') continue;
     if (channel === 'in_person') {
-      const p1 = fromA.place ? placeMap.get(fromA.place) : null;
-      const p2 = toA.place ? placeMap.get(toA.place) : null;
-      const samePlace = Boolean(p1 && p2 && p1.id === p2.id);
-      const r1 = p1 ? extractRegionName(p1.name) : '';
-      const r2 = p2 ? extractRegionName(p2.name) : '';
-      const sameRegion = Boolean(r1 && r2 && r1 === r2);
-      if (!samePlace && !sameRegion) {
-        channel = 'message';
-        downgraded = true;
-      }
+      if (!fromA.place || !placeMap.has(fromA.place) || fromA.place !== toA.place) continue;
     }
     out.push({
       from: fromA.name,
       to: toA.name,
       channel,
-      downgraded,
+      downgraded: false,
       topic: clip(it.topic || '', 45),
     });
   }
@@ -1245,21 +1413,16 @@ export function recordEntryCue(state, { actorId = '', actorName = '', intent = '
 }
 
 /** 阶段 2：为单一角色组装「物理防全知」独立视角演绎提示词 */
-export function buildDeepActorPrompt({
+export function buildDeepActorPrompt({floor,
   state, actor, castItem = {}, worldbookDict = null,
   eventsPerActor = 1, customPrompt = '', directorNote = '',
   incomingContacts = [], outgoingContacts = [], maxContextChars,
 }) {
   if (!state || !actor) return '';
   const cfg = resolveSimReadConfig({ recentFloorCount: DEFAULT_SIM_RECENT_FLOORS, maxContextChars });
-  const visIds = visibleFactIds(state, actor.id);
+  const { knowledge, excerpt, render } = castContext(state, [{actor}],floor);
+  const personal = knowledge.forActor(actor.id);
   const placeMap = new Map((state.places || []).map(p => [p.id, p.name]));
-  const grantMap = new Map();
-  for (const g of state.grants || []) {
-    if (g?.actorId === actor.id && !grantMap.has(g.factId)) {
-      grantMap.set(g.factId, g);
-    }
-  }
 
   // 严格只取出「该角色本人可见」的近期记忆，若是传谣/误判只给扭曲文本
   const ownMemories = [];
@@ -1269,17 +1432,17 @@ export function buildDeepActorPrompt({
   const memLimit = 16;
   for (let i = facts.length - 1; i >= 0 && ownMemories.length < memLimit; i--) {
     const f = facts[i];
-    if (!f?.id || !visIds.has(f.id)) continue;
-    const g = grantMap.get(f.id);
-    const displayText = ((g?.sourceType === 'HEARSAY' || g?.sourceType === 'RUMOR_FALSE') && g.distortedContent)
-      ? g.distortedContent
-      : f.content;
-    const pName = f.placeId ? placeMap.get(f.placeId) : '';
-    const line = `- [${f.id}]${pName ? `(${pName})` : ''} ${clip(displayText, 300)}`;
+    if (!f || f.retracted || f.pendingHistory) continue;
+    const view = personal.get(f.id);
+    if (!view) continue;
+    const displayText = narrativeText(view);
+    const pName = view.original && ['ACTOR','WITNESS'].includes(view.kind) && f.placeId ? placeMap.get(f.placeId) : '';
+    const expired = expiredInPrompt(f, state);
+    const line = `- [${f.id}]${pName ? `(${pName})` : ''} ${clip(displayText, 300)}${expired ? '（已过期，仅作历史记录，不再作为现行安排）' : ''}`;
     ownMemories.push(line);
-    if (spreadable.length < 6) spreadable.push(line);
-    if (f.origin === 'sim' && f.entities?.[0] === actor.id && prevSimSelf.length < 3) {
-      prevSimSelf.push(`- ${clip(f.content, 200)}`);
+    if (!expired && spreadable.length < 6) spreadable.push(line);
+    if (view.kind === 'ACTOR' && f.origin === 'sim' && f.entities?.[0] === actor.id && prevSimSelf.length < 3) {
+      prevSimSelf.push('- ' + (expired ? '[已过期历史] ' : '') + clip(displayText, 200));
     }
   }
 
@@ -1293,54 +1456,55 @@ export function buildDeepActorPrompt({
     .map(a => a.name)
     .join('、') || '（无）';
 
-  const myArcs = activeArcs(state)
+  const myArcs = activeArcs({...state})
     .filter(arc => Array.isArray(arc.actors) && arc.actors.includes(actor.id))
-    .map(arc => `- ${arc.title}（${arc.stage}/${arc.maxStage}）：${clip(arc.nextHook || arc.summary, 180)}`)
+    .map(arc => `- ${render(arc.title)}（${arc.stage}/${arc.maxStage}）：${excerpt(arc.nextHook || arc.summary, 180)}`)
     .join('\n');
 
-  const macroBrief = formatMacroWorldBrief(state, { maxItems: 4, maxChars: 1400 });
+  const macroBrief = formatMacroWorldBrief(state, { visible:render, maxItems: 4, maxChars: 1400 });
   const incomingText = (incomingContacts || [])
-    .map(c => `- [来自 ${c.from}（${c.channel === 'in_person' ? '现场交涉' : '来讯'}）] ${c.text}`)
+    .map(c => `- [来自 ${c.from}（${c.channel === 'in_person' ? '当面对话' : '收到消息'}）] ${render(c.text)}`)
     .join('\n');
   const outgoingText = (outgoingContacts || [])
-    .map(c => `- 对象「${c.to}」｜方式：${c.channel === 'in_person' ? '当面接触' : '远程传讯'}${c.topic ? `｜议题：${c.topic}` : ''}`)
+    .map(c => `- 对象「${c.to}」｜方式：${c.channel === 'in_person' ? '当面接触' : '远程联系'}${c.topic ? `｜议题：${render(c.topic)}` : ''}`)
     .join('\n');
 
   const idList = Array.isArray(actor.identities) && actor.identities.length > 1
     ? actor.identities.map(x => {
         const tag = x.isPublic !== false
           ? '公开身份'
-          : `秘密马甲(仅:${(x.knownBy || []).map(k => (state.actors || []).find(a => a.id === k)?.name || k).filter(Boolean).join('、') || '本人'}知晓)`;
+          : `未公开的身份(仅:${(x.knownBy || []).map(k => (state.actors || []).find(a => a.id === k)?.name || k).filter(Boolean).join('、') || '本人'}知晓)`;
         return `- ${x.name} [${tag}]${actor.activeIdentity === x.name ? ' ← 当前对外激活' : ''}`;
       }).join('\n')
     : '';
   const recentFlags = formatRecentActorFlags(state, actor.name, 5);
-  const timeNote = state?.clock?.lastAdvance ? `｜时间跨度：${state.clock.lastAdvance}` : '';
-
+  const activeWorld = state.clock?.timeline?.rows?.[floor]?.world || actor.world || null;
+  const liveGoal = effectiveActorGoal(actor, state, { floor, world: activeWorld, knowledge });
+  const liveDynamicProfile = effectiveDynamicProfile(actor, state, { floor, world: activeWorld, knowledge });
   const prompt = [
     DEFAULT_SIM_PROMPTS.deepActor,
     `\n你的角色名：${actor.name}${(actor.aliases || []).length ? `（别名：${actor.aliases.slice(0, 4).join('、')}）` : ''}`,
-    `当前所在地：${curPlace}${actor.faction ? `｜所属势力：${actor.faction}` : ''}${actor.goal ? `｜当前目标：${actor.goal}` : ''}${timeNote}`,
-    idList ? `\n【你的多面身份与知情边界（你的记忆在全部身份间完全互通，但绝不可对不知情者主动说破秘密马甲关系）】\n${idList}` : '',
-    actor.dynamicProfile ? `\n【你当前的性格状态与成长演进（最高优先，若与早期背景冲突一律以此为准）】\n${actor.dynamicProfile}` : '',
+    `当前所在地：${curPlace}${actor.faction ? `｜所属势力：${actor.faction}` : ''}${liveGoal ? `｜当前目标：${render(liveGoal)}` : ''}`,
+    idList ? `\n【你的多面身份与知情边界（你的记忆在全部身份间完全互通，但绝不可对不知情者主动说破未公开的身份关系）】\n${idList}` : '',
+    liveDynamicProfile ? `\n【你当前的性格状态与成长演进（最高优先，与早期背景冲突时以当前情况为准）】\n${render(liveDynamicProfile)}` : '',
     recentFlags ? `\n【近期人际态度与关系变化】\n${recentFlags}` : '',
     profileText ? `\n【早期初始背景参考（仅作早期底色，优先级低于上述动态成长与最新剧情）】\n${profileText}` : '',
     `\n【本轮可产出的事件上限】：${eventsPerActor} 条（仅记录有依据的变化，允许零条）`,
-    castItem?.hook ? `【当前客观局势切入点】${castItem.hook}${castItem.placeHint ? `（相关地点：${castItem.placeHint}）` : ''}` : '',
-    incomingText ? `\n【刚刚发生与你相关的现场交涉/来讯（仅含非机密内容）】\n${incomingText}` : '',
+    castItem?.hook ? `【当前行动依据】${excerpt(castItem.hook, 260)}${castItem.placeHint ? `（相关地点：${castItem.placeHint}）` : ''}` : '',
+    incomingText ? `\n【刚刚参与的对话或收到的消息（仅含非机密内容）】\n${incomingText}` : '',
     outgoingText ? `\n【本轮需接触/回应的对象（可用 messageTo 表达）】\n${outgoingText}` : '',
-    directorNote ? `【环境气氛参考】${clip(directorNote, 260)}` : '',
-    macroBrief ? `\n【你能感受到的大世界风向】\n${macroBrief}` : '',
+    directorNote ? `【环境气氛参考】${excerpt(directorNote, 260)}` : '',
+    macroBrief ? `\n【你能观察到的外部变化】\n${macroBrief}` : '',
     myArcs ? `\n【你正在参与的暗线】\n${myArcs}` : '',
     prevSimSelf.length ? `\n【你上轮已演过的事（严禁重复或原地打转）】\n${prevSimSelf.join('\n')}` : '',
-    `\n【你本人真正知道的近期记忆（未在此列表的他人秘密你一概不知）】\n${ownMemories.join('\n') || '（暂无额外记忆）'}`,
+    `\n【你本人的近期记忆（听到的消息或推测不一定准确）】\n${ownMemories.join('\n') || '（暂无额外记忆）'}`,
     spreadable.length ? `\n【你本人可向他人转述的 factId】\n${spreadable.join('\n')}` : '',
     formatCustomClause(customPrompt),
     `\n已知地点表：${placesText}`,
-    `已知其他角色（传谣/同场见证人/传讯对象仅限此表或你本人）：${otherActorsText}`,
+    `已知其他角色（传谣/同场见证人/联系对象仅限此表或你本人）：${otherActorsText}`,
   ].filter(Boolean).join('\n');
 
-  return prompt.length > cfg.budget ? prompt.slice(0, cfg.budget) : prompt;
+  return render(prompt, cfg.budget);
 }
 
 /** 解析单角色独立演绎结果 */
@@ -1351,6 +1515,8 @@ export function parseDeepActorResult(text, actorName) {
   try { obj = JSON.parse(json); } catch (e) {
     return { events: [], moveTo: '', goal: '', profileShift: '', spreads: [], messageTo: [], approachCue: null, rippleHint: '', error: 'JSON 解析失败：' + e.message };
   }
+  if (!Array.isArray(obj?.events) || obj.events.some(e=>typeof e?.what!=='string'||!e.what.trim()))
+    return {error:'缺少有效的行动列表'};
   const events = (Array.isArray(obj?.events) ? obj.events : []).map(e => ({
     who: actorName,
     where: String(e?.where || '').trim(),
@@ -1405,16 +1571,21 @@ export function parseDeepActorResult(text, actorName) {
 }
 
 /** 阶段 3：组装深度剧场「合流汇总官」提示词 */
-export function buildDeepSynthPrompt({ state, directorNote = '', actorOutcomes = [], summarySoFar = '' }) {
+export function buildDeepSynthPrompt({floor, state, directorNote = '', actorOutcomes = [], summarySoFar = '' }) {
+  const {excerpt,render}=castContext(state,[],floor);
   const outcomeLines = (actorOutcomes || []).map(o => {
     const bits = [`【${o.actorName}】`];
     if (o.moveTo) bits.push(`移动→${o.moveTo}`);
-    if (o.goal) bits.push(`新目标=${o.goal}`);
+    // Goals and undisclosed actions stay with the individual, not the public digest.
     for (const e of o.events || []) {
-      const sec = e.isSecret ? `[暗中${e.visibleClue ? `·外界可察痕迹:${e.visibleClue}` : ''}]` : '[公开]';
-      bits.push(`${e.where ? `@${e.where} ` : ''}${e.what}${sec}`);
+      if (e.isSecret) {
+        if (e.visibleClue && !e.visibleClue.includes(e.what)) bits.push('可见痕迹：' + render(e.visibleClue));
+        continue;
+      }
+      const sec = '[公开]';
+      bits.push(`${e.where ? `@${e.where} ` : ''}${render(e.what)}${sec}`);
     }
-    if (o.rippleHint) bits.push(`风声线索=${o.rippleHint}`);
+    if (o.rippleHint) bits.push(`公开线索=${render(o.rippleHint)}`);
     return `- ${bits.join('；')}`;
   }).join('\n');
 
@@ -1422,13 +1593,13 @@ export function buildDeepSynthPrompt({ state, directorNote = '', actorOutcomes =
     DEFAULT_SIM_PROMPTS.deepSynth,
     '',
     '当前活跃暗线：',
-    formatActiveArcs(state),
-    directorNote ? `\n导演开场基调：${clip(directorNote, 260)}` : '',
-    summarySoFar ? `上一轮概况：${clip(summarySoFar, 260)}` : '',
+    formatActiveArcs(state, excerpt),
+    directorNote ? `\n导演开场基调：${excerpt(directorNote, 260)}` : '',
+    summarySoFar ? `上一轮概况：${excerpt(summarySoFar, 260)}` : '',
     `\n本轮各角色独立演绎实况：\n${outcomeLines || '（本轮无有效角色产出）'}`,
   ].filter(Boolean).join('\n');
 
-  return prompt.length > 16000 ? prompt.slice(0, 16000) : prompt;
+  return render(prompt,16000);
 }
 
 /** 解析「合流汇总官」结果 */
@@ -1454,7 +1625,7 @@ export function parseDeepSynthResult(text) {
 
 /**
  * 深度剧场模式总编排：总导演(1) -> N 位角色独立知情视角(N) -> 合流汇总官(1)。
- * 严格额度兜底：余量不足 3 次时自动优雅降级为标准档；余量 < 2+N 时按余量收紧本轮人数。
+ * 按完整步骤预留，不足时在发送前返回。
  */
 export async function runDeepWorldPipeline(options = {}) {
   const {
@@ -1511,29 +1682,10 @@ export async function runDeepWorldPipeline(options = {}) {
     return { ok: true, skipped: '没有可用的不在场候选角色', callsUsed: 0, steps: [], events: [], dropped: [], moves: [], spreads: [], summary: '' };
   }
 
-  // 智能额度兜底：不足深度剧场最低需求(3次 = 导演1 + 1人 + 汇总1)时优雅降级为标准档
-  if (budgetRemaining < 3) {
-    onProgress?.('今日额度不足深度剧场最低需求(3次)，已自动降级为标准档…');
-    const fallback = await runWorldPipeline({
-      provider, state, chat, candidates: workingCandidates, worldbookDict,
-      summarySoFar, floor, budgetRemaining, customPrompt, customStoryTags,
-      customExcludeTags, promptOnlyRegexes, worldLore, books, recentFloorCount, maxContextChars,
-      excludeActorIds, excludeActorNames: expandedExcludeNames,
-    });
-    return {
-      ...fallback,
-      downgradedFrom: 'deep',
-      downgradeReason: '今日剩余额度不足 3 次，已自动降级为标准档',
-      warmupAdded,
-    };
-  }
-
-  let actualTarget = Math.min(wantActors, workingCandidates.length);
-  let budgetTrimmedTo = null;
-  if (Number.isFinite(budgetRemaining) && budgetRemaining < 2 + actualTarget) {
-    actualTarget = Math.max(1, budgetRemaining - 2);
-    budgetTrimmedTo = actualTarget;
-  }
+  const actualTarget=Math.min(wantActors,workingCandidates.length);
+  if(budgetRemaining<actualTarget+2)return {ok:true,skipped:'额度不足以完成选角、个人行动和汇总，未发送',
+    callsUsed:0,steps:[],events:[],dropped:[],moves:[],spreads:[],summary:''};
+  const budgetTrimmedTo=null;
 
   const started = Date.now();
   let callsUsed = 0;
@@ -1542,15 +1694,32 @@ export async function runDeepWorldPipeline(options = {}) {
 
   // ── 阶段 1：总导演统筹暗线与选角 ──
   onProgress?.(`深度剧场（1/${actualTarget + 2}）：总导演正在统筹暗线与选角…`);
-  const dirPrompt = buildDeepDirectorPrompt({
+  const personal=actor=>options.material?.([{actor,task:{}}]);
+  const dirPrompt = buildDeepDirectorPrompt({floor,
     state, chat, candidates: workingCandidates, worldbookDict,
     targetActors: actualTarget, summarySoFar, customPrompt, customStoryTags,
     customExcludeTags, promptOnlyRegexes, worldLore, books, recentFloorCount, maxContextChars,
+    ...options.material?.(candidates),
   });
+  if(provider.reserve) {
+    // Actor prompts read the same baseline until adjudication. Only the hook,
+    // short contacts and director note vary. Allow for all permitted contacts.
+    const widest=workingCandidates.map(({actor})=>({
+      purpose:'world-deep-actor:'+actor.name,
+      prompt:buildDeepActorPrompt({floor,state,actor,worldbookDict,eventsPerActor:perActorEvents,customPrompt,maxContextChars,...personal(actor)}),
+    })).sort((a,b)=>byteCount(b.prompt+b.purpose)-byteCount(a.prompt+a.purpose))[0];
+    const longest=Math.max(...workingCandidates.map(x=>byteCount(x.actor.name)));
+    const deliveries=actualTarget>1?2*perActorEvents+2*(actualTarget-1):0;
+    const extraBytes=2200+deliveries*(800+longest)+(actualTarget>1?2*(240+longest):0);
+    await provider.reserve([{purpose:'world-deep-director',prompt:dirPrompt},
+      ...Array.from({length:actualTarget},()=>({...widest,extraBytes})),
+      // The summary template caps its body at 16,000 UTF-16 code units.
+      {purpose:'world-deep-synth',prompt:'',extraBytes:48000+6000}]);
+  }
   const resDir = await provider.complete({ prompt: dirPrompt, maxTokens: 3072, purpose: 'world-deep-director' });
   callsUsed++;
   lastModel = resDir.model || '';
-  const dirParsed = parseDeepDirectorResult(resDir.text);
+  const dirParsed = parseDeepDirectorResult(readable(resDir));
   if (dirParsed.error) {
     return {
       ok: false, callsUsed, steps: ['deep-director:fail'],
@@ -1560,8 +1729,7 @@ export async function runDeepWorldPipeline(options = {}) {
     };
   }
   steps.push('deep-director:ok');
-  const arcsChanged = applyDirectorUpdates(state, dirParsed, { floor });
-  applyProfileShifts(state, dirParsed.profileShifts, { floor });
+  // No plan is persisted until the actions it depends on have been accepted.
 
   // 仅校验导演实际选角（绝不选主角/在场同伴/不存在角色）
   const candByName = new Map(workingCandidates.map(c => [c.actor.name, c]));
@@ -1571,146 +1739,214 @@ export async function runDeepWorldPipeline(options = {}) {
     if (rawQueue.length >= actualTarget) break;
     if (!candByName.has(item.who) || pickedNames.has(item.who) || excludedSet.has(item.who.toLowerCase())) continue;
     pickedNames.add(item.who);
-    rawQueue.push({ actor: candByName.get(item.who).actor, castItem: item });
+    const source=candByName.get(item.who);
+    const dependsOn=[...new Set([...item.dependsOn,...tagsOf(source.task?.dependsOn)])];
+    rawQueue.push({actor:source.actor,castItem:{...item,dependsOn}});
   }
   if (provider.meter) provider.meter.run.selected = rawQueue.length;
   if (!rawQueue.length) return {
-    ok:true, skipped:'导演未选出有行动需求的角色', callsUsed, cast:[], events:[], steps,
+    ok:true, skipped:noCastReason(resDir,dirParsed.cast), callsUsed, cast:[], events:[], steps,
   };
 
   // 空间可行性校验 + 拓扑排序（交互发起方优先于接收方执行）
   const vettedInteractions = vetInteractions((dirParsed.interactions || []).filter(x=>pickedNames.has(x.from)&&pickedNames.has(x.to)), state, {
     excludeActorIds, excludeActorNames: expandedExcludeNames, worldbookDict,
   });
-  const castQueue = orderCastByInteractions(rawQueue, vettedInteractions);
-
-  // ── 阶段 2：N 位角色串行独立知情视角演绎（同轮物理防全知交接）──
-  const allEvents = [];
-  const allDropped = [];
-  const allMoves = [];
-  const allSpreads = [];
-  const actorOutcomes = [];
-  const inboxByName = new Map();
-  let entryCuesAdded = 0;
-  const totalApplied = { facts: 0, grants: 0, moves: 0, spreads: 0, skipped: 0 };
-
-  for (let i = 0; i < castQueue.length; i++) {
-    if (budgetRemaining - callsUsed < 1) {
-      steps.push(`deep-actor:${castQueue[i].actor.name}:budget-skip`);
-      break;
+  const dependencies=rawQueue.flatMap(({actor,castItem})=>castItem.dependsOn.map(from=>({from,to:actor.name})));
+  const castQueue=orderCastByInteractions(rawQueue,[...vettedInteractions,...dependencies]);
+  const allEvents=[],allDropped=[],allMoves=[],allSpreads=[],actorOutcomes=[];
+  const inboxByName=new Map(),failed=new Map(),pending=[];
+  const totalApplied={facts:0,grants:0,moves:0,spreads:0,skipped:0};
+  const knowledge=knowledgeView(state,floor);
+  let entryCuesAdded=0;
+  for (const {actor,castItem} of castQueue) {
+    const who=actor.name;
+    const contacts=vettedInteractions.filter(x=>x.to===who);
+    const deps=new Set([...castItem.dependsOn,...contacts.map(x=>x.from)]);
+    const fail=reason=>{
+      failed.set(who,reason);steps.push('deep-actor:'+who+':deferred');
+      allDropped.push({who,reason});
+    };
+    if(provider.valid&&!provider.valid())throw Error('任务失效');
+    if(provider.meter?.run.stopped || budgetRemaining<=callsUsed) {
+      fail('请求已暂停');continue;
     }
-    const { actor, castItem } = castQueue[i];
-    onProgress?.(`深度剧场（${i + 2}/${castQueue.length + 2}）：「${actor.name}」独立知情视角演绎中…`);
-
-    const incomingContacts = inboxByName.get(actor.name) || [];
-    const outgoingContacts = vettedInteractions.filter(it => it.from === actor.name);
-    const actorPrompt = buildDeepActorPrompt({
-      state, actor, castItem, worldbookDict,
-      eventsPerActor: perActorEvents, customPrompt, directorNote: dirParsed.directorNote,
-      incomingContacts, outgoingContacts, maxContextChars,
+    if([...deps].some(n=>failed.has(n)||!pending.some(p=>p.who===n&&!p.wait))){
+      fail('所依赖的行动尚未完成');continue;
+    }
+    onProgress?.('正在核对「'+who+'」的个人行动…');
+    const incomingContacts=inboxByName.get(who)||[];
+    const outgoingContacts=vettedInteractions.filter(it=>it.from===who);
+    const actorPrompt=buildDeepActorPrompt({floor,
+      state,actor,castItem,worldbookDict,eventsPerActor:perActorEvents,customPrompt,directorNote:dirParsed.directorNote,
+      incomingContacts,outgoingContacts,maxContextChars,...personal(actor),
     });
     try {
-      const resA = await provider.complete({ prompt: actorPrompt, maxTokens: 3072, purpose: `world-deep-actor:${actor.name}` });
       callsUsed++;
-      if (resA.model) lastModel = resA.model;
-      const parsedA = parseDeepActorResult(resA.text, actor.name);
-      if (parsedA.error) {
-        if (provider.automatic) throw new Error("角色演绎解析失败");
-        steps.push(`deep-actor:${actor.name}:fail`);
-        allDropped.push({ who: actor.name, reason: `角色演绎解析失败：${parsedA.error}` });
-        continue;
+      const reply=await provider.complete({prompt:actorPrompt,maxTokens:3072,purpose:'world-deep-actor:'+who,cast:[...pickedNames]});
+      if(reply.model)lastModel=reply.model;
+      const parsed=parseDeepActorResult(readable(reply),who);
+      if(parsed.error){fail('个人回复结构不完整');continue}
+      const response=metadata(reply);
+      const d=Array.isArray(response.decisions)&&response.decisions.find(x=>x?.who===who);
+      const quiet=!parsed.events.length&&!parsed.moveTo&&!parsed.spreads.length&&!parsed.goal&&
+        !parsed.profileShift&&!parsed.approachCue&&!parsed.messageTo.length;
+      const wait=quiet&&d?.action==='wait'&&!!String(d.reason||'').trim();
+      // events:[] is a complete legacy answer. It supplies no proof for a
+      // dependent action or a change proposed by the director.
+      const unchanged=quiet&&!wait;
+      const proof=response.basisFactId||castItem.basisFactId||d?.basisFactId;
+      for(const row of [response,...response.events,d])for(const prerequisite of tagsOf(row?.dependsOn))deps.add(prerequisite);
+      for(const message of incomingContacts)deps.add(message.from);
+      const named=[parsed.goal,parsed.profileShift,parsed.approachCue?.intent,parsed.rippleHint,
+        ...(d?[d.reason,d.next]:[])].join(' ');
+      for(const other of pickedNames)if(other!==who&&(named.includes(other)||parsed.events.some(e=>mentionsPeer(e,other,reply.gate))))deps.add(other);
+      const vetted=vetActorSimResult({
+        events:parsed.events.slice(0,perActorEvents),
+        moves:parsed.moveTo?[{who,to:parsed.moveTo}]:[],spreads:parsed.spreads,
+      },state,{floor,excludeActorIds,excludeActorNames:expandedExcludeNames,worldbookDict});
+      if(vetted.droppedEvents.length||vetted.droppedMoves.length||vetted.droppedSpreads.length||
+          parsed.events.length>perActorEvents){
+        fail('个人行动未完整通过校验');continue;
       }
-
-      const cappedEvents = parsedA.events.slice(0, perActorEvents);
-      const fakeActorSimPayload = {
-        events: cappedEvents,
-        moves: parsedA.moveTo ? [{ who: actor.name, to: parsedA.moveTo }] : [],
-        spreads: parsedA.spreads,
+      if([...deps].some(x=>!pickedNames.has(x)||failed.has(x))){fail('所依赖的行动不可用');continue}
+      // A message can inform this round only along an approved contact. No
+      // grants or mutations are made while the other replies are pending.
+      const push=(to,channel,text)=>{
+        if(!text||to===who||!pickedNames.has(to))return;
+        const list=inboxByName.get(to)||[];
+        list.push({from:who,channel,text:clip(text,240)});
+        inboxByName.set(to,list);
       };
-      const vettedA = vetActorSimResult(fakeActorSimPayload, state, {
-        excludeActorIds, excludeActorNames: expandedExcludeNames, worldbookDict,
-      });
-      const appA = applyActorSimResult(state, vettedA, { floor });
-      totalApplied.facts += appA.facts;
-      totalApplied.grants += appA.grants;
-      totalApplied.moves += appA.moves;
-      totalApplied.spreads += appA.spreads;
-      totalApplied.skipped += appA.skipped;
-
-      if (typeof parsedA.goal === 'string') {
-        const nextG = clip(parsedA.goal, 40);
-        actor.goal = (!nextG || /^(?:无|暂无|已完成|已达成|清空|none)$/i.test(nextG)) ? null : nextG;
-        if (Number.isFinite(floor)) actor.goalUpdatedFloor = floor;
+      for(const it of outgoingContacts)for(const ev of vetted.events) {
+        if(!ev.isSecret && it.channel==='in_person' && ev.witnesses?.includes(it.to))
+          push(it.to,it.channel,who+ev.what);
       }
-      if (parsedA.profileShift) {
-        updateActorDynamicProfile(actor, parsedA.profileShift, { floor });
+      for(const msg of parsed.messageTo){
+        const it=outgoingContacts.find(x=>x.to===msg.to);
+        if(it)push(msg.to,it.channel,msg.content);
       }
-      if (Number.isFinite(floor)) {
-        actor.lastSimFloor = floor;
-      }
-
-      if (parsedA.approachCue && !excludedSet.has(actor.name.toLowerCase())) {
-        if (recordEntryCue(state, {
-          actorId: actor.id,
-          actorName: actor.name,
-          intent: parsedA.approachCue.intent,
-          channel: parsedA.approachCue.channel,
-          urgency: parsedA.approachCue.urgency,
-          floor,
-        })) entryCuesAdded++;
-      }
-
-      // 物理防全知交接：仅把「非机密事件」和明确发出的 messageTo 投递给下一位交互对象
-      const pushInbox = (targetName, channel, text) => {
-        if (!targetName || !text || targetName === actor.name || excludedSet.has(targetName.toLowerCase())) return;
-        if (!inboxByName.has(targetName)) inboxByName.set(targetName, []);
-        inboxByName.get(targetName).push({ from: actor.name, channel, text: clip(text, 240) });
-      };
-      for (const it of outgoingContacts) {
-        for (const ev of vettedA.events) {
-          if (ev.isSecret) continue; // 硬红线：机密阴谋绝不泄露给交互对象
-          pushInbox(it.to, it.channel, `${ev.who}${ev.what}`);
-        }
-      }
-      for (const msg of parsedA.messageTo || []) {
-        const matchedIt = outgoingContacts.find(it => it.to === msg.to);
-        pushInbox(msg.to, matchedIt?.channel || 'message', msg.content);
-      }
-
-      allEvents.push(...vettedA.events);
-      allMoves.push(...vettedA.moves);
-      allSpreads.push(...vettedA.spreads);
-      allDropped.push(...vettedA.droppedEvents, ...vettedA.droppedMoves, ...vettedA.droppedSpreads);
-      actorOutcomes.push({
-        actorName: actor.name,
-        events: vettedA.events,
-        moveTo: vettedA.moves[0]?.to || '',
-        goal: parsedA.goal || '',
-        rippleHint: parsedA.rippleHint || '',
-      });
-      steps.push(`deep-actor:${actor.name}:ok`);
-    } catch (err) {
-      if (provider.automatic || provider.meter?.run.stopped) throw err;
-      steps.push(`deep-actor:${actor.name}:error`);
-      allDropped.push({ who: actor.name, reason: String(err?.message || err) });
+      pending.push({beforeFailure:failed.size===0,who,actor,parsed,vetted,reply,deps,proof,wait:quiet,unchanged,
+        explicit:castItem.explicit||Array.isArray(response.dependsOn)||response.events.some(e=>Array.isArray(e.dependsOn))});
+    } catch {
+      if(provider.valid&&!provider.valid())throw Error('任务失效');
+      fail('个人演绎失败或回执不完整');
     }
   }
+  // Deep replies are reviewed separately. Resolve competing offers together
+  // before any character or dependent can commit an outcome.
+  const offers=new Map();
+  const slotOwners=new Map();
+  for(const row of pending)for(const e of row.vetted.events){
+    const effect=row.reply.gate?.effectFor?.(e);
+    if(effect?.kind!=='hire')continue;
+    const other=offers.get(effect.key);
+    if(other&&other!==row.who){
+      for(const who of [other,row.who])failed.set(who,'同一名额有多个有效录用依据');
+    }else offers.set(effect.key,row.who);
+  }
+  for(const row of pending)for(const sc of row.reply.gate?.slotClaims||[]){
+    if(!sc?.slotKey)continue;
+    let set=slotOwners.get(sc.slotKey);
+    if(!set){set=new Set();slotOwners.set(sc.slotKey,set)}
+    set.add(row.who);
+  }
+  for(const set of slotOwners.values()){
+    if(set.size>1)for(const who of set)failed.set(who,'同一稀缺名额有多个竞争者');
+  }
+  let scope=actionScope(state,pending,failed,knowledge,floor);
+  if(scope.partial){
+    for(const row of pending){
+      // Older single-role replies have no dependency field. Keep an
+      // established solo task only with its own prior goal and no cross-result
+      // or side channel. Otherwise require evidence or an explicit decision.
+      const {actor,parsed,who}=row;
+      const standalone=actor.goal&&!row.deps.size&&!parsed.spreads.length&&!parsed.messageTo.length&&
+        !parsed.rippleHint&&!parsed.approachCue&&!parsed.profileShift&&
+        parsed.events.every(e=>e.witnesses.every(n=>n===who))&&
+        (!parsed.events.length||row.beforeFailure&&Number.isFinite(actor.lastSeenFloor)&&actor.lastSeenFloor<=floor);
+      if(!row.wait&&!row.proof&&!row.explicit&&!standalone&&!failed.has(who))failed.set(who,'缺少独立行动依据');
+      if(row.vetted.spreads.some(s=>failed.has(s.to)))failed.set(who,'消息接收人未完成');
+    }
+    scope=actionScope(state,pending,failed,knowledge,floor);
+  }
+  let partial=scope.partial||pending.some(row=>row.reply.gate?.partial);
+  if(!scope.accepted.size)return {ok:false,depth:'deep',error:'本轮所有角色的必要行动均未完成',
+    callsUsed,steps,events:[],dropped:allDropped,moves:[],spreads:[],summary:summarySoFar,deferred:scope.deferred};
+
+  const unchanged=[];
+  const created=[];
+  for(const {who,actor,parsed,vetted,reply,proof,deps,wait,unchanged:quiet} of pending){
+    if(!scope.accepted.has(who))continue;
+    if(quiet){
+      unchanged.push(who);
+      steps.push('deep-actor:'+who+':unchanged');
+      continue;
+    }
+    reply.acceptPolicy?.([who],partial);
+    if(wait){
+      steps.push('deep-actor:'+who+':wait');
+      continue;
+    }
+    // A partial round cannot validate a director's cross-role changes.
+    if(!partial&&!reply.gate?.delayed){
+      const plan=directorFor(dirParsed,[who],false);
+      applyDirectorUpdates(state,plan,{floor});
+      applyProfileShifts(state,plan.profileShifts,{floor,gate:resDir.growthGate,world:options.world});
+    }
+    for(const e of vetted.events){
+      delete e.advanceBasis;
+      if(proof&&!deps.size)e.advanceBasis=proof;
+      bindJourney(state,e,reply.gate);
+    }
+    const applied=applyActorSimResult(state,vetted,{floor,gate:reply.gate,created});
+    for(const k of Object.keys(totalApplied))totalApplied[k]+=applied[k]||0;
+    if(parsed.goal){
+      const goal=clip(parsed.goal,40);
+      const nextGoal=/^(?:无|暂无|已完成|已达成|清空|none)$/i.test(goal)?null:goal;
+      const gGroups=reply.gate?.goalGroupsFor?.(who);
+      if(Number.isFinite(floor)&&actor.goalUpdatedFloor!==floor){
+        actor.goalHistory=[...(actor.goalHistory||[]),{floor,goal:nextGoal,prior:actor.goal??null,priorFloor:actor.goalUpdatedFloor??null,...(gGroups?.length?{causeGroups:gGroups}:{}) }].slice(-8);
+      }
+      actor.goal=nextGoal;
+      if(Number.isFinite(floor))actor.goalUpdatedFloor=floor;
+    }
+    const growthEntry=reply.gate?.growthFor?.(who);
+    if(parsed.profileShift&&(!reply.gate?.growthFor||growthEntry)){
+      updateActorDynamicProfile(actor,parsed.profileShift,{floor,growth:growthEntry,state,world:options.world});
+    }
+    if(Number.isFinite(floor))actor.lastSimFloor=floor;
+    if(!partial&&parsed.approachCue&&recordEntryCue(state,{actorId:actor.id,actorName:actor.name,...parsed.approachCue,floor}))entryCuesAdded++;
+    allEvents.push(...vetted.events);allMoves.push(...vetted.moves);allSpreads.push(...vetted.spreads);
+    actorOutcomes.push({actorName:who,events:vetted.events,moveTo:vetted.moves[0]?.to||'',
+      goal:parsed.goal||'',rippleHint:parsed.rippleHint||''});
+    steps.push('deep-actor:'+who+':ok');
+  }
+  linkActions(created,new Map(pending.map(x=>[x.who,x.deps])));
+  const delayed=pending.some(row=>row.reply.gate?.delayed);
+  const arcsChanged=partial||delayed||!actorOutcomes.length?{updated:0,created:0}:
+    applyDirectorUpdates(state,{...directorFor(dirParsed,scope.completed,true),actorGoals:[]},{floor});
+  const optional=[];
+
 
   // ── 阶段 3：合流汇总官收束暗线与公开外界风声 ──
   let finalSummary = '';
   const recordedRipples = [];
-  if (actorOutcomes.length > 0 && (budgetRemaining - callsUsed) >= 1) {
+  if (!partial && !delayed && (actorOutcomes.length||unchanged.length) && (budgetRemaining - callsUsed) >= 1) {
     onProgress?.(`深度剧场（${castQueue.length + 2}/${castQueue.length + 2}）：合流汇总官正在收束暗线与外界风声…`);
     try {
-      const synthPrompt = buildDeepSynthPrompt({
-        state, directorNote: dirParsed.directorNote, actorOutcomes, summarySoFar,
+      const synthPrompt = buildDeepSynthPrompt({floor,
+        state:options.material?{...state,arcs:[]}:state, actorOutcomes,
+        directorNote: !options.material&&actorOutcomes.length?dirParsed.directorNote:'', summarySoFar:options.material?'':summarySoFar,
       });
-      const resSynth = await provider.complete({ prompt: synthPrompt, maxTokens: 3072, purpose: 'world-deep-synth' });
       callsUsed++;
+      const resSynth = await provider.complete({ prompt: synthPrompt, maxTokens: 3072, purpose: 'world-deep-synth' });
       if (resSynth.model) lastModel = resSynth.model;
-      const synthParsed = parseDeepSynthResult(resSynth.text);
-      if (!synthParsed.error) {
-        const synArc = applyDirectorUpdates(state, synthParsed, { floor });
+      const synthParsed=parseDeepSynthResult(readable(resSynth));
+      if(!synthParsed.error&&!actorOutcomes.length) {
+        steps.push('deep-synth:unchanged');
+      } else if (!synthParsed.error) {
+        const synArc = applyDirectorUpdates(state, directorFor(synthParsed,scope.completed,true), { floor });
         arcsChanged.updated += synArc.updated;
         arcsChanged.created += synArc.created;
         for (const rip of synthParsed.publicRipples) {
@@ -1720,17 +1956,17 @@ export async function runDeepWorldPipeline(options = {}) {
         finalSummary = synthParsed.summary;
         steps.push('deep-synth:ok');
       } else {
-        if (provider.automatic) throw new Error('合流汇总解析失败');
+        partial=true;
         steps.push('deep-synth:fail');
       }
     } catch (err) {
-      if (provider.automatic || provider.meter?.run.stopped) throw err;
+      partial=true;
       steps.push('deep-synth:error');
     }
   }
 
-  // 兜底风声与摘要（汇总被跳过或失败时保证本轮演出成果 100% 落盘）
-  if (!recordedRipples.length) {
+  if(steps.some(s=>s==='deep-synth:error'||s==='deep-synth:fail'))optional.push('汇总未完成');
+  if (!partial && !delayed && !recordedRipples.length) {
     for (const o of actorOutcomes) {
       if (o.rippleHint && recordedRipples.length < 2) {
         recordPublicRipple(state, o.rippleHint, floor);
@@ -1738,7 +1974,7 @@ export async function runDeepWorldPipeline(options = {}) {
       }
     }
   }
-  if (!finalSummary) {
+  if (!finalSummary&&!delayed) {
     const bits = actorOutcomes
       .flatMap(o => (o.events || []).slice(0, 1).map(e => `${o.actorName}${e.isSecret ? '暗中有所行动' : e.what}`))
       .slice(0, 3);
@@ -1747,7 +1983,7 @@ export async function runDeepWorldPipeline(options = {}) {
   if (finalSummary) state.worldDigest = clip(finalSummary, 500);
 
   return {
-    ok: true,
+    ok:true,partial,completed:scope.completed,idle:scope.idle.filter(who=>!unchanged.includes(who)),unchanged,deferred:scope.deferred,optional,
     depth: 'deep',
     callsUsed,
     steps,
@@ -1761,7 +1997,7 @@ export async function runDeepWorldPipeline(options = {}) {
     compacted: null,
     publicRipple: recordedRipples[0] || '',
     publicRipples: recordedRipples,
-    interactions: vettedInteractions,
+    interactions:vettedInteractions.filter(x=>scope.completed.includes(x.from)&&scope.completed.includes(x.to)),
     entryCuesAdded,
     summary: finalSummary,
     applied: totalApplied,

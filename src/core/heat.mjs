@@ -26,7 +26,7 @@ function seenRecently(state, actorId, floor, windowSize) {
   if (typeof floor !== 'number') return false;
   return (state.grants || []).some(g => g.actorId === actorId
     && typeof g.knownAtFloor === 'number'
-    && floor - g.knownAtFloor <= windowSize);
+    && g.knownAtFloor <= floor && floor - g.knownAtFloor <= windowSize);
 }
 
 /** 查询角色最近一次后台推演所在楼层 */
@@ -46,7 +46,7 @@ function lastSimFloorOf(state, actor) {
  * 单个角色的热度。
  * options: { focusPlaceId, floor, windowSize, weights, preferOffscreen }
  */
-export function heatOf(state, actor, options = {}) {
+export function heatOf(state, actor, options = {}, index = null) {
   const w = { ...DEFAULT_WEIGHTS, ...(options.weights || {}) };
   const windowSize = Number(options.windowSize) || 10;
   const focusPlaceId = options.focusPlaceId || null;
@@ -58,13 +58,13 @@ export function heatOf(state, actor, options = {}) {
   if (focusPlaceId && actor.place === focusPlaceId) {
     const wSame = options.preferOffscreen ? Math.min(w.samePlace, 1) : w.samePlace;
     if (wSame > 0) { score += wSame; reasons.push('同地点'); }
-  } else if (focusPlaceId && actor.place && linkedPlaces(state, focusPlaceId).has(actor.place)) {
+  } else if (focusPlaceId && actor.place && (index ? index.links : linkedPlaces(state, focusPlaceId)).has(actor.place)) {
     score += w.linked; reasons.push('地点相连');
   }
 
-  if (seenRecently(state, actor.id, floor, windowSize)) { score += w.recent; reasons.push('近期出现'); }
+  if (index ? index.recent.has(actor.id) : seenRecently(state, actor.id, floor, windowSize)) { score += w.recent; reasons.push('近期出现'); }
   if (actor.goal) { score += w.goal; reasons.push('未完成目标'); }
-  if ((state.arcs || []).some(arc => arc?.status === 'active' && Array.isArray(arc.actors) && arc.actors.includes(actor.id))) {
+  if (index ? index.activeArcActorIds.has(actor.id) : (state.arcs || []).some(arc => arc?.status === 'active' && Array.isArray(arc.actors) && arc.actors.includes(actor.id))) {
     score += options.preferOffscreen ? w.inActiveArc + 1 : w.inActiveArc;
     reasons.push('暗线相关');
   }
@@ -77,7 +77,8 @@ export function heatOf(state, actor, options = {}) {
     score += w.stale; reasons.push('久未出现');
   }
 
-  const lastSim = lastSimFloorOf(state, actor);
+  const lastSim = index && !Number.isFinite(actor.lastSimFloor)
+    ? index.latest.get(actor.id) : lastSimFloorOf(state, actor);
   if (typeof floor === 'number' && Number.isFinite(lastSim)) {
     const gap = floor - lastSim;
     if (gap >= 0 && gap <= 3) {
@@ -92,18 +93,27 @@ export function heatOf(state, actor, options = {}) {
   return { score, reasons };
 }
 
-function buildExposureContext(state, chat = []) {
+function buildExposureContext(state, chat = [],options) {
   const recentChatText = (Array.isArray(chat) ? chat : [])
     .filter(m => m && !m.is_system)
     .slice(-12)
-    .map(m => String(m.mes || m.content || '').replace(/<ep_delta\b[^>]*>[\s\S]*?(?:<\/ep_delta\s*>|$)/gi, ''))
+    .map(m => options.selectionText?options.selectionText(m):String(m.mes||m.content||'').replace(/<ep_delta\b[^>]*>[\s\S]*?(?:<\/ep_delta\s*>|$)/gi,''))
     .join('\n');
 
+  // Share the existing exposure scans only for this selection, never across edits.
+  const latest = new Map(), recent = new Set();
+  const windowSize = Number(options.windowSize) || 10;
+  const links = options.focusPlaceId ? linkedPlaces(state, options.focusPlaceId) : null;
   const fgFactIds = new Set();
   const fgActorIds = new Set();
   const fgContents = [];
   for (const f of state?.facts || []) {
-    if (!f || f.origin === 'sim') continue;
+    if (!f) continue;
+    if (f.origin === 'sim') {
+      const id = f.entities?.[0];
+      if (Number.isFinite(f.floor) && f.floor > (latest.get(id) ?? -Infinity)) latest.set(id,f.floor);
+      continue;
+    }
     if (f.id) fgFactIds.add(f.id);
     if (f.content) fgContents.push(f.content);
     for (const eid of f.entities || []) {
@@ -111,6 +121,9 @@ function buildExposureContext(state, chat = []) {
     }
   }
   for (const g of state?.grants || []) {
+    if(Number.isFinite(options.floor)&&g?.knownAtFloor>options.floor)continue;
+    if (typeof options.floor === 'number' && typeof g?.knownAtFloor === 'number' &&
+        options.floor - g.knownAtFloor <= windowSize) recent.add(g.actorId);
     if (g?.actorId && fgFactIds.has(g.factId)) fgActorIds.add(g.actorId);
   }
 
@@ -123,7 +136,7 @@ function buildExposureContext(state, chat = []) {
   }
 
   return {
-    recentChatText,
+    recentChatText, latest, recent, links,
     fgActorIds,
     fgFactText: fgContents.join('\n'),
     activeArcActorIds,
@@ -188,25 +201,27 @@ export function selectCandidates(state, options = {}) {
 
   const coldStartMax = options.coldStartMax === undefined ? 2 : Math.max(0, Number(options.coldStartMax) || 0);
   const minActiveCount = options.minActiveCount === undefined ? 3 : Math.max(0, Number(options.minActiveCount) || 0);
-  const expCtx = buildExposureContext(state, options.chat);
+  const expCtx = buildExposureContext(state, options.chat,options);
 
   const activeList = [];
   const coldList = [];
   for (const a of state.actors) {
     if (!a || a.alive === false) continue;
     if (isExcluded(a)) continue;
-    const { score, reasons } = heatOf(state, a, options);
     const exp = classifyActorExposure(state, a, expCtx);
-    if (exp.tier === 'active') {
+    if (exp.tier === 'active' || options.recheckIds?.has(a.id)) {
+      const { score, reasons } = heatOf(state, a, options, expCtx);
       if (exp.mentioned && !reasons.includes('剧情提及')) reasons.push('剧情提及');
       activeList.push({ actor: a, score, reasons });
-    } else {
-      coldList.push({ actor: a, score, reasons });
+    } else if (coldStartMax > 0) {
+      coldList.push({actor:a, ...heatOf(state,a,options,expCtx)});
+    } else if (options.includeStandby) {
+      // Keep supplemental actors in input order and apply the very same exclusions.
+      coldList.push({actor:a,score:0,reasons:[]});
     }
   }
 
   const byScoreName = (x, y) => y.score - x.score || String(x.actor.name).localeCompare(String(y.actor.name));
-  activeList.sort(byScoreName);
 
   const out = [...activeList];
   if (activeList.length < minActiveCount && coldList.length > 0 && coldStartMax > 0) {
@@ -218,19 +233,21 @@ export function selectCandidates(state, options = {}) {
   }
 
   out.sort(byScoreName);
+  if (options.includeStandby && coldStartMax === 0) return out.concat(coldList).slice(0,limit);
   return out.slice(0, limit);
 }
 
 /** 给模型看的一句话候选描述（可选附带世界书人设卡摘要） */
 export function describeCandidate(state, entry, options = {}) {
   const a = entry.actor;
+  const visible=options.visible || (v=>v);
   const place = (state.places || []).find(p => p.id === a.place);
   const bits = [a.name];
   bits.push(`地点=${place ? place.name : '未知'}`);
-  if (a.goal) bits.push(`目标=${a.goal}`);
+  if (a.goal) bits.push(`目标=${visible(a.goal)}`);
   const arcTitles = (state.arcs || [])
     .filter(arc => arc?.status === 'active' && Array.isArray(arc.actors) && arc.actors.includes(a.id))
-    .map(arc => arc.title)
+    .map(arc => visible(arc.title))
     .filter(Boolean);
   if (arcTitles.length) bits.push(`暗线=${arcTitles.slice(0, 2).join('/')}`);
   if (entry.reasons.length) bits.push(`相关=${entry.reasons.join('/')}`);

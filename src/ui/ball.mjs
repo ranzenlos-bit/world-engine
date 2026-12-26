@@ -1,19 +1,19 @@
 // src/ui/ball.mjs
-// 贴边细条（仿世界后台引擎的悬浮球）：拖动 / 吸附左右边缘 / 状态点 / 随主题换肤。
+// 星轨入口：拖动 / 吸附左右边缘 / 状态点 / 随主题换肤。
 // 鼠标与触摸统一用 pointer 事件。
 import { normalizeThemeId, getThemeMeta } from './themes.mjs';
 
 const DRAG_THRESHOLD = 5;
 const LONG_PRESS_MS = 600;
-const EDGE_MARGIN = 0;
+const EDGE_MARGIN = 8;
 
 function isMobile() {
   return typeof window !== 'undefined' && window.innerWidth < 720;
 }
 
-/** 尺寸与目标元素（贴边条不是正方形，单独处理） */
+/** 圆形入口的实际触控范围 */
 function metrics() {
-  return isMobile() ? { w: 24, h: 66 } : { w: 20, h: 62 };
+  const side=isMobile()?50:54; return { w: side, h: side };
 }
 
 /**
@@ -24,12 +24,15 @@ export function createBall(options = {}) {
 
   const el = document.createElement('div');
   el.className = 'we-edge we-edge-right we-root';
+  el.id = 'we-world-ball';
+  el.classList.add('we-world-ball');
   el.setAttribute('role', 'button');
   el.setAttribute('tabindex', '0');
-  el.setAttribute('aria-label', '世界引擎');
+  el.setAttribute('aria-label', '伪世界 · 打开世界引擎，可拖动或用方向键移位');
+  el.setAttribute('title','轻点打开 · 拖动贴边 · 长按显示菜单');
   el.innerHTML = [
     '<span class="we-edge-sigil" aria-hidden="true">',
-    '<span class="we-seal-char">境</span>',
+    '<span class="we-seal-char">伪</span>',
     '<svg class="we-seal-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>',
     '</span>',
     '<i class="we-edge-icon fa-solid fa-chevron-left"></i>',
@@ -54,6 +57,8 @@ export function createBall(options = {}) {
     el.dataset.side = side;
     el.classList.toggle('we-edge-left', side === 'left');
     el.classList.toggle('we-edge-right', side === 'right');
+    // A third-party dock owns positioning while it hosts our original button.
+    if (el.isConnected && el.parentNode && el.parentNode !== document.body) return clamped;
     el.style.top = `${Math.round(clamped)}px`;
     el.style[side === 'left' ? 'right' : 'left'] = 'auto';
     el.style[side === 'left' ? 'left' : 'right'] = `${EDGE_MARGIN}px`;
@@ -74,6 +79,7 @@ export function createBall(options = {}) {
 
   // ── 拖拽（只改纵向，横向自动吸附边缘）──
   el.addEventListener('pointerdown', e => {
+    if (el.parentNode && el.parentNode !== document.body) { moved = false; return; }
     if (e.button !== undefined && e.button !== 0) return;
     dragging = true; moved = false;
     startX = e.clientX; startY = e.clientY;
@@ -81,7 +87,7 @@ export function createBall(options = {}) {
     originY = r.top;
     el.classList.add('we-dragging');
     try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-    pressTimer = setTimeout(() => { pressTimer = null; openMenu(); }, LONG_PRESS_MS);
+    pressTimer = setTimeout(() => { pressTimer = null; moved = true; openMenu(); }, LONG_PRESS_MS);
     e.preventDefault();
   });
 
@@ -105,14 +111,15 @@ export function createBall(options = {}) {
     dragging = false;
     el.classList.remove('we-dragging');
     if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
-    if (moved) save();
+    if (moved && el.parentNode === document.body) save();
     try { el.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
   }
   el.addEventListener('pointerup', endDrag);
   el.addEventListener('pointercancel', endDrag);
 
   el.addEventListener('click', e => {
-    if (moved) { moved = false; return; }
+    if (moved && el.parentNode === document.body) { moved = false; return; }
+    moved = false;
     e.stopPropagation();
     onOpen?.();
   });
@@ -121,6 +128,12 @@ export function createBall(options = {}) {
 
   el.addEventListener('keydown', e => {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen?.(); }
+    else if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)){
+      e.preventDefault();
+      const delta=e.key==='ArrowUp'?-16:e.key==='ArrowDown'?16:0;
+      y=apply((y??defaultY())+delta,e.key==='ArrowLeft'?'left':e.key==='ArrowRight'?'right':side);
+      save();
+    }
   });
 
   // ── 菜单 ──
@@ -133,9 +146,21 @@ export function createBall(options = {}) {
     const top = Math.min(Math.max(8, r.top), window.innerHeight - 160);
     menu.style.left = `${Math.round(Math.max(8, left))}px`;
     menu.style.top = `${Math.round(top)}px`;
-    setTimeout(() => document.addEventListener('pointerdown', closeMenu, { once: true }), 0);
+    // The button needs to stay under the pointer through pointerup and click.
+    document.addEventListener('pointerdown', dismissOutside, true);
+    document.addEventListener('keydown', dismissOnEscape, true);
   }
-  function closeMenu() { menu.classList.remove('we-show'); }
+  function dismissOutside(event) {
+    if (!menu.contains(event.target)) closeMenu();
+  }
+  function dismissOnEscape(event) {
+    if (event.key === 'Escape') { closeMenu(); el.focus?.(); }
+  }
+  function closeMenu() {
+    menu.classList.remove('we-show');
+    document.removeEventListener('pointerdown', dismissOutside, true);
+    document.removeEventListener('keydown', dismissOnEscape, true);
+  }
 
   menu.addEventListener('click', e => {
     const act = e.target?.dataset?.act;
@@ -157,6 +182,7 @@ export function createBall(options = {}) {
     if (settings) settings.ballHidden = false;
     el.classList.remove('we-hidden');
     if (!el.isConnected) mount();
+    else reflow();
     save();
   }
 
@@ -188,6 +214,7 @@ export function createBall(options = {}) {
 
   return {
     el, menu, mount, show, hide, setState, setTheme, reflow,
+    resetPosition(){y=apply(defaultY(),"right");save()},
     isHidden: () => settings?.ballHidden === true,
     side: () => side,
   };

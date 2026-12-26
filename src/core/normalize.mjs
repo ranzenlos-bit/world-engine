@@ -11,7 +11,7 @@ function toHalfWidth(s) {
  * 归一化实体名。
  *  - `[本体][势力][帝国]暮林城(作者)` → `暮林城`
  *  - `🗺️雾瀑港` → `雾瀑港`
- *  - `维兰 · 伊格尼斯` → `维兰·伊格尼斯`
+ *  - `艾拉 · 洛维尔` → `艾拉·洛维尔`
  */
 export function normalizeEntityName(raw) {
   let s = String(raw ?? '');
@@ -88,4 +88,80 @@ export function lookupCanonical(state, name) {
   const norm = normalizeEntityName(raw);
   if (norm && c[norm]) return c[norm];
   return null;
+}
+
+// Normalize table structure for both imports and outbound message copies.
+// Offsets are UTF-16 indices into the original string, including CRLF and padding.
+export function tableCells(line, start = 0) {
+  const cells = [];
+  let begin = line.indexOf('|') + 1;
+  if (!begin || line.slice(0,begin-1).trim()) return cells;
+  for (let pos = begin; pos <= line.length; pos++) {
+    if (line[pos] === '\\' && pos+1 < line.length) { pos++; continue; }
+    if (pos < line.length && line[pos] !== '|') continue;
+    const raw = line.slice(begin,pos);
+    if (pos === line.length && !raw.trim()) break;
+    const offset = start + begin + raw.length - raw.trimStart().length;
+    cells.push({value:raw.trim().replace(/\\\|/g,'|'), start:offset, end:offset+raw.trim().length});
+    begin = pos+1;
+  }
+  return cells;
+}
+
+const divider = row => row.length && row.every(c=>/^:?-+:?$/.test(c.value));
+const headerHint = /^(?:姓名|名字|人物名称|地点|物品名称|角色名|时间跨度|纪要|概要|编码索引|名称|身份|角色|旅客)$/;
+
+export function markdownTables(text, initial = null) {
+  const tables = [];
+  let title='', active=null;
+  const lines=Array.from(String(text||'').matchAll(/[^\r\n]+/g));
+  const parsed=lines.map(m=>tableCells(m[0],m.index));
+  const open=(headers,name,start)=>{
+    active={headers,title:name,start,rows:[]};
+    tables.push(active);
+  };
+  if(initial) open(initial.headers,initial.title,0);
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i], row=parsed[i];
+    if(!row.length){
+      active=null;
+      title=line[0].match(/^\s*#{1,6}\s+(.+?)\s*$/)?.[1]||'';
+      continue;
+    }
+    const next=parsed[i+1]||[];
+    const names=row.map(c=>c.value);
+    const separated=divider(next);
+    if(separated || (!active && names.some(n=>headerHint.test(n)) && next.length===row.length)){
+      active=null;
+      if(names.every(Boolean) && new Set(names).size===names.length && (!separated || next.length===names.length))
+        open(names,title,line.index);
+      title='';
+      if(separated)i++;
+      continue;
+    }
+    if(active && row.length===active.headers.length && !divider(row) && row.some(c=>c.value))
+      active.rows.push({start:line.index,end:line.index+line[0].length,cells:row});
+  }
+  return tables;
+}
+
+// Only pair physically split entries from the same book and export group.
+// An absent or ambiguous header must never borrow a neighbouring table's schema.
+export function splitHeaders(entries) {
+  const headers=new Map(), data=[];
+  for(const e of entries){
+    if(!e || e.disable || e.disabled || e.enabled===false || typeof e.content!=='string')continue;
+    const match=String(e.comment||'').match(/^(.*TavernDB-ACU-CustomExport-.+)-(表头|\d+|包裹-上)$/);
+    if(!match) continue;
+    const key=JSON.stringify([e.world||'',match[1]]);
+    if(/^\d+$/.test(match[2]))data.push({key,body:e.content.trim()});
+    else{
+      const blocks=markdownTables(e.content);
+      headers.set(key,!headers.has(key)&&blocks.length===1?blocks[0]:null);
+    }
+  }
+  const result=new Map();
+  for(const {key,body} of data)if(body)
+    result.set(body,result.has(body)?null:headers.get(key)||null);
+  return result;
 }

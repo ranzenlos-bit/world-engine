@@ -2,6 +2,7 @@
 // 原版「哈罗记忆库 (st-epistemic-graph-rag)」智能协作桥接与兼容层。
 // 纯本地零调用模块：严禁引用 provider.mjs 或发起任何 fetch 请求。
 
+import { knowledgeView, relay, appendGrant, witnessScope } from './knowledge.mjs';
 import { emptyState } from './facts.mjs';
 import { buildCanonical } from './normalize.mjs';
 import { isPseudoActorName, isActorIgnored } from './delta.mjs';
@@ -18,9 +19,34 @@ export const HARO_PROMPT_TAGS = Object.freeze([
 ]);
 
 // 配套显示层隐藏正则（覆盖原版与本插件建图标签，含带属性与未闭合流式截断）
-export const DELTA_HIDE_REGEX = '/\\s*<ep_delta\\b[^<>]*>(?:(?!<ep_delta\\b)[\\s\\S])*?<\\/ep_delta\\s*>/gi';
-export const HARO_HIDE_REGEX = '/\\s*(?:<ta_graph_delta\\b[^<>]*>(?:(?!<ta_graph_delta\\b)[\\s\\S])*?<\\/ta_graph_delta\\s*>|<graph_op\\b[^<>]*>(?:(?!<graph_op\\b)[\\s\\S])*?<\\/graph_op\\s*>)/gi';
+// Hide incomplete structured tails as well. A literal opening tag in prose
+// without JSON is not a reason to drop the rest of a player's message.
+function hideTag(tag) {
+  const start='<'+tag+'\\b[^<>]*>',body='(?:(?!<'+tag+'\\b)[\\s\\S])*?';
+  return start+'(?:'+body+'<\\/'+tag+'\\s*>|(?=\\s*[\\[{])'+body+'$)';
+}
+export const DELTA_HIDE_REGEX='/\\s*'+hideTag('ep_delta')+'/gi';
+export const HARO_HIDE_REGEX='/\\s*(?:'+['ta_graph_delta','graph_op'].map(hideTag).join('|')+')/gi';
 export const HARO_REGEX_ID = 'world-engine-haro-hide';
+// Display hand-off requires coverage of both AI-output tags, including
+// edits. Compare known signatures, never execute an unknown user expression.
+const displayBody = tag => '<'+tag+'\\b[^>]*>[\\s\\S]*?(?:<\\/'+tag+'\\s*>|$)';
+const providerBodies = ['ta_graph_delta','graph_op','ta_graph_retcon'].map(displayBody);
+const providerPattern = bodies => '/\\s*(?:'+bodies.join('|')+')/gi';
+export function haroDisplayCovered(rules) {
+  const tags=new Set();
+  for(const r of rules){
+    if(!r||r.id===HARO_REGEX_ID||r.disabled||r.markdownOnly!==true||r.runOnEdit!==true||
+       !Array.isArray(r.placement)||!r.placement.includes(2)||r.replaceString!==''||
+       r.minDepth!=null||r.maxDepth!=null||r.substituteRegex)continue;
+    const p=r.findRegex;
+    if(p===HARO_HIDE_REGEX||p===providerPattern(providerBodies)||p===providerPattern(providerBodies.slice(0,2)))return true;
+    for(const body of providerBodies.slice(0,2)){
+      if(p===providerPattern([body])||p==='/\\s*'+body+'/gi')tags.add(body);
+    }
+  }
+  return tags.size===2;
+}
 
 const SOURCE_TYPES = new Set(['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE']);
 const HARO_ABSENT_RE = /^\s*\[第\d+楼历史隔离：/;
@@ -33,7 +59,8 @@ function clip(s, n) {
 function mapSourceType(raw) {
   const up = String(raw || '').trim().toUpperCase();
   if (up === 'WORLD_BOOK') return 'WITNESS';
-  return SOURCE_TYPES.has(up) ? up : 'WITNESS';
+  if (up === 'RUMOR') return 'RUMOR_FALSE';
+  return SOURCE_TYPES.has(up) ? up : null;
 }
 
 function extractLastJson(text) {
@@ -178,7 +205,7 @@ export function detectHaroEnvironment(env = {}) {
 /**
  * 解析当前桥接分工策略：
  * - auto：检测到原版哈罗启用时自动分工协作（停用我方重复 <ep_delta> 与近楼改写，兼读 <ta_graph_delta>，放行哈罗记忆块）
- * - manual：保持我方独立规则与防全知，但仍可放行哈罗块与按需兼读/互导
+ * - manual：保持我方独立规则与防全知，检查哈罗记忆块，可按需兼读/互导
  * - off：完全关闭桥接联动
  */
 export function resolveBridgePolicy(bridgeSettings = {}, haroEnv = {}) {
@@ -192,7 +219,7 @@ export function resolveBridgePolicy(bridgeSettings = {}, haroEnv = {}) {
     yieldDeltaRule: coopActive && bridgeSettings?.bridgeYieldDelta !== false,
     parseHaroDelta: mode !== 'off' && bridgeSettings?.bridgeParseHaroDelta !== false,
     yieldFloorMask: coopActive && bridgeSettings?.bridgeYieldFloorMask !== false,
-    skipHaroPrompts: mode !== 'off' && bridgeSettings?.bridgeSkipHaroPrompts !== false,
+    skipHaroPrompts: coopActive && bridgeSettings?.bridgeSkipHaroPrompts !== false,
   };
 }
 
@@ -313,6 +340,7 @@ export function applyHaroMarkupToState(state, parsed, meta = {}) {
   const floor = meta.floor ?? null;
   const day = meta.day ?? state.clock?.day ?? 0;
   const idMap = new Map();
+  const observations = new Map();
   const delta = parsed.delta;
 
   if (delta) {
@@ -376,6 +404,7 @@ export function applyHaroMarkupToState(state, parsed, meta = {}) {
         supersedesFactId,
         origin: 'haro_delta',
       });
+      observations.set(fid,witnessScope(state.facts.at(-1),meta));
       stat.factsAdded++;
     }
 
@@ -385,27 +414,30 @@ export function applyHaroMarkupToState(state, parsed, meta = {}) {
       if (!actor) continue;
       const factId = idMap.get(String(rg.factId).trim()) || String(rg.factId).trim();
       if (!(state.facts || []).some(f => f.id === factId)) continue;
-      if ((state.grants || []).some(g => g.factId === factId && g.actorId === actor.id)) continue;
 
       const sourceNpc = rg.sourceNpc ? findOrCreateActor(state, rg.sourceNpc, stat) : null;
       const sourceType = mapSourceType(rg.sourceType);
+      if (!sourceType) continue;
       const basisFactIds = Array.isArray(rg.basisFactIds)
         ? rg.basisFactIds.map(bid => idMap.get(String(bid).trim()) || String(bid).trim()).filter(Boolean)
         : [];
       if (sourceType === 'INFERRED' && !basisFactIds.length) continue;
 
-      state.grants.push({
+      const added = appendGrant(state, {
         factId,
         actorId: actor.id,
         sourceType,
         sourceNpcId: sourceNpc?.id || null,
+        ...(rg.requiresReport === true ? {requiresReport:true} : {}),
+        ...(rg.faithful === true ? {faithful:true} : {}),
+        ...(Number.isFinite(rg.sourceGrantFloor)?{sourceGrantFloor:rg.sourceGrantFloor}:{}),
         distortedContent: typeof rg.distortedContent === 'string' && rg.distortedContent.trim() ? rg.distortedContent.trim() : null,
         basisFactIds,
         noticedCue: typeof rg.noticedCue === 'string' && rg.noticedCue.trim() ? rg.noticedCue.trim() : null,
         knownAtDay: day,
         knownAtFloor: floor,
-      });
-      stat.grantsAdded++;
+      }, observations.get(factId));
+      if (added) stat.grantsAdded++;
     }
   }
 
@@ -413,24 +445,25 @@ export function applyHaroMarkupToState(state, parsed, meta = {}) {
     if (op.type !== 'TELL' || !op.from || !op.to || !op.factId) continue;
     const fromActor = findOrCreateActor(state, op.from, stat);
     const toActor = findOrCreateActor(state, op.to, stat);
-    if (!fromActor || !toActor) continue;
+    if (!fromActor || !toActor || fromActor.id === toActor.id) continue;
     const factId = idMap.get(String(op.factId).trim()) || String(op.factId).trim();
     if (!(state.facts || []).some(f => f.id === factId)) continue;
-    if ((state.grants || []).some(g => g.factId === factId && g.actorId === toActor.id)) continue;
 
-    state.grants.push({
+    const source = knowledgeView(state).get(fromActor.id, factId);
+    if (typeof op.text === 'string' && knowledgeView(state).redact(op.text,[fromActor.id])!==op.text) continue;
+    const report = relay(source, op.isFalseRumor ? 'RUMOR_FALSE' : 'HEARSAY', op.text);
+    if (!report) continue;
+    const added = appendGrant(state, {
       factId,
       actorId: toActor.id,
-      sourceType: op.isFalseRumor ? 'RUMOR_FALSE' : 'HEARSAY',
+      ...report,
       sourceNpcId: fromActor.id,
-      distortedContent: typeof op.text === 'string' && op.text.trim() ? op.text.trim() : null,
       basisFactIds: [],
       noticedCue: null,
       knownAtDay: day,
       knownAtFloor: floor,
     });
-    stat.grantsAdded++;
-    stat.opsApplied++;
+    if (added) { stat.grantsAdded++; stat.opsApplied++; }
   }
 
   buildCanonical(state);
@@ -530,11 +563,8 @@ export function mergeHaroSnapshotIntoState(state, rawInput, options = {}) {
         if (!g?.npcId || !g?.factId) continue;
         const aid = npcRefMap.get(String(g.npcId)) || findOrCreateActor(target, g.npcId, stat)?.id;
         if (!aid || !factIdSet.has(String(g.factId))) continue;
-        if ((target.grants || []).some(ex => ex.factId === g.factId && ex.actorId === aid)) {
-          stat.skipped++;
-          continue;
-        }
         const sourceType = mapSourceType(g.sourceType);
+        if (!sourceType) continue;
         const basisFactIds = Array.isArray(g.basisFactIds) ? g.basisFactIds.map(String) : [];
         if (sourceType === 'INFERRED' && !basisFactIds.length) continue;
 
@@ -542,18 +572,23 @@ export function mergeHaroSnapshotIntoState(state, rawInput, options = {}) {
           ? (npcRefMap.get(String(g.sourceNpc)) || findOrCreateActor(target, g.sourceNpc, stat)?.id || null)
           : null;
 
-        target.grants.push({
+        const added = appendGrant(target, {
           factId: String(g.factId),
           actorId: aid,
           sourceType,
           sourceNpcId: srcNpcId,
+          ...(Number.isFinite(g.sourceGrantFloor) ? {sourceGrantFloor:g.sourceGrantFloor} : {}),
+          ...(g.requiresReport === true ? {requiresReport:true} : {}),
+          ...(g.faithful === true ? {faithful:true} : {}),
+          ...(g.historical === true ? {historical:true} : {}),
           distortedContent: typeof g.distortedContent === 'string' && g.distortedContent.trim() ? g.distortedContent.trim() : null,
           basisFactIds,
           noticedCue: typeof g.noticedCue === 'string' && g.noticedCue.trim() ? g.noticedCue.trim() : null,
           knownAtDay: target.clock?.day ?? 0,
           knownAtFloor: Number.isFinite(Number(g.learnedAtMsg)) ? Number(g.learnedAtMsg) : floor,
         });
-        stat.grantsAdded++;
+        if (added) stat.grantsAdded++;
+        else stat.skipped++;
       }
     }
   } else {
@@ -611,11 +646,8 @@ export function mergeHaroSnapshotIntoState(state, rawInput, options = {}) {
         const g = edgePair[1];
         const fid = String(g.factId || edgePair[0] || '');
         if (!fid || !factIdSet.has(fid)) continue;
-        if ((target.grants || []).some(ex => ex.factId === fid && ex.actorId === aid)) {
-          stat.skipped++;
-          continue;
-        }
         const sourceType = mapSourceType(g.sourceType);
+        if (!sourceType) continue;
         const basisFactIds = Array.isArray(g.basisFactIds) ? g.basisFactIds.map(String) : [];
         if (sourceType === 'INFERRED' && !basisFactIds.length) continue;
 
@@ -623,18 +655,23 @@ export function mergeHaroSnapshotIntoState(state, rawInput, options = {}) {
           ? (npcRefMap.get(String(g.sourceNpc)) || findOrCreateActor(target, g.sourceNpc, stat)?.id || null)
           : null;
 
-        target.grants.push({
+        const added = appendGrant(target, {
           factId: fid,
           actorId: aid,
           sourceType,
           sourceNpcId: srcNpcId,
+          ...(Number.isFinite(g.sourceGrantFloor) ? {sourceGrantFloor:g.sourceGrantFloor} : {}),
+          ...(g.requiresReport === true ? {requiresReport:true} : {}),
+          ...(g.faithful === true ? {faithful:true} : {}),
+          ...(g.historical === true ? {historical:true} : {}),
           distortedContent: typeof g.distortedContent === 'string' && g.distortedContent.trim() ? g.distortedContent.trim() : null,
           basisFactIds,
           noticedCue: typeof g.noticedCue === 'string' && g.noticedCue.trim() ? g.noticedCue.trim() : null,
           knownAtDay: target.clock?.day ?? 0,
           knownAtFloor: Number.isFinite(Number(g.learnedAtMsg)) ? Number(g.learnedAtMsg) : null,
         });
-        stat.grantsAdded++;
+        if (added) stat.grantsAdded++;
+        else stat.skipped++;
       }
     }
   }
@@ -730,6 +767,10 @@ export function exportStateToHaroJson(state, options = {}) {
           factId: f.id,
           sourceType: g.sourceType,
           sourceNpc: srcNpcName,
+          ...(Number.isFinite(g.sourceGrantFloor) ? {sourceGrantFloor:g.sourceGrantFloor} : {}),
+          ...(g.requiresReport === true ? {requiresReport:true} : {}),
+          ...(g.faithful === true ? {faithful:true} : {}),
+          ...(g.historical === true ? {historical:true} : {}),
           learnedAtMsg: Number.isFinite(g.knownAtFloor) ? g.knownAtFloor : grp.floor,
           confidence: g.sourceType === 'ACTOR' ? 1.0 : (g.sourceType === 'WITNESS' ? 0.95 : 0.8),
           distortedContent: g.distortedContent || null,

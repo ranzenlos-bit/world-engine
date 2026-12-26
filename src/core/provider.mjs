@@ -32,7 +32,7 @@ export const DEFAULT_CONFIG = {
   maxTokens: 4096,
   temperature: 0.6,
   timeoutMs: 60000,
-  retry: 1,
+  retry: 0,
   stream: true,
   profileId: '',
   profileName: '',
@@ -45,22 +45,18 @@ export function isReasoningModel(modelName) {
   return /(?:reasoner|deepseek[-_/.]?r1|thinking|think|qwq|(?:^|[-_/:])o[134](?:$|[-_]))/i.test(m);
 }
 
-/** 计算本次调用实际发送的 max_tokens（兼顾用户调大上限、思考模型自动抬高与重试加倍） */
-export function resolveEffectiveMaxTokens({ cfg, maxTokens, overrideMaxTokens } = {}) {
-  const reqTokens = Number(maxTokens) || 0;
-  const cfgTokens = Number(cfg?.maxTokens) || DEFAULT_CONFIG.maxTokens;
-  let effective = (cfgTokens > DEFAULT_CONFIG.maxTokens && reqTokens > 0)
-    ? Math.max(reqTokens, cfgTokens)
-    : (reqTokens || cfgTokens || DEFAULT_CONFIG.maxTokens);
-  const modelHint = cfg?.mode === 'profile' ? (cfg?.profileName || cfg?.model) : cfg?.model;
-  if (isReasoningModel(modelHint) && effective >= 512) {
-    effective = Math.max(effective, 8192);
-  }
-  if (Number(overrideMaxTokens) > effective) {
-    effective = Number(overrideMaxTokens);
-  }
-  return effective;
+/** 任务值是最低容量。显式配置是上限，推理模型也不例外。 */
+export function resolveEffectiveMaxTokens({cfg,maxTokens,purpose='general'}={}) {
+  const need = Number(maxTokens ?? cfg?.maxTokens ?? DEFAULT_CONFIG.maxTokens);
+  const cap = Number(cfg?.maxTokens ?? DEFAULT_CONFIG.maxTokens);
+  if (![cap,need].every(x=>Number.isSafeInteger(x)&&x>0&&x<=32768)) throw new ProviderError('输出上限无效');
+  if (cap < need) throw new ProviderError('输出上限不足，本步骤至少需要 '+need+' Token，未发送');
+  if (purpose==='selftest')return need;
+  // A custom model alias must not turn the default 4096 into a hidden 3072.
+  if (purpose.startsWith('world-')&&purpose!=='world-compactor')return cap;
+  return cap>DEFAULT_CONFIG.maxTokens || isReasoningModel(cfg?.mode==='profile'?cfg.profileName:cfg?.model)?cap:need;
 }
+
 
 export function normalizeConfig(raw) {
   const cfg = { ...DEFAULT_CONFIG, ...(raw || {}) };
@@ -68,6 +64,7 @@ export function normalizeConfig(raw) {
   cfg.model = String(cfg.model || '').trim();
   cfg.apiKey = String(cfg.apiKey || '');
   cfg.mode = cfg.mode === 'profile' ? 'profile' : 'endpoint';
+  cfg.retry=0;
   cfg.stream = raw?.stream === undefined ? true : Boolean(raw.stream);
   return cfg;
 }
@@ -135,66 +132,101 @@ export function createProvider(deps = {}) {
     isConfigured: () => isConfigured(cfgRef.value),
     counters: () => ({ ...counters }),
 
-    /**
-     * 统一调用入口。
-     * purpose 只用于日志与将来按用途分模型，当前不影响路由。
-     */
-    async complete({ prompt, maxTokens, purpose = 'general' } = {}) {
-      const cfg = deps.automatic ? { ...cfgRef.value, retry:0 } : cfgRef.value;
-      if (!isConfigured(cfg)) {
-        logSafe('warn', '副 API 未配置，调用被拒绝', { purpose });
-        throw new ProviderNotConfigured();
-      }
+    // One explicit request has exactly one transport attempt. Old retry values
+    // carry no permission. The meter records intent before control leaves us.
+    async complete({ prompt, maxTokens, purpose = 'general', signal = deps.signal, onSent, ticket } = {}) {
+      const cfg = cfgRef.value;
+      if (!isConfigured(cfg)) throw new ProviderNotConfigured();
+      if (cfg.mode==='profile' ? !profileSender : !fetchImpl) throw new ProviderError('当前通道不可用');
       const text = String(prompt || '');
-      if (!text.trim()) throw new ProviderError('prompt 为空');
-
-      counters.total++;
-      counters.lastAt = now().toISOString();
-      if (cfg.model) counters.lastModel = cfg.model;
-
-      const started = Date.now();
-      let lastErr = null;
-      let forceStream = undefined;
-      let overrideMaxTokens = undefined;
-
-      for (let attempt = 0; attempt <= Math.max(0, cfg.retry); attempt++) {
-        let settle, usage;
-        const sent = cap => { settle = deps.meter?.begin(text, cap); };
-        const observe = obj => { usage = obj?.usage || obj?.usageMetadata || usage; };
-        try {
-          const out = cfg.mode === 'profile'
-            ? await callProfile({ cfg, prompt: text, maxTokens, overrideMaxTokens, profileSender, sent, observe })
-            : await callEndpoint({ cfg, prompt: text, maxTokens, overrideMaxTokens, fetchImpl, forceStream, sent, observe });
-          settle?.(true,out,usage);
-          counters.ok++;
-          logSafe('info', '副 API 调用成功', {
-            purpose, mode: cfg.mode, model: cfg.model || cfg.profileName,
-            stream: cfg.mode === 'endpoint' ? (forceStream !== undefined ? forceStream : cfg.stream) : false,
-            elapsedMs: Date.now() - started, attempt: attempt + 1,
-          });
-          return { ok: true, text: out, model: cfg.model || cfg.profileName, elapsedMs: Date.now() - started };
-        } catch (e) {
-          settle?.(false,'',usage);
-          lastErr = e;
-          if (deps.meter?.run.stopped) break;
-          logSafe('warn', `副 API 调用失败（第 ${attempt + 1} 次）`, {
-            purpose, mode: cfg.mode, error: e?.message || String(e),
-          });
-          if (e instanceof ProviderNotConfigured) break;
-          if (e?.detail?.reasoningExhausted && attempt < Math.max(0, cfg.retry)) {
-            overrideMaxTokens = Math.min(
-              16384,
-              Math.max((Number(e.detail.sentMaxTokens) || Number(maxTokens) || Number(cfg.maxTokens) || 4096) * 2, 8192),
-            );
-          } else if (cfg.mode === 'endpoint' && e?.detail?.streamRetryable && attempt < Math.max(0, cfg.retry)) {
-            const curStream = forceStream !== undefined ? forceStream : Boolean(cfg.stream);
-            forceStream = !curStream;
-          }
-        }
+      if (!text.trim()) throw new ProviderError('提示为空');
+      const trace=deps.meter?.trace;
+      const row=trace?.start(purpose,Number(cfg.maxTokens))||{};
+      let cap;
+      try {cap=resolveEffectiveMaxTokens({cfg,maxTokens,purpose})}
+      catch(e){
+        trace?.fail(e);
+        if(deps.meter?.run)deps.meter.run.stopped=e.message;
+        throw e;
       }
-
-      counters.fail++;
-      throw new ProviderError(`副 API 调用失败：${lastErr?.message || '未知错误'}`, lastErr);
+      const started = Date.now();
+      let settle, usage, finishReason, incomplete = false, sent = false, conflict = false;
+      const observe = obj => {
+        const reading = obj?.usage || obj?.usageMetadata;
+        if (reading) usage = reading;
+        // Model aliases may resolve to dated versions. A differing route must
+        // not silently inherit a confirmed price.
+        if (cfg.mode==='endpoint' && obj?.model && cfg.model !== obj.model) conflict=true;
+        finishReason = obj?.choices?.[0]?.finish_reason || obj?.candidates?.[0]?.finishReason ||
+          obj?.finishReason || obj?.finish_reason || obj?.stop_reason || finishReason;
+        if (obj?.error || obj?.truncated || obj?.incomplete || obj?.status === 'incomplete' || obj?.ok === false) incomplete = true;
+        if (finishReason && !/^(stop|end_turn|stop_sequence|completed|complete|eos|eos_token|end)$/i.test(finishReason)) incomplete = true;
+        if(finishReason)row.end=/^(stop|end_turn|stop_sequence|completed|complete|eos|eos_token|end|length|max_tokens|max_output_tokens|content_filter|safety)$/i.test(finishReason)?
+          String(finishReason).toLowerCase():'其他';
+        if(obj?.brokenStream)row.problem='流式响应中断或事件损坏';
+        if(incomplete&&!row.problem)row.problem=/^(length|max_tokens|max_output_tokens)$/i.test(finishReason)?
+          '达到输出上限，未提交':'回执不完整或已被服务拦截';
+      };
+      const timeout = Math.max(1,Number(cfg.timeoutMs)||DEFAULT_CONFIG.timeoutMs);
+      const controller = new AbortController();
+      let timer, rejectStop, timedOut=false;
+      const stop = () => {
+        rejectStop?.(new ProviderError(timedOut?'请求超时，未自动重发':'任务已停止'));
+        controller.abort();
+      };
+      const record = async (ok,out) => {
+        const done=settle;
+        settle=null;
+        try {row.usage=await done?.(ok,out,usage,{conflict})}
+        catch { logSafe('warn','用量暂未核实，保留预留，不重新发送'); }
+      };
+      try {
+        if (signal?.aborted) throw new ProviderError('任务已停止');
+        const commit=deps.meter?.begin(text,cap,{ticket,purpose,signal,cfg});
+        settle=commit?.then ? await commit : commit;
+        if (signal?.aborted || (settle?.ready && !settle.ready())) {
+          const unused=settle;
+          settle=null;
+          await unused?.unsent?.();
+          throw new ProviderError('任务已停止或配置已改变，未发送');
+        }
+        counters.total++;
+        counters.lastAt=now().toISOString();
+        counters.lastModel=cfg.model || cfg.profileName || '';
+        const aborting = new Promise((_,reject)=>{rejectStop=reject;});
+        signal?.addEventListener('abort',stop,{once:true});
+        timer=setTimeout(()=>{timedOut=true;stop()},timeout);
+        sent=true;row.cap=cap;
+        const order = {cfg,prompt:text,sentMaxTokens:cap,observe,signal:controller.signal};
+        const pending = cfg.mode === 'profile' ? callProfile({...order,profileSender}) : callEndpoint({...order,fetchImpl});
+        if (onSent) Promise.resolve().then(onSent).catch(()=>{});
+        const late=settle?.refine;
+        const adjust=()=>{ if(controller.signal.aborted && usage && late) Promise.resolve().then(()=>late(usage,{conflict})).catch(()=>{}); };
+        pending.then(adjust,adjust);
+        const out=await Promise.race([pending,aborting]);
+        clearTimeout(timer);
+        if (controller.signal.aborted || signal?.aborted) throw new ProviderError('任务已停止');
+        if(conflict&&cfg.prices){incomplete=true;row.problem='返回模型与计价配置不一致'}
+        await record(!incomplete,out);
+        if(incomplete) {
+          counters.fail++;
+          return {ok:false,incomplete:true,finishReason,text:'',model:counters.lastModel,elapsedMs:Date.now()-started};
+        }
+        counters.ok++;
+        return {ok:true,text:out,finishReason,incomplete:false,model:counters.lastModel,elapsedMs:Date.now()-started};
+      } catch(e) {
+        if(e?.detail?.reasoningOnly)row.problem='只有思考内容，未收到正文';
+        trace?.fail(e);
+        if (sent) await record(false,'');
+        counters.fail++;
+        logSafe('warn',sent?'副 API 请求失败，未自动重发':'本次未发出请求',{mode:cfg.mode});
+        if (!sent || e instanceof ProviderError) throw e;
+        // Arbitrary server bodies can contain snippets of prompts or secrets.
+        throw new ProviderError('副 API 请求失败，未自动重发');
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',stop);
+      }
     },
 
     /** 从兼容端点读取可用模型列表 */
@@ -248,11 +280,8 @@ export function createProvider(deps = {}) {
   };
 }
 
-async function callProfile({ cfg, prompt, maxTokens, overrideMaxTokens, profileSender, sent, observe }) {
-  if (!profileSender) throw new ProviderError('未提供配置档发送器（profileSender）');
-  const effectiveMaxTokens = resolveEffectiveMaxTokens({ cfg, maxTokens, overrideMaxTokens });
-  sent(effectiveMaxTokens);
-  const r = await profileSender(cfg.profileId, prompt, effectiveMaxTokens);
+async function callProfile({ cfg, prompt, sentMaxTokens, profileSender, observe, signal }) {
+  const r = await profileSender(cfg.profileId, prompt, sentMaxTokens, signal);
   observe(r);
   const text = typeof r === 'string'
     ? r
@@ -308,15 +337,17 @@ export function parseSseText(rawText, observe) {
   let text = '';
   let hasReasoning = false;
   let finishReason = '';
-  let dataLines = [];
+  let dataLines = [], done = false, broken = false;
 
   const flushEvent = () => {
     if (!dataLines.length) return;
     const payload = dataLines.join('\n').trim();
     dataLines = [];
-    if (!payload || payload === '[DONE]') return;
+    if (!payload) return;
+    if (payload === '[DONE]') { done = true; return; }
+    if(done){broken=true;return}
     let obj;
-    try { obj = JSON.parse(payload); } catch { return; }
+    try { obj = JSON.parse(payload); } catch { broken = true; return; }
 
     observe?.(obj);
     const choice = obj?.choices?.[0];
@@ -358,6 +389,7 @@ export function parseSseText(rawText, observe) {
   }
   flushEvent();
 
+  if (broken || (!finishReason && !done)) observe?.({ incomplete:true,brokenStream:true });
   return { text: text.trim(), hasReasoning, finishReason };
 }
 
@@ -388,11 +420,9 @@ async function readSseStream(res, observe) {
   return { text: '', hasReasoning: false, finishReason: '' };
 }
 
-async function callEndpoint({ cfg, prompt, maxTokens, overrideMaxTokens, fetchImpl, forceStream, sent, observe }) {
-  if (!fetchImpl) throw new ProviderError('当前环境没有 fetch');
+async function callEndpoint({ cfg, prompt, sentMaxTokens, fetchImpl, observe, signal }) {
   const url = endpointUrl(cfg.url);
-  const useStream = forceStream !== undefined ? Boolean(forceStream) : Boolean(cfg.stream);
-  const sentMaxTokens = resolveEffectiveMaxTokens({ cfg, maxTokens, overrideMaxTokens });
+  const useStream = cfg.stream;
   const body = {
     model: cfg.model,
     messages: [{ role: 'user', content: prompt }],
@@ -401,75 +431,63 @@ async function callEndpoint({ cfg, prompt, maxTokens, overrideMaxTokens, fetchIm
     stream: useStream,
   };
 
-  sent(sentMaxTokens);
-  const baseTimeout = Number(cfg.timeoutMs) || DEFAULT_CONFIG.timeoutMs;
-  const effectiveTimeoutMs = (isReasoningModel(cfg.model) || sentMaxTokens >= 8192)
-    ? Math.max(baseTimeout, 120000)
-    : baseTimeout;
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), effectiveTimeoutMs) : null;
-
-  let res;
-  try {
-    res = await fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(useStream ? { Accept: 'text/event-stream, application/json' } : {}),
-        ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
-      },
-      body: JSON.stringify(body),
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-  } catch (e) {
-    if (e?.name === 'AbortError') throw new ProviderError(`请求超时（${cfg.timeoutMs}ms）`);
-    const msg = String(e?.message || e);
-    if (/Failed to fetch|NetworkError|CORS/i.test(msg)) {
-      throw new ProviderError('直连被浏览器拦截（可能是 CORS）。可改用「复用酒馆配置档」或给服务端开跨域。');
+  return sendAndRead();
+  async function sendAndRead() {
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(useStream ? { Accept: 'text/event-stream, application/json' } : {}),
+          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (e) {
+      if (e?.name === 'AbortError') throw new ProviderError(`请求超时（${cfg.timeoutMs}ms）`);
+      const msg = String(e?.message || e);
+      if (/Failed to fetch|NetworkError|CORS/i.test(msg)) {
+        throw new ProviderError('直连被浏览器拦截（可能是 CORS）。可改用「复用酒馆配置档」或给服务端开跨域。');
+      }
+      throw new ProviderError('连接中断或请求失败，未自动重发');
     }
-    throw new ProviderError(msg);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 
-  if (!res.ok) {
-    let bodyText = '';
-    try { bodyText = (await res.text()).slice(0, 300); } catch { /* ignore */ }
-    throw new ProviderError(`HTTP ${res.status}：${bodyText || '无响应体'}`);
-  }
-
-  const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
-  const hasReader = Boolean(res.body && typeof res.body.getReader === 'function');
-  let extracted;
-
-  if (ct.includes('text/event-stream') || (useStream && hasReader && !ct.includes('application/json'))) {
-    extracted = await readSseStream(res, observe);
-  } else {
-    let data = null;
-    if (typeof res.json === 'function') {
-      data = await res.json().catch(() => null);
+    if (!res.ok) {
+      try { const error=await res.json(); observe(error); } catch { /* no receipt */ }
+      throw new ProviderError('HTTP '+res.status+'，未自动重发');
     }
-    if (data && typeof data === 'object') {
-      observe(data);
-      extracted = extractEndpointContent(data);
-    } else if (typeof res.text === 'function') {
-      const raw = await res.text().catch(() => '');
-      extracted = /data\s*:/i.test(raw) ? parseSseText(raw, observe) : { text: '', hasReasoning: false, finishReason: '' };
+
+    const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+    const hasReader = Boolean(res.body && typeof res.body.getReader === 'function');
+    let extracted;
+
+    if (ct.includes('text/event-stream') || (useStream && hasReader && !ct.includes('application/json'))) {
+      extracted = await readSseStream(res, observe);
     } else {
-      extracted = { text: '', hasReasoning: false, finishReason: '' };
+      let data = null;
+      if (typeof res.json === 'function') {
+        data = await res.json().catch(() => null);
+      }
+      if (data && typeof data === 'object') {
+        observe(data);
+        extracted = extractEndpointContent(data);
+      } else if (typeof res.text === 'function') {
+        const raw = await res.text().catch(() => '');
+        extracted = /data\s*:/i.test(raw) ? parseSseText(raw, observe) : { text: '', hasReasoning: false, finishReason: '' };
+      } else {
+        extracted = { text: '', hasReasoning: false, finishReason: '' };
+      }
     }
-  }
 
-  const { text: content, hasReasoning, finishReason } = extracted;
-  if (!content) {
-    if (hasReasoning) {
-      throw new ProviderError(
-        `模型仅返回了思考过程而未输出正文（当前 max_tokens=${sentMaxTokens} 已被思考耗尽；DeepSeek 建议模型填 deepseek-chat，或在「副 API → 输出上限」调大至 8192~16384）`,
-        { reasoningExhausted: true, sentMaxTokens },
-      );
+    const { text: content, hasReasoning, finishReason } = extracted;
+    if (!content) {
+      if (hasReasoning) {
+        throw new ProviderError('模型只返回了思考内容，输出上限为 '+sentMaxTokens+' Token。请核对设置后手动决定是否再次发送。',{reasoningOnly:true});
+      }
+      throw new ProviderError('响应里没有可用正文');
     }
-    const suffix = finishReason ? `（finish_reason=${finishReason}）` : '（可能被拒或格式不符）';
-    throw new ProviderError(`响应里没有可用正文${suffix}`, { streamRetryable: true });
+    return content;
   }
-  return content;
 }

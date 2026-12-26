@@ -1,3 +1,4 @@
+import {attachAtlas} from './atlas.mjs';
 // src/ui/panel.mjs
 // 面板外壳：桌面左侧竖栏导航 + 主题切换器 / 手机顶部横条 / 内容区 / 底部状态条。
 import { THEMES, normalizeThemeId, getThemeMeta, nextThemeId } from './themes.mjs';
@@ -7,7 +8,7 @@ const ICON_COMMON = 'width="14" height="14" viewBox="0 0 24 24" fill="none" stro
 export const TABS = [
   {
     id: 'overview',
-    label: '概览',
+    label: '手记',
     icon: `<svg ${ICON_COMMON}><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>`,
   },
   {
@@ -17,7 +18,7 @@ export const TABS = [
   },
   {
     id: 'graph',
-    label: '图谱',
+    label: '人物与剧情',
     icon: `<svg ${ICON_COMMON}><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 10.9l7.4-3.8M8.3 13.1l7.4 3.8"/></svg>`,
   },
   {
@@ -37,12 +38,12 @@ export const TABS = [
   },
   {
     id: 'bridge',
-    label: '桥接',
+    label: '设置与桥接',
     icon: `<svg ${ICON_COMMON}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
   },
   {
     id: 'log',
-    label: '日志',
+    label: '诊断',
     icon: `<svg ${ICON_COMMON}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
   },
 ];
@@ -74,7 +75,7 @@ export function createPanel(options = {}) {
   overlay.className = 'we-overlay we-root';
 
   const shell = document.createElement('div');
-  shell.className = 'we-shell we-root';
+  shell.className = 'we-shell we-root ww-atlas';
   shell.setAttribute('role', 'dialog');
   shell.setAttribute('aria-label', '世界引擎面板');
 
@@ -83,12 +84,12 @@ export function createPanel(options = {}) {
       <aside class="we-sidebar">
         <div class="we-brand">
           <span class="we-seal" aria-hidden="true">
-            <span class="we-seal-char">境</span>
+            <span class="we-seal-char">伪</span>
             ${SEAL_SVG}
           </span>
           <div class="we-brand-text">
-            <span class="we-brand-name">世界引擎</span>
-            <span class="we-brand-sub">知情边界</span>
+            <span class="we-brand-name">伪世界</span>
+            <span class="we-brand-sub">世界引擎</span>
           </div>
         </div>
         <nav class="we-nav" aria-label="功能导航">
@@ -105,10 +106,10 @@ export function createPanel(options = {}) {
         <div class="we-head">
           <div class="we-head-brand">
             <span class="we-seal" aria-hidden="true">
-              <span class="we-seal-char">境</span>
+              <span class="we-seal-char">伪</span>
               ${SEAL_SVG}
             </span>
-            <span class="we-brand-name">世界引擎</span>
+            <span class="we-brand-name">伪世界</span>
           </div>
           <span class="we-page-title">概览</span>
           <span class="we-head-badges"></span>
@@ -141,6 +142,8 @@ export function createPanel(options = {}) {
   let activeTab = settings?.lastTab && TABS.some(t => t.id === settings.lastTab) ? settings.lastTab : 'overview';
   let activeTheme = normalizeThemeId(settings?.theme);
   let opened = false;
+  const atlas = attachAtlas({shell,body,tabs:TABS,themes:THEMES,setTab,setTheme,close,
+    current:()=>({tab:activeTab,theme:activeTheme}),ball:options.ball});
 
   function setTheme(themeId, persist = true) {
     const norm = normalizeThemeId(themeId);
@@ -181,6 +184,7 @@ export function createPanel(options = {}) {
     for (const pane of body.querySelectorAll('.we-pane')) {
       pane.classList.toggle('we-active', pane.dataset.tab === id);
     }
+    atlas.activate(id);
     try { options.onTab?.(id); } catch { /* ignore */ }
   }
 
@@ -210,6 +214,8 @@ export function createPanel(options = {}) {
   }
 
   function close() {
+    atlas.dismiss();
+    shell.querySelector('.we-sky-lights')?.replaceChildren?.();
     overlay.classList.remove('we-show');
     shell.classList.remove('we-show');
     try { onClose?.(); } catch { /* ignore */ }
@@ -224,6 +230,7 @@ export function createPanel(options = {}) {
   function setContent(node) {
     body.innerHTML = '';
     body.appendChild(node);
+    atlas.decorate();
     setTab(activeTab);
   }
 
@@ -234,7 +241,7 @@ export function createPanel(options = {}) {
   const onTabClick = e => {
     const btn = e.target?.closest?.('.we-tab');
     const id = btn?.dataset?.tab;
-    if (id) setTab(id);
+    if (id) { setTab(id); if(id==='graph') body.querySelector('[data-sub="actors"]')?.click?.(); }
   };
   shell.querySelector('.we-nav').addEventListener('click', onTabClick);
   shell.querySelector('.we-mobile-tabs').addEventListener('click', onTabClick);
@@ -251,9 +258,11 @@ export function createPanel(options = {}) {
   // ESC 关闭 + 焦点陷阱
   function onKey(e) {
     if (!shell.classList.contains('we-show')) return;
-    if (e.key === 'Escape') { e.preventDefault(); close(); return; }
+    if (e.defaultPrevented) return;
+    if (e.key === 'Escape') { e.preventDefault(); if (atlas.showing()) atlas.dismiss(); else close(); return; }
     if (e.key === 'Tab') {
-      const focusables = shell.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      const focusables=Array.from(shell.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+        .filter(el=>!el.disabled && !el.closest('[inert],[hidden]') && el.getClientRects?.().length);
       if (!focusables.length) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
@@ -273,6 +282,7 @@ export function createPanel(options = {}) {
     get activeTheme() { return activeTheme; },
     isOpen: () => shell.classList.contains('we-show'),
     destroy() {
+      atlas.dispose();
       document.removeEventListener('keydown', onKey);
       overlay.remove();
       shell.remove();

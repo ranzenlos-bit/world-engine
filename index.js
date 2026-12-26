@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.11.4';
+const PLUGIN_VERSION = 'v0.12.0';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -141,10 +141,343 @@ const coreUrl = rel => {
   return new URL(rel, import.meta.url).href;
 };
 
+let expectEntry = null;
+let expectGenerating = false;
+let expectVisit = 0;
+function checkExpectEntry(visit = expectVisit) {
+  if (visit !== expectVisit || !currentBoot()) return;
+  void ensureExpectEntry().then(ctrl => {
+    if (visit === expectVisit && currentBoot()) return ctrl?.evaluate();
+  }).catch(()=>{});
+}
+let expectUi = null;
+let expectLoadPromise = null;
+async function ensureExpectEntry() {
+  if (expectEntry) return expectEntry;
+  if (!expectLoadPromise) {
+    expectLoadPromise = (async () => {
+      const [appMod, hostMod, uiMod] = await Promise.all([
+        import(coreUrl('./src/core/application/expect-entry.mjs')),
+        import(coreUrl('./src/core/adapters/host/expect-entry.mjs')),
+        import(coreUrl('./src/ui/expect-entry.mjs')),
+      ]);
+      if (!currentBoot()) return null;
+      expectUi = uiMod.createExpectUi();
+      const hostAdapter = hostMod.createExpectHost({
+        context: ctxInfo,
+        bootValid: () => currentBoot() && globalThis.__WORLD_ENGINE_API__?.ready === true,
+        previewing: () => !!previewFixture,
+        isGenerating: () => expectGenerating,
+        getTheme: () => {
+          try { return ctxInfo()?.extensionSettings?.[MODULE]?.theme || 'classical-ink'; } catch { return 'classical-ink'; }
+        },
+        readEngineEnabled: ctx => {
+          const es = ctx?.extensionSettings?.[MODULE];
+          if (!es || typeof es !== 'object') return true;
+          return es.autoGraph !== false || es.interceptorEnabled !== false || es.simEnabled !== false;
+        },
+        openPanel: async valid => {
+          if (!currentBoot() || !valid()) return;
+          const ok = await openPanel(valid);
+          if (ok === false || !currentBoot() || !valid()) return;
+          uiPanel?.setTab?.('overview');
+          expectEntry?.togglePanel(true);
+        },
+        focusPolicy: async valid => {
+          if (!currentBoot() || !valid()) return;
+          const ok = await openPanel(valid);
+          if (ok === false || !currentBoot() || !valid()) return;
+          uiPanel?.setTab?.('sim');
+          const pol = document.getElementById('we-policy');
+          if (pol) {
+            pol.open = true;
+            try { pol.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
+          }
+        },
+      });
+      expectEntry = appMod.createExpectEntry({ host: hostAdapter, ui: expectUi });
+      return expectEntry;
+    })().catch(() => {
+      expectLoadPromise = null;
+      return null;
+    });
+  }
+  return expectLoadPromise;
+}
+let expectSuite = null;
+let expectSuitePromise = null;
+function readExpectRawReadOnly(ctx = ctxInfo()) {
+  const md = ctx?.chatMetadata;
+  if (!md || typeof md !== 'object' || Array.isArray(md)) return null;
+  const stDesc = Object.getOwnPropertyDescriptor(md, CHAT_KEY);
+  const st = stDesc && Object.hasOwn(stDesc, 'value') ? stDesc.value : null;
+  if (!st || typeof st !== 'object' || Array.isArray(st)) return null;
+  const exDesc = Object.getOwnPropertyDescriptor(st, 'expectations');
+  const ex = exDesc && Object.hasOwn(exDesc, 'value') ? exDesc.value : null;
+  return ex && typeof ex === 'object' && !Array.isArray(ex) ? ex : null;
+}
+async function ensureExpectSuite() {
+  if (expectSuite) return expectSuite;
+  if (!expectSuitePromise) {
+    expectSuitePromise = (async () => {
+      const [c, editApp, editHost, editUiMod, progApp, progHost, progUiMod, guideApp, guideHost, guideUiMod] = await Promise.all([
+        loadCore(),
+        import(coreUrl('./src/core/application/expect-edit.mjs')),
+        import(coreUrl('./src/core/adapters/host/expect-edit.mjs')),
+        import(coreUrl('./src/ui/expect-edit.mjs')),
+        import(coreUrl('./src/core/application/expect-progress.mjs')),
+        import(coreUrl('./src/core/adapters/host/expect-progress.mjs')),
+        import(coreUrl('./src/ui/expect-progress.mjs')),
+        import(coreUrl('./src/core/application/expect-guide.mjs')),
+        import(coreUrl('./src/core/adapters/host/expect-guide.mjs')),
+        import(coreUrl('./src/ui/expect-guide.mjs')),
+      ]);
+      if (!currentBoot()) return null;
+      const progHostInst = progHost.createExpectProgressHost({
+        context: ctxInfo,
+        readWorld: (ctx, state) => {
+          const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+          const md = ctx?.chatMetadata;
+          const st = md && typeof md === 'object' ? Object.getOwnPropertyDescriptor(md, CHAT_KEY)?.value : null;
+          const lp = st && typeof st === 'object' ? Object.getOwnPropertyDescriptor(st, 'livingPrefs')?.value : null;
+          const cur = c.environment([], chat, lp || {});
+          const boundary = state?.living?.boundary?.env;
+          return cur.world === '当前世界' && boundary?.world ? boundary.world : cur.world;
+        },
+        readKnowledge: (state, floor) => c.knowledgeView(state, floor),
+        readPlayerInfo: (ctx, state) => {
+          const userName = typeof ctx?.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : currentUserName();
+          const playerActorId = state && c.resolveActorId ? c.resolveActorId(state, userName) : null;
+          const actors = Array.isArray(state?.actors) ? state.actors : [];
+          const otherActorNames = actors.filter(a => a && a.id !== playerActorId && a.name && a.name !== userName).map(a => a.name);
+          return { userName, playerActorId, otherActorNames };
+        },
+      });
+      const progress = progApp.createExpectProgress({ host: progHostInst });
+      const guideHostInst = guideHost.createExpectGuideHost({
+        context: ctxInfo,
+        readProgress: () => progress.read(),
+      });
+      const guide = guideApp.createExpectGuide({ host: guideHostInst });
+      const editUi = editUiMod.createExpectEditUi();
+      editUi.setProgressSnapshotReader(() => progress.read());
+      editUi.setProgressBadgeFormatter((item, snap) => progUiMod.formatExpectProgressBadge(item, snap));
+      const editHostInst = editHost.createExpectEditHost({
+        normalizeExpectStore: editApp.normalizeExpectStore,
+        context: ctxInfo,
+        bootValid: () => currentBoot() && globalThis.__WORLD_ENGINE_API__?.ready === true,
+        previewing: () => !!previewFixture,
+        inspectRoute: (channel, prompt) => {
+          const s = settings(), ctx = ctxInfo(), isMain = channel === 'main';
+          const route = isMain ? analysisMain(ctx) : null;
+          if (isMain && !route) return null;
+          const cfg = c.normalizeConfig(isMain ? { mode: 'profile', profileId: 'main-chat', profileName: route.model, maxTokens: 4096 } : s.provider);
+          if (!c.isConfigured(cfg)) return null;
+          const output = c.resolveEffectiveMaxTokens({ cfg, maxTokens: 1024, purpose: 'world-expect-sort' });
+          const bill = commands.previewCost(cfg, prompt, output);
+          const profile = isMain ? null : commands.profileInputs(ctx, cfg);
+          const code = JSON.stringify([isMain, cfg, isMain ? route : profile, s.activeSlot, s.simDailyLimit, s.simInputLimit, s.simTokenLimit, s.simCostLimit]);
+          const label = isMain
+            ? '主 API · ' + route.chat_completion_source + ' · ' + route.model
+            : '副 API · ' + (cfg.mode === 'profile' ? [cfg.profileName || '已选配置档', profile?.[3]].filter(Boolean).join(' · ') : cfg.model);
+          const costLabel = bill.unpriced
+            ? '价格未知，可能收费' + (s.simCostLimit ? '（金额限额已开启，无法发送）' : '')
+            : '估算最多 ' + (bill.cost / 1e6).toFixed(6) + ' 元 · 预留输入 ' + bill.input + ' / 输出 ' + output + ' Token';
+          return { code, label, costLabel, blocked: !!(bill.unpriced && s.simCostLimit), blockedReason: '价格未知且已开启金额限额，无法发送；保留手动填写。' };
+        },
+        runSort: async ({ channel, prompt, purpose, valid, signal }) => {
+          const provider = buildProvider(c, false, false, null, valid, signal, channel === 'main');
+          try {
+            const result = await requestOnce(provider, { prompt, purpose: purpose || 'world-expect-sort', maxTokens: 1024 });
+            if (result?.ok && !result.incomplete) return { ok: true, text: result.text };
+            return { ok: false, code: 'incomplete', error: '整理回复不完整，未改动原设置，不会自动重试。' };
+          } catch (error) {
+            if (!provider.meter.run.calls && error?.code === 'BUDGET_CAPACITY') {
+              return { ok: false, code: 'budget', error: error.message };
+            }
+            return { ok: false, code: 'failed', error: error?.message || '整理请求失败，不会自动重试。' };
+          } finally {
+            await provider.meter.close();
+          }
+        },
+        publish: (changes, owner) => {
+          const ok = publishChanges(changes);
+          if (ok && owner) revisions.set(owner, (revisions.get(owner) || 0) + 1);
+          return ok;
+        },
+        onChanged: () => {
+          progress.invalidate();
+          try { expectEntry?.refreshPanel?.(); } catch { /* ignore */ }
+        },
+      });
+      const edit = editApp.createExpectEdit({ host: editHostInst, ui: editUi });
+      expectSuite = { edit, editUi, progress, guide, guideUi: guideUiMod };
+      return expectSuite;
+    })().catch(() => {
+      expectSuitePromise = null;
+      return null;
+    });
+  }
+  return expectSuitePromise;
+}
+let diagExportSuite = null;
+let diagExportPromise = null;
+async function ensureDiagExport(rootEl) {
+  if (diagExportSuite) {
+    if (rootEl) {
+      diagExportSuite.ui.mount(rootEl, diagExportSuite.handlers);
+      diagExportSuite.viewUi.mount(rootEl, diagExportSuite.viewHandlers);
+    }
+    return diagExportSuite;
+  }
+  if (!diagExportPromise) {
+    diagExportPromise = (async () => {
+      const [appMod, hostMod, uiMod, viewUiMod] = await Promise.all([
+        import(coreUrl('./src/core/application/diag-export.mjs')),
+        import(coreUrl('./src/core/adapters/host/diag-export.mjs')),
+        import(coreUrl('./src/ui/diag-export.mjs')),
+        import(coreUrl('./src/ui/diag-view.mjs')),
+      ]);
+      if (!currentBoot()) return null;
+      const ui = uiMod.createDiagExportUi();
+      const viewUi = viewUiMod.createDiagViewUi();
+      const host = hostMod.createDiagExportHost({
+        context: ctxInfo,
+        readSettings: () => {
+          const cur = peekSettings();
+          if (!cur || !diagLogScoped) return cur;
+          const allLogs = peekOwn(cur, 'logs');
+          const sliced = scopedLegacyLogs(allLogs);
+          return {
+            interceptorEnabled: peekOwn(cur, 'interceptorEnabled'),
+            apply: peekOwn(cur, 'apply'),
+            autoGraph: peekOwn(cur, 'autoGraph'),
+            simEnabled: peekOwn(cur, 'simEnabled'),
+            oocMode: peekOwn(cur, 'oocMode'),
+            simDepth: peekOwn(cur, 'simDepth'),
+            simEveryTurns: peekOwn(cur, 'simEveryTurns'),
+            perspectiveMode: peekOwn(cur, 'perspectiveMode'),
+            provider: peekOwn(cur, 'provider'),
+            bridgeMode: peekOwn(cur, 'bridgeMode'),
+            lastGraph: peekOwn(cur, 'lastGraph'),
+            simLastResult: peekOwn(cur, 'simLastResult'),
+            simLastSkip: peekOwn(cur, 'simLastSkip'),
+            tokenDay: peekOwn(cur, 'tokenDay'),
+            budgetStatus: peekOwn(cur, 'budgetStatus'),
+            simDailyLimit: peekOwn(cur, 'simDailyLimit'),
+            simDailyCount: peekOwn(cur, 'simDailyCount'),
+            simCostLimit: peekOwn(cur, 'simCostLimit'),
+            logs: sliced,
+          };
+        },
+        readState: peekChatState,
+        readChatStore: peekChatStore,
+        readLastReport: () => {
+          const rep = peekOwn(peekSettings(), 'lastReport');
+          return rep && typeof rep === 'object' && !staleLastReportRefs.has(rep) ? rep : null;
+        },
+        readLoggerPayload: () => {
+          const freshLogger = core?.logger?.scopedEntries?.() || [];
+          if (freshLogger.length > 0) return freshLogger;
+          const legacy = peekOwn(peekSettings(), 'logs');
+          const freshLegacy = scopedLegacyLogs(legacy);
+          if (freshLegacy.length > 0) return null;
+          return [];
+        },
+        readSafeTrace: () => diagTraceSuite?.store?.exportSafeTrace?.() || null,
+        readScopedTrace: () => diagTraceSuite?.store?.exportScopedView?.() || null,
+        readVersion: () => PLUGIN_VERSION,
+        readInstallForm: () => (SCRIPT_MODE ? 'script' : (WE_LINK_INSTALL ? 'link_extension' : 'extension')),
+        getEpoch: () => simulationEpoch,
+        now: () => Date.now(),
+      });
+      const app = appMod.createDiagExportApp({ host, ui, viewUi });
+      const handlers = {
+        onConfirm: token => { void app.confirm(token); },
+        onCancel: () => { app.cancel(); },
+      };
+      const viewHandlers = {
+        onSelect: opNum => { app.selectOperation(opNum); },
+        onRefresh: () => { app.refreshOperations(); },
+      };
+      if (rootEl) {
+        ui.mount(rootEl, handlers);
+        viewUi.mount(rootEl, viewHandlers);
+      }
+      diagExportSuite = { app, ui, viewUi, host, handlers, viewHandlers };
+      app.refreshOperations();
+      return diagExportSuite;
+    })().catch(() => {
+      diagExportPromise = null;
+      return null;
+    });
+  }
+  const suite = await diagExportPromise;
+  if (suite && rootEl) {
+    suite.ui.mount(rootEl, suite.handlers);
+    suite.viewUi.mount(rootEl, suite.viewHandlers);
+  }
+  return suite;
+}
+let diagTraceSuite = null;
+let diagTracePromise = null;
+let latestStoryTrace = null;
+function activeStoryTicket() {
+  const ctx=ctxInfo();
+  if (promptRun?.traceTicket && promptRun.matches(ctx)) return promptRun.traceTicket;
+  if (latestStoryTrace?.matches(ctx) && latestStoryTrace.epoch === simulationEpoch) {
+    return latestStoryTrace.ticket;
+  }
+  return null;
+}
+async function ensureDiagTrace() {
+  if (diagTraceSuite) return diagTraceSuite;
+  if (!diagTracePromise) {
+    diagTracePromise = (async () => {
+      const [appMod, hostMod, collectMod] = await Promise.all([
+        import(coreUrl('./src/core/application/diag-trace.mjs')),
+        import(coreUrl('./src/core/adapters/host/diag-trace.mjs')),
+        import(coreUrl('./src/core/application/diag-collect.mjs')),
+      ]);
+      if (!currentBoot()) return null;
+      const host = hostMod.createDiagTraceHost({
+        context: ctxInfo,
+        getEpoch: () => simulationEpoch,
+        readSettings: () => settings(),
+      });
+      const store = appMod.createDiagTraceStore({ host });
+      const collector = collectMod.createDiagCollector({ traceStore: store });
+      diagTraceSuite = { store, host, collector };
+      return diagTraceSuite;
+    })().catch(() => {
+      diagTracePromise = null;
+      return null;
+    });
+  }
+  return diagTracePromise;
+}
 let core = null;
+async function mountCopyTools(root,c){
+  const [app,host,transport,ui]=await Promise.all([
+    import(coreUrl('./src/core/application/continuation.mjs')),
+    import(coreUrl('./src/core/adapters/host/continuation.mjs')),
+    import(coreUrl('./src/core/adapters/transport/continuation.mjs')),
+    import(coreUrl('./src/ui/continuation.mjs')),
+  ]);
+  const current=()=>{
+    const epoch=simulationEpoch,boot=globalThis.__WORLD_ENGINE_API__;
+    return ()=>epoch===simulationEpoch&&!previewFixture&&currentBoot()&&boot===globalThis.__WORLD_ENGINE_API__;
+  };
+  const service=app.createContinuation({
+    capture:file=>host.captureSource({context:ctxInfo,current,readSaved:transport.readSavedChat},file),
+    validate:c.validateState,identity:host.newIdentity,download:ui.download
+  });
+  return ui.mountContinuation(root,service);
+}
+const loadCatgod = () => import(coreUrl('./src/core/adapters/compat/catgod.mjs'));
 async function loadCore() {
   if (core) return core;
-  const mods = await Promise.all([
+  const modules = [
     './src/core/facts.mjs', './src/core/filter.mjs', './src/core/interceptor.mjs',
     './src/core/delta.mjs', './src/core/rules.mjs', './src/core/worldbook.mjs',
     './src/core/normalize.mjs', './src/core/bookschema.mjs', './src/core/roster.mjs',
@@ -153,9 +486,53 @@ async function loadCore() {
     './src/core/arcs.mjs', './src/core/echo.mjs', './src/core/haroBridge.mjs', './src/core/baibaiBridge.mjs',
     './src/core/simulate.mjs', './src/core/worldfeed.mjs', './src/core/backfill.mjs',
     './src/core/integrations.mjs', './src/core/living.mjs', './src/core/cadence.mjs', './src/core/mode_guard.mjs', './src/core/worldbook_dict.mjs', './src/core/macro_world.mjs',
-  ].map(u => import(coreUrl(u))));
-  core = Object.assign({}, ...mods);
+  ].map(u => import(coreUrl(u)));
+  const [catgod, components, ...mods] = await Promise.all([loadCatgod(), loadOperations(), ...modules]);
+  if (!core) {
+    const api=Object.assign({}, ...mods, { catgod });
+    commands=composeOperations(api,components);
+    const apply = api.applyDelta;
+    api.applyDelta = (state,delta,meta) => apply(state,delta,{
+      ...meta, planRetention:commands.actions.planRetention,
+    });
+    core=api;
+  }
   return core;
+}
+
+// Compose the archive path independently of the legacy flat core exports.
+let backfillApp = null;
+async function loadBackfillPanel() {
+  const [c, app, host, service, ui] = await Promise.all([
+    loadCore(),
+    import(coreUrl('./src/core/application/backfill.mjs')),
+    import(coreUrl('./src/core/adapters/host/backfill.mjs')),
+    import(coreUrl('./src/core/services/batch-commit.mjs')),
+    import(coreUrl('./src/ui/backfill-panel.mjs')),
+  ]);
+  if (!backfillApp) {
+    const instance = globalThis.__WORLD_ENGINE_API__;
+    const adapter = host.backfillHost({
+      context:ctxInfo, read:() => ctxInfo()?.chatMetadata?.[CHAT_KEY],
+      previewing:() => !!previewFixture || instance !== globalThis.__WORLD_ENGINE_API__ || !currentBoot(),
+      bind:store => { const bound=bindAdvance({watchState:false,store});return ()=>bound()&&!commands.pages.waiting(store,ctxInfo()?.chat); },
+      revision:store => (revisions.get(store) || 0) - (appearance.get(store) || 0),
+      writable:canWriteBackfill,
+      save:(store, next, head) => saveChatState(next, undefined, { store, head }),
+      provider:valid => buildProvider(c, false, false, null, valid),
+      plan:(chat,state,opts)=>c.planBackfill(selectedHistory(chat),state,opts), emptyState:c.emptyState,
+      story:(text, cfg) => c.extractStoryDigest(text, { customStoryTags:cfg.customStoryTags,
+        customExcludeTags:cfg.customExcludeTags, includeParallel:false, includeSnapshot:false }),
+      config:() => {
+        const s = ctxInfo()?.extensionSettings?.[MODULE] || extensionSettings()[MODULE];
+        return { tagPatterns:s.tagPatterns, customStoryTags:parseCustomStoryTags(s),
+          customExcludeTags:parseCustomExcludeTags(s), slot:s.activeSlot, route:s.provider,
+          daily:s.simDailyLimit, tokenLimit:s.simTokenLimit, input:s.simInputLimit, cost:s.simCostLimit };
+      },
+    });
+    backfillApp = app.createBackfill({ host:adapter, receive:service.batchReceiver, run:opts=>c.runBackfill({...opts,planRetention:commands.actions.planRetention}) });
+  }
+  return ui;
 }
 
 let fixtureCache = null;
@@ -181,8 +558,47 @@ function ctxInfo() {
    1) 跟着 .jsonl 走，换设备/清浏览器不丢
    2) 多个窗口同时开着也互不覆盖（不再和全服务器共享的设置打架） */
 const revisions = new WeakMap();
+const appearance = new WeakMap();
 const cloneGraph = data => data == null ? data : JSON.parse(JSON.stringify(data));
 const CHAT_KEY = 'world_engine_v1';
+
+function peekOwn(obj, key) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (!desc || typeof desc.get === 'function' || typeof desc.set === 'function') return undefined;
+    return desc.value;
+  } catch {
+    return undefined;
+  }
+}
+function peekSettings() {
+  const root = (() => {
+    try {
+      const ctx = globalThis.SillyTavern?.getContext?.();
+      if (ctx && typeof ctx === 'object') return peekOwn(ctx, 'extensionSettings');
+    } catch { /* ignore */ }
+    return peekOwn(globalThis, 'extension_settings');
+  })();
+  const s = peekOwn(root, MODULE);
+  return s && typeof s === 'object' ? s : null;
+}
+function peekChatStore() {
+  const md = peekOwn(ctxInfo(), 'chatMetadata');
+  const st = peekOwn(md, CHAT_KEY);
+  return st && typeof st === 'object' && !Array.isArray(st) ? st : null;
+}
+function peekChatState() {
+  const st = peekOwn(peekChatStore(), 'state');
+  return st && typeof st === 'object' ? st : null;
+}
+const staleLastReportRefs = new WeakSet();
+let diagLogScoped = false;
+function scopedLegacyLogs(logs) {
+  if (!Array.isArray(logs)) return [];
+  if (!diagLogScoped) return logs;
+  return logs.filter(entry => core?.logger?.inScope?.(entry) === true);
+}
 
 function chatStore() {
   const ctx = ctxInfo();
@@ -198,17 +614,56 @@ function chatStore() {
   return md[CHAT_KEY];
 }
 
-function loadChatState() {
-  const store = chatStore();
-  const st = store?.state;
-  return st && typeof st === 'object' ? st : null;
+// Read paths must not initialize an empty chat just to display it.
+function loadChatState() { return peekChatState(); }
+
+// The host exposes plain JSON records. Do not invoke accessors during a
+// commit, or leave a completion marker if its companion cannot be written.
+function writableField(target, key) {
+  const desc = Object.getOwnPropertyDescriptor(target, key);
+  return desc ? desc.writable === true && desc.enumerable : Object.isExtensible(target);
+}
+const canWriteBackfill = store => writableField(store, 'state') && writableField(store, 'backfillHead');
+
+function publishChanges(changes) {
+  if (changes.some(([obj,key,,remove]) => remove
+    ? Object.getOwnPropertyDescriptor(obj,key)?.configurable === false
+    : !writableField(obj,key))) return false;
+  const undo = [];
+  try {
+    for (const [obj,key,value,remove] of changes) {
+      const prior = Object.getOwnPropertyDescriptor(obj, key);
+      undo.push([obj,key,prior]);
+      if (remove) {
+        if (prior && !Reflect.deleteProperty(obj,key)) throw Error('rejected');
+        continue;
+      }
+      if (prior) obj[key] = value;
+      else Object.defineProperty(obj, key, { value, writable:true, configurable:true, enumerable:true });
+      if (obj[key] !== value) throw Error('rejected');
+    }
+    return true;
+  } catch {
+    for (const [obj,key,prior] of undo.reverse()) {
+      if (prior) Object.defineProperty(obj, key, prior);
+      else delete obj[key];
+    }
+    return false;
+  }
 }
 
-function saveChatState(state, lastGraph) {
-  const store = chatStore();
+function saveChatState(state, lastGraph, verified = null) {
+  const store = verified ? ctxInfo()?.chatMetadata?.[CHAT_KEY] : chatStore();
   if (!store) return false;
-  store.state = state;
-  if (lastGraph !== undefined) store.lastGraph = lastGraph;
+  if (verified) {
+    const rest=Object.entries(verified.fields||{}).map(([key,value])=>[store,key,value]);
+    if (store !== verified.store ||
+        !publishChanges([[store,'backfillHead',verified.head],[store,'state',state],...rest])) return false;
+  } else {
+    store.state = state;
+    if (lastGraph !== undefined) store.lastGraph = lastGraph;
+  }
+  display(()=>refs?.reflections?.clear());
   // Host metadata saves rewrite the entire chat. Only update the live metadata.
   revisions.set(store, (revisions.get(store) || 0) + 1);
   return true;
@@ -224,20 +679,16 @@ function chatSummary() {
   return store?.summary || '';
 }
 
-function setChatSummary(text) {
-  const store = chatStore();
-  if (!store) return false;
-  store.summary = String(text || '');
-  // Host metadata saves rewrite the entire chat. Only update the live metadata.
-  revisions.set(store, (revisions.get(store) || 0) + 1);
-  return true;
+// A view failure must not undo a finished operation or cause a paid retry.
+function display(fn) {
+  try { Promise.resolve(fn()).catch(()=>{}); } catch { /* presentation only */ }
 }
 
 // Legacy global fixtures must never be used for generation or chat edits.
 let previewFixture = null;
 function activeState() { return loadChatState(); }
 
-let simRunning = false;
+let commands = null;
 let simulationEpoch = 0;
 // Only a prior, data-identical row may be reconstructed during local receipt.
 // Never use this exception for the current reply, backfill, API or paid commits.
@@ -252,9 +703,15 @@ function sameHistoryRow(a,b,depth=0) {
     return y && 'value' in x && 'value' in y && sameHistoryRow(x.value,y.value,depth+1);
   });
 }
-function bindAdvance({ watchState = true, receiptFloor = -1, initialFloor = -1 } = {}) {
-  const ctx=ctxInfo(), store=chatStore(), epoch=simulationEpoch;
+function bindAdvance(options) {
+  const matches=captureContext(options);
+  // Commits and in-flight requests always require the exact captured text.
+  return ()=>matches();
+}
+function captureContext({ watchState = true, receiptFloor = -1, initialFloor = -1, store = chatStore() } = {}) {
+  const ctx=ctxInfo(), epoch=simulationEpoch;
   const {chatId,characterId,groupId,chatMetadata,chat}=ctx || {};
+  const sameVisit=commands?.captureVisit(ctx) ?? (()=>false);
   const state=store?.state, revision=revisions.get(store);
   // Keep string references, not a serialized copy of large MVU attachments.
   // ST saveReply emits MESSAGE_RECEIVED before it creates swipe 0 for a new
@@ -264,55 +721,218 @@ function bindAdvance({ watchState = true, receiptFloor = -1, initialFloor = -1 }
   const pendingFirst=last && initialFloor===chat.length-1 && last.swipe_id===undefined &&
     last.swipes===undefined && last.swipe_info===undefined;
   const rows=chat?.map(m=>[m, msgText(m), m?.swipe_id, m?.is_user, m?.is_system, m?.role, m?.name]);
-  return () => {
+  const selectedData=()=>{
+    // Only the selected MVU state and tracked rewritten rows enter the
+    // request. Avoid materializing every historic variable tree per guard.
+    const live=ctxInfo()?.chat;
+    if(!live||!commands)return '';
+    let active=-1;
+    for(let j=live.length-1;j>=0;j--)if(live[j]?.variables){active=j;break}
+    // Bind the same selected values that environment() consumes, even when
+    // the latest place or time comes from an earlier row or extra.variables.
+    return JSON.stringify([core.environmentInputs(live),core.clockInputs(live.at(-1)),core.clockInputs(live.at(-2)),
+      live.map((m,j)=>commands.compat.sideData(m,j===active))]);
+  };
+  const initialData=selectedData(), sourceEpoch=bookEpoch;
+  return (receivedText) => {
     const now=ctxInfo();
-    return !!store && !!rows && simulationEpoch===epoch && now?.chatId===chatId &&
+    return sameVisit(now) && sourceEpoch===bookEpoch && !!store && !!rows && simulationEpoch===epoch && now?.chatId===chatId &&
       now.characterId===characterId && now.groupId===groupId && now.chatMetadata===chatMetadata &&
       now.chatMetadata?.[CHAT_KEY]===store && (!watchState ||
         (store.state===state && revisions.get(store)===revision)) &&
       now.chat?.length===rows.length && rows.every(([m,text,swipe,user,system,role,name],i)=>
         m?.is_user===user && m?.is_system===system && m?.role===role && m?.name===name &&
-        msgText(m)===text && (now.chat[i]===m || (i<receiptFloor && sameHistoryRow(m,now.chat[i]))) &&
+        msgText(m)===(i===receiptFloor?receivedText??text:text) && (now.chat[i]===m || (i<receiptFloor && sameHistoryRow(m,now.chat[i]))) &&
         (m?.swipe_id===swipe || (pendingFirst && i===initialFloor && m===last && m.swipe_id===0 &&
           Array.isArray(m.swipes) && m.swipes.length===1 && m.swipes[0]===text &&
           Array.isArray(m.swipe_info) && m.swipe_info.length===1 && m.swipe_info[0]!=null))) &&
-      globalThis.__WORLD_ENGINE_API__?.ready===true;
+      selectedData()===initialData && globalThis.__WORLD_ENGINE_API__?.ready===true;
+  };
+}
+
+// Direct host requests deliberately exclude chat, generation presets and history.
+function analysisMain(ctx){
+  const o=ctx?.chatCompletionSettings,source=o?.chat_completion_source;
+  const model=o&&ctx.getChatCompletionModel?.(o);
+  if(ctx?.mainApi!=='openai'||!ctx.ChatCompletionService?.processRequest||!model||!source||
+     o.reverse_proxy||!['openai','makersuite','vertexai','claude','deepseek','openrouter','custom'].includes(source))return null;
+  const route={model,chat_completion_source:source};
+  if(source==='vertexai')for(const k of ['vertexai_auth_mode','vertexai_region','vertexai_express_project_id'])route[k]=o[k];
+  if(source==='custom'){
+    if(!o.custom_url||o.custom_include_body||o.custom_exclude_body||o.custom_include_headers)return null;
+    route.custom_url=o.custom_url;
+  }
+  return route;
+}
+const requestOnce=(provider,options)=>provider.complete(options);
+function analysisRoute(c,main,prompt){
+  const s=settings(),ctx=ctxInfo(),route=main?analysisMain(ctx):null;
+  if(main&&!route)return null;
+  const config=c.normalizeConfig(main?{mode:'profile',profileId:'main-chat',profileName:route.model,maxTokens:4096}:s.provider);
+  if(!c.isConfigured(config))return null;
+  const output=c.resolveEffectiveMaxTokens({cfg:config,maxTokens:1024,purpose:'world-analysis'});
+  const bill=commands.previewCost(config,prompt,output);
+  const profile=main?null:commands.profileInputs(ctx,config);
+  const code=JSON.stringify([main,config,main?route:profile,s.activeSlot,
+    s.simDailyLimit,s.simInputLimit,s.simTokenLimit,s.simCostLimit]);
+  const name=main?'主 API · '+route.chat_completion_source+' · '+route.model:'副 API · '+(config.mode==='profile'?[config.profileName||'已选配置档',profile?.[3]].filter(Boolean).join(' · '):config.model);
+  const fee=bill.unpriced?'价格未知，可能收费'+(s.simCostLimit?'。金额限额已开启，无法发送':''):'按配置估算最多 '+(bill.cost/1e6).toFixed(6)+' 元';
+  return {code,label:name+' · 槽位 '+(s.activeSlot+1)+' · 预留输入 '+bill.input+'，输出上限 '+output+' Token · '+fee,
+    blocked:!!(bill.unpriced&&s.simCostLimit)};
+}
+
+function guideScope(ctx) {
+  return JSON.stringify([ctx.chatId,ctx.groupId,ctx.characterId]);
+}
+function frameOwner(ctx) {
+  const id=ctx.chatMetadata?.integrity;
+  return typeof id==='string'?id:'';
+}
+function currentGuideFrame(guide) {
+  return guide?.advance?.schema===1&&typeof guide.advance.stamp==='string'&&!!guide.advance.stamp;
+}
+async function prepareGuideFrame(c,pack,guide,ctx,state,floor){
+  if(!guide?.text||!ctx?.chatId||pack?.blocked||pack?.owner!==ctx.chatMetadata||
+    guide.scope!==guideScope(ctx)||!state)return null;
+  const env=c.environment(pack.books,selectedHistory(ctx.chat||[]),c.preferences({...peekChatStore()}));
+  if(env.locked)return null;
+  const local=commands.sources.catalog(pack),fingerprint=commands.bookUI.fingerprint;
+  const hash=await fingerprint(JSON.stringify(local));
+  if(hash!==guide.hash)return null;
+  const knowledge=c.knowledgeView(state,floor);
+  const forbidden=knowledge.delegatedRedactor([]);
+  const result=commands.sources.frameRows(local,guide.text,
+    value=>!value||forbidden(value)===value&&knowledge.redact(value,[])===value);
+  if(!result)return null;
+  const stamp=await fingerprint(commands.sources.frameIdentity(guide,frameOwner(ctx),env.world,result.accepted));
+  return {...result,world:env.world,stamp};
+}
+
+function analysisHooks(c){
+  return {
+    domain:commands.sources,
+    capture(){
+      const ctx=ctxInfo(),owner=chatStore(),key=bookContext().key;
+      if(!ctx?.chatId||!owner)return null;
+      const valid=bindAdvance(),saved=owner.bookGuide;
+      const scope=guideScope(ctx);
+      const current=()=>valid()&&owner===chatStore()&&key===bookContext().key&&saved===owner.bookGuide;
+      return {scope,saved,current,read:()=>readBooks(c,{panel:true}),
+        frame:pack=>prepareGuideFrame(c,pack,saved,ctx,owner.state||c.emptyState(),ctx.chat?.length-1),
+        publish(value){
+          if(!current()||!publishChanges([[owner,'bookGuide',value]]))return false;
+          revisions.set(owner,(revisions.get(owner)||0)+1);
+          return true;
+        }};
+    },
+    route:(main,prompt)=>analysisRoute(c,main,prompt),
+    async run(main,prompt,valid,signal){
+      const provider=buildProvider(c,false,false,null,valid,signal,main);
+      try{
+        const result=await requestOnce(provider,{prompt,purpose:'world-analysis',maxTokens:1024});
+        return result.ok&&!result.incomplete?result.text:null;
+      }catch(error){
+        if(!provider.meter.run.calls&&error?.code==='BUDGET_CAPACITY')return {error:error.message};
+        return null;
+      }finally{await provider.meter.close()}
+    }
   };
 }
 
 /** 统一构造副 API 实例（面板与自动任务共用） */
-function buildProvider(coreMod, advance=false, automatic=false, slotId=null, taskValid=null) {
-  const ctx = ctxInfo(), c = coreMod || core, owner=ctx?.chatMetadata?.[CHAT_KEY];
-  const valid=taskValid || (advance ? bindAdvance() : ()=>true);
-  const meter=c.createRequestMeter({
-    settings, day:todayKey, save:persistSettings, automatic,
-    limit:advance ? settings().simRequestLimit : 0,
-    current:()=> valid() && (!advance || (chatStore()===owner && (!automatic || settings().simEnabled))),
-  });
+function buildProvider(coreMod, advance=false, automatic=false, slotId=null, taskValid=null, signal=null, main=null, traceTicket=null) {
+  const ctx=ctxInfo(), c=coreMod||core, owner=ctx?.chatMetadata?.[CHAT_KEY];
+  const valid=taskValid || (advance?bindAdvance():()=>true);
   const cfg=settings();
   c.initSlots(cfg);
-  const slot=cfg.apiSlots[slotId??cfg.activeSlot];
-  const config={...(slotId===null?cfg.provider:slot.config)};
-  const begin=meter.begin;
-  meter.begin=(...args)=>{
-    const finish=begin(...args), stats=c.recordSlot(slot).begin();
-    return (ok,out,usage)=>{stats(ok,finish(ok,out,usage));persistSettings()};
-  };
+  const index=slotId??cfg.activeSlot;
+  const selected=()=>main?{mode:'profile',profileId:'main-chat',profileName:analysisMain(ctxInfo())?.model,maxTokens:4096}:slotId===null?cfg.provider:cfg.apiSlots[index]?.config;
+  const config=c.normalizeConfig(selected());
+  const proof=()=>JSON.stringify([selected(),main?analysisMain(ctxInfo()):commands.profileInputs(ctxInfo(),selected()),cfg.simInputLimit,
+    cfg.simTokenLimit,cfg.simDailyLimit,cfg.simCostLimit,slotId===null?cfg.activeSlot:slotId]);
+  let initial;
+  try {initial=proof()} catch {initial=null}
+  const reqMap = new Map();
+  const onRequest = traceTicket && diagTraceSuite?.store ? ev => {
+    const store = diagTraceSuite?.store;
+    if (!store || !ev) return;
+    if (ev.event === 'reserved') {
+      const rt = store.beginRequest(traceTicket, { purpose: ev.purpose, initialState: 'reserved' });
+      if (rt?.reqTicketId) reqMap.set(ev.id, rt);
+    } else if (ev.event === 'sent') {
+      const existing = reqMap.get(ev.id);
+      if (existing) store.markRequestSent(existing);
+      else {
+        const rt = store.beginRequest(traceTicket, { purpose: ev.purpose, initialState: 'sent' });
+        if (rt?.reqTicketId) reqMap.set(ev.id, rt);
+      }
+    } else if (ev.event === 'denied') {
+      store.recordDeniedRequest(traceTicket, { purpose: ev.purpose, reason: ev.reason || 'budget_denied' });
+    } else if (ev.event === 'unsent' || ev.event === 'cancelled') {
+      const existing = reqMap.get(ev.id);
+      if (existing) store.settleRequest(existing, { state: 'cancelled', reason: ev.reason === 'not_selected' ? 'not_selected' : 'stop_requested', settled: false, sent: false });
+    } else if (ev.event === 'settled') {
+      const existing = reqMap.get(ev.id);
+      if (existing) {
+        store.settleRequest(existing, {
+          state: ev.ok ? 'completed' : 'failed',
+          reason: ev.conflict ? 'budget_denied' : (ev.ok ? 'none' : 'invalid_reply'),
+          settled: true,
+          sent: true,
+        });
+      }
+    }
+  } : null;
+  let manualObserver = null;
+  if (!advance && !traceTicket) {
+    try { manualObserver = diagTraceSuite?.store?.observeManualRequests?.({signal}); }
+    catch { /* diagnostics cannot block a request */ }
+  }
+  const meter=commands.budget.open({
+    slot:index,config,automatic,limit:advance?cfg.simRequestLimit:0,
+    trigger:automatic?commands.trigger(ctx,owner):'',
+    onRequest: onRequest || manualObserver,
+    current:()=>initial!==null && !signal?.aborted && valid() && settings()===cfg && proof()===initial &&
+      (!advance || (chatStore()===owner && (!automatic || cfg.simEnabled))),
+  });
   const p=c.createProvider({
-    config, automatic, meter,
-    logger: (coreMod || core).logger || null,
-    profileSender: async (id, prompt, maxTokens) => {
+    config, automatic, meter, signal,
+    logger: c.logger?.forScope?.() || c.logger || null,
+    profileSender: async (id, prompt, maxTokens, signal) => {
+      if(main){
+        const route=analysisMain(ctxInfo());
+        if(!route||!valid()||signal?.aborted)throw Error('主 API 已变动');
+        const data=await ctx.ChatCompletionService.processRequest({...route,stream:false,max_tokens:maxTokens,
+          messages:[{role:'user',content:prompt}]},{},false,signal);
+        return {...data,content:c.extractEndpointContent(data).text};
+      }
       const svc = ctx?.ConnectionManagerRequestService;
       if (!svc) throw new Error('酒馆没有连接配置档服务');
-      return await svc.sendRequest(id, prompt, maxTokens);
+      // Preserve the configured preset for ordinary calls. For book analysis
+      // send just the preview and read the original completion receipt.
+      const isolated=main===false;
+      const options=isolated?{signal,stream:false,extractData:false,includePreset:false,includeInstruct:false}:signal?{signal}:undefined;
+      const data=await svc.sendRequest(id,prompt,maxTokens,options,...(isolated?[{custom_prompt_post_processing:''}]:[]));
+      if(!isolated||typeof data==='string')return data;
+      const text=c.extractEndpointContent(data).text;
+      return {...data,content:text||data?.results?.[0]?.text||data?.text};
     },
   });
+  p.reserve=async steps=>{
+    const items=steps.map(({purpose,prompt,extraBytes=0,maxTokens=3072})=>({
+      input:new TextEncoder().encode(prompt).length+64+extraBytes,
+      output:c.resolveEffectiveMaxTokens({cfg:config,maxTokens,purpose}),purpose,
+    }));
+    await meter.reserve(items,signal);
+  };
   if (advance || taskValid) {
     const complete=p.complete.bind(p);
     p.valid=valid;
     p.complete=async opts=>{
       if (!valid()) throw Error("任务已失效");
-      const result=await complete(opts);
+      const note=automatic?commands.pages.local(owner).live:null;
+      const sent=note?()=>{opts.onSent?.();liveStep(owner,note.cycle,'请求中',meter.run.calls)}:opts.onSent;
+      const result=await complete({...opts,onSent:sent});
       if (!valid()) {
         p.meter.run.stopped='原存档或楼层已改变，丢弃迟到结果';
         throw Error(p.meter.run.stopped);
@@ -366,127 +986,184 @@ function collectPromptOnlyRegexes(s) {
   );
 }
 
-let wbDictCache = { key: '', dict: null, sources: [] };
+let bookEpoch=0;
+let bookRead=0, wbDictCache=null, pendingBooks=null;
 
-function bookFingerprint(book) {
-  if (!book || typeof book !== 'object') return '';
-  const raw = Array.isArray(book.entries) ? book.entries : (typeof book.entries === 'object' && book.entries ? Object.values(book.entries) : []);
-  if (!raw.length) return '0';
-  const head = raw.slice(0, 4).map(e => String(e?.comment || e?.name || e?.key?.[0] || '').trim()).join(',');
-  const tail = String(raw[raw.length - 1]?.comment || raw[raw.length - 1]?.name || '').trim();
-  return `${raw.length}|${head}|${tail}`;
+function invalidateBooks(keepIndex=false){
+  refs?.analysis?.clear();
+  bookRead++;
+  pendingBooks=null;
+  // Keep only comparison data for a same-chat notification, never old lore.
+  if(keepIndex&&wbDictCache){
+    const {owner,chat,character,sources}=wbDictCache;
+    wbDictCache={owner,chat,character,sources:sources.map(({snapshot})=>({snapshot}))};
+  }else wbDictCache=null;
 }
 
-/** 0 调用加载当前角色内嵌/绑定世界书及用户所选参考书（同源自动去重，并入随身字典补漏卡） */
-async function getWorldbookDictionary(c, { force = false } = {}) {
-  const s = settings();
-  if (!force && !s.wbDictEnabled) return null;
-  const ctx = ctxInfo();
-  const char = ctx?.characters?.[ctx?.characterId];
-  const embedded = char?.data?.character_book || null;
-  const boundName = String(char?.data?.extensions?.world || '').trim();
-  const extraName = (s.importBook && s.importBook !== '__embedded__' && s.importBook !== boundName)
-    ? String(s.importBook).trim()
-    : '';
-  const customKeys = [...new Set(['__embedded__', boundName, extraName, String(s.importBook || '').trim()].filter(Boolean))];
-  const customCount = customKeys.reduce((sum, k) => sum + (Array.isArray(s.wbDictCustom?.[k]) ? s.wbDictCustom[k].length : 0), 0);
-  const currentBook=bindAdvance({watchState:false});
-  const cacheKey = `${ctx?.chatId}|${ctx?.characterId ?? ''}|${char?.name || ''}|${boundName}|${extraName}|c${customCount}`;
-  if (!force && wbDictCache.key === cacheKey && wbDictCache.dict) {
-    return wbDictCache.dict;
-  }
+// Receipts are local to a single completed normal generation, never saved.
+let bookTurn=null,bookTurnId=0;
+function scopeInput(c,ctx){
+  const chat=ctx?.chat||[], prefs=ctx?.chatMetadata?.[CHAT_KEY]?.livingPrefs||{};
+  const input=c.environmentInputs(selectedHistory(chat));
+  return {...input,inside:c.environment([],selectedHistory(chat),prefs).locked,foreign:!!prefs.world&&prefs.world!==input.zone};
+}
+// An explicit local exception is only valid for the same live chat and evidence.
+let retainedHistory=new WeakMap();
+function reviewContext(c,ctx){
+  const store=ctx?.chatMetadata?.[CHAT_KEY],state=store?.state,chat=ctx?.chat||[];
+  const prefs=store?.livingPrefs||{},input=scopeInput(c,ctx);
+  if(!state||!ctx.chatId)return input;
+  const scope={save:JSON.stringify([ctx.groupId,ctx.characterId,ctx.chatId]),branch:String(ctx.chatId),
+    world:prefs.world||input.zone||'当前世界',day:state.clock?.day??0};
+  return {...input,scope,state,floor:chat.length-1,invalid:correctionsFor(state)?.invalid,
+    choice:retainedHistory.get(store)};
+}
+function variableKey(ctx){
+  const row=ctx.chat.findLast(m=>m?.variables||m?.extra?.variables||m?.extra?.stat_data);
+  return JSON.stringify([row?.swipe_id??0,row?.variables,row?.extra?.variables,row?.extra?.stat_data]);
+}
+function liveBookTurn(){
+  if(bookTurn&&!bookTurn.valid())bookTurn=null;
+  return bookTurn;
+}
+function selectionKey(){
+  const ctx=ctxInfo(),m=ctx?.chat?.at(-1);
+  return [liveBookTurn()?.id||0,ctx?.chat?.length,m?.swipe_id??0,core?.environmentInputs(selectedHistory(ctx?.chat||[]))];
+}
+function bookContext(){
+  const ctx=ctxInfo(), char=ctx?.characters?.[ctx?.characterId], s=settings();
+  const embedded=char?.data?.character_book??null;
+  const bound=String(char?.data?.extensions?.world||'').trim();
+  const selected=String(s.importBook||'').trim();
+  const extra=selected&&selected!=='__embedded__'&&selected!==bound?selected:'';
+  const keys=[...new Set(['__embedded__',bound,extra,selected].filter(Boolean))];
+  const keyAtPrefix=JSON.stringify([ctx?.chatId,ctx?.characterId,ctx?.groupId,char?.name,bookEpoch,
+    ctx?.chatMetadata?.[CHAT_KEY]?.livingPrefs?.world,ctx?.chatMetadata?.[CHAT_KEY]?.livingPrefs?.lock,
+    s.wbDictEnabled,selected,bound,embedded,keys.map(k=>s.wbDictCustom?.[k])]);
+  return {ctx,owner:ctx?.chatMetadata,embedded,bound,extra,keys,keyAtPrefix,key:keyAtPrefix+JSON.stringify(selectionKey())};
+}
 
-  const books = [];
-  const sources = [];
-  const seenFp = new Set();
-
-  if (embedded?.entries) {
-    const fp = bookFingerprint(embedded);
-    if (fp) seenFp.add(fp);
-    books.push(embedded);
-    sources.push('角色内嵌世界书');
-  }
-  if (boundName && ctx?.loadWorldInfo) {
-    try {
-      const bw = await ctx.loadWorldInfo(boundName);
-      if (bw?.entries) {
-        const fp = bookFingerprint(bw);
-        if (fp && seenFp.has(fp)) {
-          if (sources[0] === '角色内嵌世界书') sources[0] = `角色内嵌与绑定「${boundName}」（同源已去重）`;
-        } else {
-          if (fp) seenFp.add(fp);
-          books.push(bw);
-          sources.push(`绑定:${boundName}`);
-        }
-      }
-    } catch { /* ignore */ }
-  }
-  if (extraName && ctx?.loadWorldInfo) {
-    try {
-      const ew = await ctx.loadWorldInfo(extraName);
-      if (ew?.entries) {
-        const fp = bookFingerprint(ew);
-        if (!fp || !seenFp.has(fp)) {
-          if (fp) seenFp.add(fp);
-          books.push(ew);
-          sources.push(`字典:${extraName}`);
-        }
-      }
-    } catch { /* ignore */ }
-  }
-
-  const extraEntries = [];
-  const seenCustom = new Set();
-  for (const k of customKeys) {
-    for (const item of Array.isArray(s.wbDictCustom?.[k]) ? s.wbDictCustom[k] : []) {
-      const nm = String(item?.name || '').trim().toLowerCase();
-      if (!nm || seenCustom.has(nm)) continue;
-      seenCustom.add(nm);
-      extraEntries.push(item);
+// The host may return {entries:{}} when the file does not exist.
+// A successful empty response needs corroboration in the current catalogue.
+async function readNamedBook(ctx,name){
+  if(!name)return {name};
+  try{
+    const value=await ctx.loadWorldInfo(name);
+    if(value?.entries && typeof value.entries==='object' && !Object.keys(value.entries).length){
+      const names=ctx.getWorldInfoNames?.();
+      if(!Array.isArray(names)||!names.includes(name))return {name,unconfirmed:true};
     }
-  }
-
-  const dict = c.buildWorldbookDictionary
-    ? c.buildWorldbookDictionary(c.cleanBooks(books), { extraEntries })
-    : { entries: [], byKey: new Map(), stats: { rawEntries: 0, acceptedChars: 0, skippedNonChar: 0, fromLlmDict: 0 } };
-  if (!currentBook()) return null;
-  wbDictCache = { key: cacheKey, dict, sources, books };
-  return dict;
+    return {name,data:value==null?null:JSON.parse(JSON.stringify(value))};
+  }catch{return {name,data:null}}
 }
 
-async function collectCurrentWorldbooks(c) {
-  const s = settings();
-  if (s.wbDictEnabled) {
-    await getWorldbookDictionary(c);
-    if (Array.isArray(wbDictCache.books)) return wbDictCache.books;
+// One snapshot per operation. Only a simultaneous panel consumer may join it.
+// A later fresh read owns the cache, regardless of completion order.
+async function readBooks(c,{panel=false,join=false}={}){
+  const initial=bookContext();
+  const {ctx,owner,bound,keys,key}=initial, s=settings();
+  const enabled=s.wbDictEnabled||panel;
+  const extra=enabled?initial.extra:'';
+  const same=x=>x?.owner===owner && x?.key===key && x?.enabled===enabled;
+  if(join&&same(pendingBooks))return pendingBooks.work;
+  const ticket=++bookRead;
+  const previous=wbDictCache?.owner===owner && wbDictCache?.chat===ctx.chatId &&
+    wbDictCache?.character===ctx.characterId?wbDictCache.sources:[];
+  function live(){
+    if(ticket!==bookRead)return false;
+    const next=bookContext();
+    return next.owner===owner&&next.key===key;
   }
-  const ctx = ctxInfo();
-  const char = ctx?.characters?.[ctx?.characterId];
-  const books = [];
-  const seenFp = new Set();
-  const pushBook = (b) => {
-    if (!b?.entries) return;
-    const fp = bookFingerprint(b);
-    if (fp && seenFp.has(fp)) return;
-    if (fp) seenFp.add(fp);
-    books.push(b);
-  };
-  pushBook(char?.data?.character_book);
-  const boundName = String(char?.data?.extensions?.world || '').trim();
-  if (boundName && ctx?.loadWorldInfo) {
-    try { pushBook(await ctx.loadWorldInfo(boundName)); } catch { /* ignore */ }
+  async function read(){
+    const embedded=initial.embedded==null?null:JSON.parse(JSON.stringify(initial.embedded));
+    const main=await readNamedBook(ctx,bound);
+    if(!live())return null;
+    const ref=await readNamedBook(ctx,extra);
+    if(!live())return null;
+    const view=commands.sources.inventory({embedded,bound:main,extra:ref,previous,
+      context:reviewContext(c,ctx),receipt:liveBookTurn()?.receipt});
+    const liveStore=owner?.[CHAT_KEY];
+    if(liveStore&&retainedHistory.has(liveStore)&&retainedHistory.get(liveStore)!==view.review?.stamp)
+      retainedHistory.delete(liveStore);
+    const extraEntries=[],seen=new Set();
+    for(const k of keys){
+      const items=s.wbDictCustom?.[k];
+      if(!Array.isArray(items))continue;
+      for(const item of items){
+        const name=String(item?.name||'').trim().toLowerCase();
+        if(!name||seen.has(name))continue;
+        seen.add(name);extraEntries.push(item);
+      }
+    }
+    const dict=enabled?c.buildWorldbookDictionary(c.cleanBooks(view.dictionary),{extraEntries}):null;
+    // A refresh may reveal a silent change while a request is in flight.
+    const previousPack=wbDictCache;
+    const sameSource=previousPack?.owner===owner&&previousPack.key===key&&
+      JSON.stringify(previousPack.sources.map(v=>v.data))===JSON.stringify(view.sources.map(v=>v.data));
+    const version=sameSource?previousPack.version:{};
+    const pack={owner,key,keyAtPrefix:initial.keyAtPrefix,enabled,version,review:view.review,chat:ctx.chatId,character:ctx.characterId,dict,
+      books:c.cleanBooks(view.books),sources:view.sources,blocked:view.blocked};
+    wbDictCache=pack;
+    return pack;
   }
-  return books;
+  const work=read();
+  pendingBooks={owner,key,enabled,work};
+  try{return await work}
+  finally{if(pendingBooks?.work===work)pendingBooks=null}
+}
+
+async function advanceBooks(c,track,state,floor){
+  const pack=await readBooks(c);
+  if(!pack)return {skipped:'资料或聊天已变化，本次未发送'};
+  if(pack.blocked)return {skipped:'内嵌或绑定世界书未读全，请在随身字典查看来源。本次未发送'};
+  const ctx=ctxInfo(),store=peekChatStore(),guide=store?.bookGuide;
+  const sourceLive=()=>wbDictCache?.version===pack.version;
+  if(!currentGuideFrame(guide)){
+    track?.(sourceLive);return pack;
+  }
+  const seal=JSON.stringify([guide.scope,guide.hash,guide.text,guide.advance.stamp,frameOwner(ctx)]);
+  const valid=()=>sourceLive()&&store===peekChatStore()&&store?.bookGuide===guide&&currentGuideFrame(guide)&&
+    guideScope(ctxInfo())===guide.scope&&seal===JSON.stringify([guide.scope,guide.hash,guide.text,guide.advance.stamp,frameOwner(ctxInfo())]);
+  if(guide.scope!==guideScope(ctx)){track?.(sourceLive);return pack}
+  track?.(valid);
+  let frame=null;
+  try{frame=await prepareGuideFrame(c,pack,guide,ctx,state,floor)}catch{ /* ignore unverified guidance */ }
+  if(!valid())return {skipped:'资料或推进框架已变化，本次未发送'};
+  if(!frame?.accepted.length||guide.advance.stamp!==frame.stamp)return pack;
+  const depth=settings().simDepth;
+  return {...pack,background:(purpose,env)=>env.world===frame.world?
+    commands.sources.framePrompt(frame.accepted,purpose,env,depth):''};
+}
+
+async function readSelectedWorldbook(c,value,manualNames=false){
+  if(!value)throw Error('没有选择世界书');
+  const pack=await readBooks(c,{panel:true,join:true});
+  if(!pack)throw Error('世界书选择已变化');
+  const selected=pack.sources.find(s=>s.name===value);
+  if(!selected?.data||selected.status==='partial')throw Error('所选世界书未读全，请检查来源');
+  const data=manualNames?commands.sources.project({...selected},{...scopeInput(c,ctxInfo()),manualNames:true}):selected.usable;
+  if(manualNames&&pack.review)data.entries=data.entries.filter(e=>!pack.review.held.has(e));
+  return {data,dict:pack.dict};
+}
+
+function clockBooks(){
+  if(!wbDictCache?.books||wbDictCache.blocked||wbDictCache.owner!==ctxInfo()?.chatMetadata||
+      wbDictCache.keyAtPrefix!==bookContext().keyAtPrefix)return [];
+  // A new floor can inherit static rates, never previous turn activations.
+  if(wbDictCache.key===bookContext().key)return wbDictCache.books;
+  return wbDictCache.sources.slice(0,2).filter(s=>s.data&&!s.shared&&!s.data.referenceOnly)
+    .map(s=>commands.sources.project({...s},scopeInput(core,ctxInfo())));
 }
 
 /** 扫描最近 3 轮提纯正文，0 调用按需激活正文明确提到的世界书人物（绝不批量灌僵尸） */
-async function autoActivateMentionedForChat(c, state, floor, chatOverride = null) {
+async function autoActivateMentionedForChat(c, state, floor, chatOverride = null, snapshot = null) {
   const s = settings();
   if (!state || !s.wbDictEnabled || !s.wbAutoActivateMentioned || !c.activateMentionedActorsFromText) {
     return { activated: [], enriched: [] };
   }
   const valid=bindAdvance();
-  const dict = await getWorldbookDictionary(c);
+  const pack=snapshot||await readBooks(c);
+  const dict=pack?.blocked?null:pack?.dict;
   if (!valid() || !dict?.entries?.length) return { activated: [], enriched: [] };
   const chatList = Array.isArray(chatOverride) ? chatOverride : (ctxInfo()?.chat || []);
   const customStoryTags = parseCustomStoryTags(s);
@@ -538,14 +1215,62 @@ function buildSimExclusions(c, state, s, worldbookDict = null) {
   return { excludeActorIds, excludeActorNames: expandedNames };
 }
 
-/** 自动与手动共用的三档推演总入口（lite / standard / deep），内置额度降级 */
-async function executeWorldAdvance({ c, provider, state, chat, floor, remaining, curPlaceName = '', onProgress = null }) {
+// Omit withdrawn rows only in engine-owned inputs. Preserve numbering and
+// never change the original conversation used by the host or the editor.
+function correctionRows(store=peekChatStore(),chat=ctxInfo()?.chat){
+  if(!store||!Array.isArray(chat)||!commands||!core||previewFixture||ctxInfo()?.groupId!=null)return [];
+  const {compat,memory}=commands;
+  let cfg;
+  return memory.review(chat,store,{
+    eligible:m=>!!m&&compat.selected(m)&&!compat.temporary(m)&&!compat.revision(m)?.stopped,
+    story:t=>core.extractStoryDigest(t,cfg??=timeContext(store).cfg)
+  });
+}
+function correctionsFor(state,ids=[],chat=ctxInfo()?.chat){
+  const store=ctxInfo()?.chatMetadata?.[CHAT_KEY];
+  if(!state||!store||!Array.isArray(chat)||commands.pages.local(store).fault)return;
+  const rows=correctionRows(store,chat);
+  const reading=commands.memory.correctionView(rows,state,ids,ids.length&&rows.length?core.correctionAudience(state,chat.length-1):null);
+  if(reading)reading.omitDigest=reading.staleThrough>=0&&!(store.lastSimReport?.ok&&store.lastSimReport.floor>reading.staleThrough);
+  return reading;
+}
+function correctedAdvance(args,execute){
+  const changes=correctionsFor(args.state,[],args.chat);
+  if(!changes)return execute(args);
+  const input={...args,chat:changes.history(args.chat),correct:changes.revise,omitDigest:changes.omitDigest};
+  return commands.memory.withCurrentFacts(args.state,changes,()=>execute(input));
+}
+// Auxiliary receipts sometimes carry no explicit tool role. Keep their
+// provenance local to this row, owner and selected swipe. No chat writes.
+const serviceReceipts=new WeakMap();
+function serviceRow(m){
+  const receipt=m&&serviceReceipts.get(m);
+  return core?.isServiceRow(m)||!!(receipt&&receipt.owner===ctxInfo()?.chatMetadata&&receipt.slot===(m.swipe_id??0));
+}
+function storySpeaker(m){
+  return !!m&&!m.is_user&&!m.is_system&&m.role!=='user'&&m.role!=='system'&&!serviceRow(m);
+}
+function selectedHistory(chat){
+  const pages=ctxInfo()?.chatMetadata?.[CHAT_KEY]?.storyEditions;
+  // Preserve floor numbers while excluding historical discussions from story-only consumers.
+  const skip=m=>m?.extra?.world_engine_non_story===true || core?.isDiscussionRecord(msgText(m),m?.extra);
+  const omitted=(m,i)=>pages?.[i]?.muted || serviceRow(m) || skip(m) ||
+    (i>0 && m && !m.is_user && chat[i-1]?.is_user && skip(chat[i-1]));
+  if(!chat.some(omitted))return chat;
+  return chat.map((m,i)=>omitted(m,i)?{is_system:true,role:'system',mes:''}:m);
+}
+
+/** 自动与手动共用的推进入口。只选择能完整执行的任务。 */
+async function executeWorldAdvance({ c, provider, track, state, chat, correct, omitDigest, floor, remaining, curPlaceName = '', onProgress = null }) {
   const s = settings();
+  chat=selectedHistory(chat);
   if (s.simRequestLimit>0) remaining=Math.min(remaining,s.simRequestLimit);
-  const worldbookDict = s.wbDictEnabled ? await getWorldbookDictionary(c) : null;
+  const snapshot=await advanceBooks(c,track,state,floor);
+  if(snapshot.skipped)return snapshot;
+  const {dict:worldbookDict,books}=snapshot;
   if(!provider.valid()) throw Error("原档已变化");
   if (s.wbDictEnabled && s.wbAutoActivateMentioned && worldbookDict) {
-    await autoActivateMentionedForChat(c, state, floor, chat);
+    await autoActivateMentionedForChat(c, state, floor, chat, snapshot);
   }
   if(!provider.valid()) throw Error("原档已变化");
   const scene = guessScenePlace(state);
@@ -553,40 +1278,82 @@ async function executeWorldAdvance({ c, provider, state, chat, floor, remaining,
   const customStoryTags = parseCustomStoryTags(s);
   const customExcludeTags = parseCustomExcludeTags(s);
   const promptOnlyRegexes = collectPromptOnlyRegexes(s);
-  const books = c.cleanBooks(await collectCurrentWorldbooks(c));
   if(!provider.valid())throw Error('聊天已改变');
-  const prefs=c.preferences(chatStore()), env=c.environment(books,chat,prefs), l=c.life(state);
+  const prefs=c.preferences({...chatStore()}), env=c.environment(books,chat,prefs), l=c.life(state);
   c.remember(state,floor);
-  c.advanceClocks(l,env,'',floor);
   const recentFloorCount = [2, 4, 6, 8].includes(Number(s.simRecentFloors)) ? Number(s.simRecentFloors) : 4;
   const maxContextChars = c.DEFAULT_SIM_SAFETY_CHARS || 36000;
+  const recheckIds=new Set(l.tasks.filter(t=>t.world===env.world).map(t=>t.id));
+  const selectionText=m=>c.selectionText(m,{customStoryTags,customExcludeTags,promptOnlyRegexes});
   const pool = c.selectCandidates(state, {
+    recheckIds, includeStandby:!!(prefs.warm||prefs.allow),
     focusPlaceId: scene, floor, limit: Math.max(12,state.actors.length), chat: chat || [],
-    worldbookDict, excludeActorIds, excludeActorNames, preferOffscreen: true, coldStartMax:0,
+    worldbookDict, excludeActorIds, excludeActorNames, preferOffscreen: true, coldStartMax:0,selectionText,
   });
 
-  if(prefs.warm||prefs.allow){
-    for(const actor of state.actors)if(actor.alive!==false&&!excludeActorIds.includes(actor.id)&&!excludeActorNames.includes(actor.name)&&!pool.some(x=>x.actor===actor))
-      pool.push({actor,score:0,reasons:[]});
+  const since=commands.planning.previousCheck(chatStore(),floor);
+  const individual=s.simDepth==='deep';
+  const capacity=individual?Math.max(2,Math.min(6,Math.trunc(s.simDeepActors)||3)):Infinity;
+  const rank=options=>commands.planning.rankTasks({...options,capacity});
+  const selection=c.choose(state,prefs,pool,chat,currentUserName(),env,floor,rank,commands.actions,since,selectionText);
+  // Keep the branch-local index out of prompts and saves. Only count entries.
+  l.audit.seedCount=selection.seeds?.length||0;
+  const {candidates:group,held,isolated}=selection.batch;
+  const needed=individual?2+Math.min(capacity,group.length)
+    :s.simDepth==='lite'?1:2;
+  const constrained=group.length>0&&remaining<needed;
+  let publicOnly=constrained&&selection.routine.length>0;
+  let candidates=constrained?selection.routine:group;
+  const ctx=c.policyContext(state,prefs,env,candidates,currentUserName(),commands.actions,chat);
+  ctx.publicOnly=publicOnly;ctx.correct=correct;ctx.background=snapshot.background;
+  ctx.triggers=selection.evidence;
+  ctx.reports=selection.reports;
+  ctx.isolated=isolated&&!publicOnly;
+  const mwPrivate=state.macroWorld?.events?.some(e=>e.isPublic===false||e.world&&e.world!==env.world);
+  ctx.scoped=!!candidates.length&&(isolated||l.tasks.length>1||ctx.triggers.length>0||env.locked||mwPrivate);
+  ctx.routine=new Map(selection.routine.map(x=>[x.actor.name,x.task.routineFactId]));
+  const deferred=[...selection.deferred];
+  if(!constrained)for(const [row,reason] of held)deferred.push({who:row.actor.name,reason});
+  for(const {who,reason} of deferred){
+    const i=l.audit.decisions.findIndex(t=>t.startsWith(who+' · '));
+    if(i>=0)l.audit.decisions[i]=who+' · '+reason;
   }
-  const candidates=c.choose(state,prefs,pool,chat,currentUserName(),env,floor);
-  const ctx=c.policyContext(state,prefs,env,candidates,currentUserName());
+  if(constrained)for(const row of selection.ready)if(!candidates.includes(row))
+    deferred.push({who:row.actor.name,reason:'当前额度不足以完成原任务'});
   const mw=c.ensureMacroWorld(state);
-  const eligible=mw.events.some(e=>e.status==='active'&&(!env.locked||e.world===env.world));
-  const crisis=!env.locked&&state.facts.slice(-8).some(x=>!x.isSecret&&/战争|政变|封城|危机|灾害/.test(x.content));
+  const eligible=mw.events.some(e=>e.status==='active'&&(e.world?e.world===env.world:!env.locked));
+  const crisis=!env.locked&&state.facts.slice(-8).some(x=>!x.isSecret&&!x.isFalse&&!x.retracted&&!x.pendingHistory&&!(x.floor>floor)&&
+    (!x.world||x.world===env.world)&&!x.requiresAbilities?.length&&/战争|政变|封城|危机|灾害/.test(x.content));
   if(prefs.parallel==='native')return {ok:true,skipped:'原卡优先，保留知情边界',callsUsed:0};
   if(s.macroEnabled!==false&&(eligible||crisis||candidates.length))mw.simRunsSinceMacro++;
   const wantsMacro=s.macroEnabled!==false && c.shouldRunMacroWorld(state,{macroEverySimRuns:s.macroEverySimRuns||2}) &&
     (eligible||!env.locked&&candidates.some(x=>x.task.goal&&/势力|局势|战争|公会|商路|危机/.test(x.task.goal))||crisis);
-  const merge=s.simDepth==='lite'&&wantsMacro&&!!candidates.length;
+  const merge=!publicOnly&&!isolated&&s.simDepth==='lite'&&wantsMacro&&!!candidates.length&&
+    mw.events.every(e=>e.isPublic===true&&(!e.world||e.world===env.world)&&!e.interventions?.length);
+  const macroProvider=wantsMacro&&!merge?{...provider,complete:provider.complete.bind(provider)}:null;
   c.wrapPolicy(provider,state,ctx,floor,merge);
   chat=chat.filter(m=>!c.parallelFloor(m));
+  if(chatStore()?.cadenceMode==='relaxed'){
+    const cfg={customStoryTags,customExcludeTags,promptOnlyRegexes,includeParallel:false,includeSnapshot:false};
+    chat=chat.map((m,i)=>{
+      if(!m||m.is_user||m.is_system||i<chat.length-recentFloorCount*2)return m;
+      const raw=msgText(m);
+      if(c.extractStoryDigest(raw,cfg))return m;
+      const text=c.relaxedStory(raw,cfg);
+      return text?{...m,mes:text}:m;
+    });
+  }
   if(!candidates.length&&!wantsMacro){
-    return {ok:true,skipped:eligible?'世界事件尚未到检查周期':'无符合接触条件且有行动需求的角色',callsUsed:0,candidates:[]};
+    const skipped=constrained?'剩余额度不足以完成整项任务，未发送':deferred[0]?.reason||
+      (eligible?'世界事件尚未到检查周期':'无符合接触条件且有行动需求的角色');
+    return {ok:true,skipped,callsUsed:0,candidates:[]};
   }
   const common = {
+    isolated:ctx.isolated,
+    material:ctx.scoped&&!publicOnly?selection.material:null,
+    publicBrief:publicOnly?commands.planning.publicBrief(candidates):'',
     provider, state, chat: chat || [], candidates, worldbookDict, floor,
-    summarySoFar: chatSummary(),
+    summarySoFar: omitDigest?'':chatSummary(),
     customPrompt: s.simCustomPrompt,
     customStoryTags,
     customExcludeTags,
@@ -599,182 +1366,363 @@ async function executeWorldAdvance({ c, provider, state, chat, floor, remaining,
   };
 
   const batch=provider.meter.run;
-  const deep=s.simDepth==='deep' && remaining>=3;
-  batch.estimate=Math.min(remaining, (deep ? 2 + Math.min(s.simDeepActors,candidates.length || s.simDeepActors) : s.simDepth==='lite'?1:3) + (wantsMacro&&!merge?1:0));
-  batch.selected=s.simDepth==='lite'?candidates.length:0;
+  batch.estimate=Math.min(remaining,(publicOnly?1:needed)+(wantsMacro&&!merge?1:0));
+  batch.selected=publicOnly||s.simDepth==='lite'?candidates.length:0;
   let res;
-  if(!candidates.length){
-    batch.estimate=1;
-    res={ok:true,events:[],summary:chatSummary(),callsUsed:0};
-  }else if (s.simDepth === 'lite') {
-    onProgress?.('精简推演中（1 次副 API）…');
-    res = await c.runSimulation(common);
-  } else if (s.simDepth === 'deep' && c.runDeepWorldPipeline) {
-    res = await c.runDeepWorldPipeline({
-      ...common,
-      budgetRemaining: remaining,
-      targetActors: s.simDeepActors,
-      eventsPerActor: s.simDeepEventsPerActor,
-      allowWarmup: false,
-      focusPlaceName: curPlaceName,
-      onProgress,
-    });
-  } else {
-    onProgress?.('标准推演中（导演 → 演绎 → 按需整理）…');
-    res = await c.runWorldPipeline({ ...common, budgetRemaining: remaining });
+  try {
+    if(!candidates.length){
+      batch.estimate=1;
+      res={ok:true,events:[],summary:chatSummary(),callsUsed:0};
+    } else if (publicOnly||s.simDepth === 'lite') {
+      onProgress?.(publicOnly?'正在处理有公开依据的独立日常…':'精简推演中（1 次副 API）…');
+      res = await c.runSimulation(common);
+    } else if (s.simDepth === 'deep' && c.runDeepWorldPipeline) {
+      res = await c.runDeepWorldPipeline({
+        ...common,
+        budgetRemaining: remaining,
+        targetActors: s.simDeepActors,
+        eventsPerActor: s.simDeepEventsPerActor,
+        allowWarmup: false,
+        focusPlaceName: curPlaceName,
+        onProgress,
+      });
+    } else {
+      onProgress?.('标准推演中（导演 → 演绎 → 按需整理）…');
+      res = await c.runWorldPipeline({ ...common, budgetRemaining: remaining });
+    }
+  }catch(error){
+    // Only a local preflight denial with zero sends can select another
+    // already eligible job. A transport failure never enters this branch.
+    if(error?.code!=='BUDGET_CAPACITY'||batch.calls||batch.reserved||batch.stopped||
+       publicOnly||s.simDepth==='lite'||!selection.routine.length||!provider.valid())throw error;
+    publicOnly=ctx.publicOnly=true;
+    ctx.isolated=false;
+    deferred.splice(selection.deferred.length);
+    candidates=selection.routine;
+    ctx.names=candidates.map(x=>x.actor.name);
+    batch.estimate=1;batch.selected=candidates.length;
+    for(const row of selection.ready)if(!candidates.includes(row))
+      deferred.push({who:row.actor.name,reason:'剩余预算不足以完成原任务'});
+    res=await c.runSimulation({...common,candidates,publicBrief:commands.planning.publicBrief(candidates)});
   }
-  if (batch.stopped) throw new Error(batch.stopped);
-  if (res.ok) {
-    for(const x of candidates){
-      if(x.actor.lastSimFloor===floor){x.task.miss=0;x.task.last=floor}
-      else x.task.miss++;
+  if (!res.ok) return res;
+  await provider.meter.close();
+  if(publicOnly)res.publicBatch=true;
+  res.deferred=[...deferred,...(res.deferred||[])];
+  res.optional=res.optional||[];
+  if(batch.stopped){res.partial=true;res.optional.push('后续请求已停止，请核对用量或剩余预算')}
+  if(ctx.macroFailed){res.partial=true;res.optional.push('宏观回复不完整')}
+  const afterBudget=Math.max(0,Number(remaining)-batch.calls);
+  const separateMacro=!res.partial && !publicOnly && wantsMacro && !merge && afterBudget>0;
+  if(wantsMacro&&!merge&&!separateMacro)res.optional.push('本轮宏观更新暂缓');
+  if (res.skipped && !separateMacro) return res;
+  if (!res.skipped) {
+    selection.settleCues(candidates,!!res.partial);
+    const done=new Set([...(res.completed||[]),...(res.idle||[]),...(res.unchanged||[])]);
+    for(const x of selection.ready){
+      if(x.atDeadline&&x.deadlineOnly&&!res.partial&&(done.has(x.actor.name)||res.checked?.includes(x.actor.name))){
+        x.task.checkedDeadline=x.task.deadlineFactId;
+        x.task.checkedAt=floor;
+      }
+      if(done.has(x.actor.name)||x.actor.lastSimFloor===floor){
+        x.task.miss=0;x.task.last=floor;
+        commands.planning.restAfter(x,res,floor);
+      }
+      else if(x.trigger&&res.checked?.includes(x.actor.name)&&!res.partial){
+        // Record only that this cue was checked. Empty output is not a decision to wait.
+        x.task.checkedAt=floor;
+      }else x.task.miss=Math.min(999,(Number(x.task.miss)||0)+1);
     }
     if(merge&&ctx.merged){
-      res.macroResult={ok:true,applied:c.applyMacroUpdates(state,ctx.merged,{floor})};
+      res.macroResult={ok:true,applied:c.applyMacroUpdates(state,ctx.merged,{floor,rulings:ctx.rulings})};
       for(const e of mw.events)if(!e.world)e.world=env.world;
       res.macroRan=true;
     }
-    const afterBudget=Math.max(0,Number(remaining)-batch.calls);
-    if(wantsMacro&&!merge&&afterBudget>0){
-      onProgress?.('宏观大世界事件引擎正在推演大局势力与天象…');
-      const turnDigest = (c.recentTurns?.(chat || [], 3, { customStoryTags, customExcludeTags, promptOnlyRegexes }) || [])
-        .map(t => t.text || '').join('\n');
-      const mr = await c.runMacroWorldAdvance({
-        state, books, chatText: turnDigest, floor, provider,
-        customPrompt: s.simCustomPrompt,
-        fateOmenEnabled: s.macroFateOmenEnabled !== false,
-      });
-      if (batch.stopped) throw new Error(batch.stopped);
-      res.macroCallsUsed = 1;
-      res.macroResult = mr;
-      if(!mr.ok)throw Error(mr.error||'宏观推进失败');
-      for(const e of mw.events)if(!e.world)e.world=env.world;
-      if(res.skipped)delete res.skipped;
-      res.callsUsed = Number(res.callsUsed ?? 0) + 1;
-    }
   }
-  l.audit.actual=batch.calls;
-  l.audit.selected=batch.selected;
+  if(separateMacro){
+    onProgress?.('正在更新世界事件…');
+    const turnDigest = c.recentTurns(chat,3,{customStoryTags,customExcludeTags,promptOnlyRegexes})
+      .map(t=>t.text||'').join('\n');
+    // Macro policy and updates must never mutate a completed actor draft if
+    // the optional second operation fails.
+    const separate=cloneGraph(state);
+    c.wrapPolicy(macroProvider,separate,{...ctx,isolated:false,scoped:false,names:[],indirect:[],triggers:[]},floor,false);
+    const start=batch.calls;
+    const mr=await c.runMacroWorldAdvance({
+      state:separate,world:env.world,locked:env.locked,visible:c.publicExcerpt(separate,floor),books,chatText:turnDigest,floor,provider:macroProvider,
+      customPrompt:s.simCustomPrompt,fateOmenEnabled:s.macroFateOmenEnabled!==false,
+    });
+    if(!provider.valid())throw Error('原档已变化');
+    if(!mr.ok){
+      if(!candidates.length||res.skipped)return {ok:false,error:'世界事件未完成'};
+      res.partial=true;
+      res.optional.push('宏观更新未完成');
+    }else{
+      if(batch.stopped){res.partial=true;res.optional.push('宏观更新用量待核对')}
+      for(const e of separate.macroWorld.events)if(!e.world)e.world=env.world;
+      Object.assign(state,separate);
+      if(res.skipped){delete res.skipped;res.summary=chatSummary();}
+      res.macroRan=true;
+      res.macroCallsUsed=batch.calls-start;
+      res.macroResult=mr;
+    }
+    res.callsUsed=batch.calls;
+  }
+  const audit=c.life(state).audit;
+  audit.actual=batch.calls;
+  audit.selected=batch.selected;
   return { ...res, candidateNames: res.cast || candidates.map(x => x.actor.name) };
 }
 
-/** 自动触发推演（不阻塞正文） */
-async function maybeRunWorldAdvance(floor, store, cycle, reason='interval') {
-  const s = settings();
-  if (!s.simEnabled || chatStore()!==store) return;
-  const state = store.state;
-  let committed=false;
-  let provider, skip='', failed=false;
-  const recordSkip = why => {
-    skip=why;
-    s.simLastSkip = { at: stamp(), floor, reason:why };
-  };
-  if (simRunning) {
-    recordSkip('已有推进任务，跳过本周期');
-    core.logger?.info('simulate',skip,{cycle,floor,reason,selected:0,estimate:0,calls:0});
-    return;
+async function loadOperations() {
+  return Promise.all([
+    import(coreUrl('./src/core/services/guarded-step.mjs')),
+    import(coreUrl('./src/core/adapters/host/operation.mjs')),
+    import(coreUrl('./src/core/application/operations.mjs')),
+    import(coreUrl('./src/core/application/advance.mjs')),
+    import(coreUrl('./src/core/application/imports.mjs')),
+    import(coreUrl('./src/core/application/fill.mjs')),
+    import(coreUrl('./src/core/adapters/host/request-store.mjs')),
+    import(coreUrl('./src/core/services/request-budget.mjs')),
+    import(coreUrl('./src/core/domain/advance-plan.mjs')),
+    import(coreUrl('./src/ui/request-budget.mjs')),
+    import(coreUrl('./src/core/adapters/compat/rewrite.mjs')),
+    import(coreUrl('./src/core/application/editions.mjs')),
+    import(coreUrl('./src/core/application/withdraw.mjs')),
+    import(coreUrl('./src/core/application/memory.mjs')),
+    import(coreUrl('./src/core/application/story-clock.mjs')),
+    import(coreUrl('./src/core/application/actions.mjs')),
+    import(coreUrl('./src/core/application/book-sources.mjs')),
+    import(coreUrl('./src/ui/book-analysis.mjs')),
+  ]);
+}
+
+async function loadBookData(value) {
+  if(!value)throw Error('没有选择世界书');
+  const ctx=ctxInfo(), embedded=value==='__embedded__';
+  const data=embedded?ctx?.characters?.[ctx.characterId]?.data?.character_book:
+    (await readNamedBook(ctx,value)).data;
+  const source=commands.sources.inspect(embedded?'embedded':'bound',value,data);
+  const {status}=source;
+  if(status==='failed'||status==='partial')throw Error('所选世界书未读全，本次未导入');
+  const view=commands.sources.inventory({embedded:embedded?data:ctx?.characters?.[ctx.characterId]?.data?.character_book,
+    bound:embedded?await readNamedBook(ctx,bookContext().bound):{name:value,data},extra:{name:''},context:reviewContext(core,ctx)});
+  return view.sources[embedded?0:1].usable;
+}
+
+function composeOperations(c,[service,host,app,advance,imports,fillApp,account,requests,planning,budgetUI,compat,editions,withdrawal,memory,time,actions,sources,bookUI]) {
+  const budget=requests.createBudgetService({
+    store:account.createRequestStore(),settings,day:todayKey,save:persistSettings,reconcile:c.reconcileUsage,
+  });
+  const trigger=(ctx,owner)=>host.chatKey(ctx)+'.'+(ctx.chat.length-1)+'.'+(owner?.cadence?.cycle||0);
+  const operations=app.createOperations({
+    step:service.runGuardedStep,
+    capture:options=>host.captureOperation({
+      context:ctxInfo, read:()=>ctxInfo()?.chatMetadata?.[CHAT_KEY],
+      previewing:()=>!!previewFixture || !currentBoot(),
+      bind:(store,initialFloor,receiving=false)=>bindAdvance({store,initialFloor,
+        receiptFloor:receiving?initialFloor:-1,watchState:false}),
+      revision:store=>(revisions.get(store)||0)-(appearance.get(store)||0),
+      writable:writableField,
+      save:(store,next,head,fields)=>saveChatState(next,undefined,{store,head,fields}),
+      emptyState:c.emptyState,
+      policy:mode=>{
+        if(!mode)return {};
+        const s=settings(),ctx=ctxInfo(),char=ctx?.characters?.[ctx.characterId];
+        return {route:s.provider,slot:s.activeSlot, daily:s.simDailyLimit,tokens:s.simTokenLimit,
+          input:s.simInputLimit,cost:s.simCostLimit,
+          request:s.simRequestLimit,mode:s.simDepth, actors:s.simDeepActors,events:s.simDeepEventsPerActor,
+          auto:mode==='automatic'?[s.simEnabled,s.cadenceEpoch,s.simEveryTurns]:null,
+          macro:[s.macroEnabled,s.macroEverySimRuns,s.macroFateOmenEnabled],
+          tags:[s.customStoryTags,s.customExcludeTags,s.simRecentFloors,s.simCustomPrompt,collectPromptOnlyRegexes(s)],
+          books:[s.wbDictEnabled,s.wbAutoActivateMentioned,s.importBook,s.wbDictCustom,char?.data?.character_book,
+            char?.data?.extensions?.world,liveBookTurn()?.id||0],player:currentUserName()};
+      },
+    },options),
+  });
+  const start=advance.createAdvances({
+    operations,clock:stamp,sceneFor:guessScenePlace,
+    providerFor:(valid,automatic,signal,traceTicket)=>buildProvider(c,true,automatic,null,valid,signal,null,traceTicket),
+    simulate:input=>correctedAdvance(input,args=>executeWorldAdvance({c,...args,
+      onProgress:message=>{if(!args.provider.automatic && args.provider.valid())display(()=>refs?.advanceProgress?.(message));}})),
+    macro:input=>correctedAdvance(input,async({state,chat,floor,provider,correct,track})=>{
+      chat=selectedHistory(chat);
+      const s=settings(),pack=await advanceBooks(c,track,state,floor);
+      if(pack.skipped)return pack;
+      const {books}=pack;
+      if(!provider.valid())throw Error('原档已变化');
+      const turns=c.recentTurns(chat,2,{ customStoryTags:parseCustomStoryTags(s),
+        customExcludeTags:parseCustomExcludeTags(s),promptOnlyRegexes:collectPromptOnlyRegexes(s) });
+      const prefs=c.preferences({...chatStore()}),env=c.environment(books,chat,prefs);
+      c.remember(state,floor);
+      c.wrapPolicy(provider,state,{...c.policyContext(state,prefs,env,[],currentUserName(),actions,chat),correct,background:pack.background},floor,false);
+      return c.runMacroWorldAdvance({state,books,world:env.world,locked:env.locked,visible:c.publicExcerpt(state,floor),chatText:turns.map(t=>t.text||'').join('\n'),
+        floor, provider,customPrompt:s.simCustomPrompt,fateOmenEnabled:s.macroFateOmenEnabled!==false});
+    }),
+  });
+  const bookValue=(obj,book)=>obj&&Object.hasOwn(obj,book)?obj[book]:undefined;
+  const fill=fillApp.createFill({
+    step:service.runGuardedStep,writer:host.dictionaryWriter,
+    read:book=>{
+      const s=settings();
+      return {cache:bookValue(s.fillCache,book),list:bookValue(s.wbDictCustom,book),head:bookValue(s.fillHeads,book)};
+    },
+    available:(book,reset)=>{
+      const s=settings();
+      return writableField(s,'fillHeads')&&[s.fillCache,s.wbDictCustom].every(obj=>reset?
+        Object.getOwnPropertyDescriptor(obj,book)?.configurable!==false:writableField(obj,book));
+    },
+    snapshot:(watch,slot,reset)=>{
+      const s=settings(); c.initSlots(s);
+      const state=chatStore()?.state;
+      const same=bindAdvance(), source=host.graphText(state);
+      const stamp=()=>{
+        const cfg=settings(),route=reset?null:cfg.apiSlots[slot]?.config;
+        const ctx=ctxInfo(),char=ctx?.characters?.[ctx.characterId];
+        return JSON.stringify([watch(),route,host.profileInputs(ctx,route),cfg.simDailyLimit,cfg.simTokenLimit,
+          cfg.simInputLimit,cfg.simCostLimit,
+          char?.data?.character_book,char?.data?.extensions?.world]);
+      };
+      const initial=stamp();
+      return {draft:source?JSON.parse(source):c.emptyState(),valid:()=>!previewFixture && currentBoot() && same() &&
+        host.graphText(state)===source && initial===stamp() && same()};
+    },
+    providerFor:(slot,valid)=>buildProvider(c,false,false,slot,valid),
+    budget:()=>{const cfg=settings();return c.budgetLeft(cfg.simDailyDate===todayKey()?cfg.simDailyCount:0,cfg.simDailyLimit)},
+    config:book=>readSelectedWorldbook(c,book,true),batchSize:c.FILL_BATCH_SIZE,
+    select:c.selectFillCandidates,apply:c.applyFillToDictionary,run:c.runFill,
+    publish:(book,next,head,reset)=>{
+      const s=settings();
+      return publishChanges([[s.wbDictCustom,book,next.list,reset],[s.fillCache,book,next.cache,reset],
+        [s,'fillHeads',{...s.fillHeads,[book]:head}]]);
+    },
+    notify:()=>{invalidateBooks();persistSettings();},
+  });
+  const pages=editions.createEditions(compat,m=>c.finalMarkup(msgText(m)),raw=>{
+    const block=c.graphMarkup(raw).match(/<ep_delta>[\s\S]*?<\/ep_delta\s*>/i);
+    return block&&c.parseDelta(block[0]);
+  });
+  return { captureVisit:host.captureVisit, bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
+}
+
+// Only non-business diagnostics can be published outside a successful commit.
+async function advanceNow(kind,floor,store,cycle,reason=kind,originTicket=null){
+  const s=settings(), c=core, automatic=kind==='automatic';
+  const chat=ctxInfo()?.chat;
+  if(!store||!chat||chatStore()!==store||previewFixture||!currentBoot())return {status:'stale'};
+  if(kind==='macro'&&store.livingPrefs?.parallel==='native')return {status:'skipped',reason:'原卡优先，未发送请求'};
+  if(automatic&&(!s.simEnabled||c.isNonStoryReply?.(msgText(chat[floor]),chat[floor]?.extra)))return {status:'skipped'};
+  if(commands.pages.waiting(store,chat)||commands.pages.local(store).fault)
+    return {status:'busy',reason:'请先确认最终稿与本稿变量，暂不推进'};
+  if(automatic)liveStep(store,cycle,'正在检查额度和行动条件',0);
+  c.initSlots(s);
+  const remaining=c.budgetLeft(s.simDailyDate===todayKey()?s.simDailyCount:0,s.simDailyLimit);
+  const lost=commands.actions.lostChoices(store.state,chat);
+  if(lost.size){
+    for(const i of lost)withdrawRevision(store,i);
+    return {status:'stale',reason:'本档的救援选择已变化，已停用旧结果。'};
   }
-  simRunning = true;
+  // Capture diagnostic ownership synchronously BEFORE awaiting commands.start
+  const advanceLog = c.logger?.forScope?.() || c.logger;
+  let traceTk = null;
+  let ownsTempOp = false;
   try {
-    const c = core;
-    if (!state || !store) {
-      recordSkip('当前聊天尚未建立图谱（没有可推演角色，可开启自动建图/随身字典激活或使用旧存档回填）');
-      return;
+    if (diagTraceSuite?.store) {
+      traceTk = kind === 'automatic' ? (originTicket || activeStoryTicket()) : null;
+      if (!traceTk) {
+        traceTk = diagTraceSuite.store.beginOperation({
+          kind: kind === 'manual' ? 'manual_advance' : (kind === 'macro' ? 'manual_action' : 'story'),
+          floorHint: Number.isSafeInteger(floor) ? floor : null,
+          isolated: kind !== 'automatic',
+          config: diagTraceSuite.host?.readSafeConfig?.(),
+        });
+        ownsTempOp = true;
+      }
     }
-    const ctx = ctxInfo();
-    const curMsg = Number.isFinite(floor) ? ctx?.chat?.[floor] : null;
-    if (curMsg && c.isNonStoryReply?.(msgText(curMsg), curMsg.extra)) {
-      c.logger?.info('simulate', '当前楼层属于场外/特殊模式，跳过后台推进', { floor });
-      recordSkip('当前楼层属于场外/特殊模式（自动跳过）');
-      return;
-    }
-    provider = buildProvider(c,true,true,null,bindAdvance({initialFloor:floor}));
-    if (!provider.isConfigured()) {
-      c.logger?.warn('simulate', '副 API 未配置，世界推进已跳过');
-      recordSkip('副 API 尚未配置完成（请到「副 API」页填写端点或选配置档并保存）');
-      return;
-    }
-    const today = todayKey();
-    if (s.simDailyDate !== today) { s.simDailyDate = today; s.simDailyCount = 0; }
-    const remaining = c.budgetLeft(s.simDailyCount, s.simDailyLimit);
-    if (remaining <= 0) {
-      recordSkip(`今日副 API 额度已达上限（${s.simDailyCount}/${s.simDailyLimit}）`);
-      return;
-    }
-
-    const scene = guessScenePlace(state);
-    const curPlaceName = state.places?.find(p => p.id === scene)?.name || '';
-    const draft=cloneGraph(state);
-    const r = await executeWorldAdvance({
-      c, provider, state:draft, chat: ctx?.chat || [], floor, remaining, curPlaceName,
-    });
-    if (!provider.valid() || store!==chatStore() || store.state!==state) return;
-    if (r.skipped) {
-      c.logger?.info('simulate', r.skipped);
-      recordSkip(r.skipped);
-      return;
-    }
-    s.simLastSkip = null;
-
-    const callsUsed = provider.meter.run.calls;
-    if (!r.ok) {
-      failed=true;
-      s.simLastResult = { at: stamp(), ok: false, error: r.error, callsUsed };
-      persistSettings();
-      c.logger?.warn('simulate', '推演解析失败', { error: r.error, callsUsed });
-      try { refs?.paintStatus?.(); refs?.paintProvider?.(); refs?.paintSim?.(); } catch { /* ignore */ }
-      return;
-    }
-    Object.assign(state,draft);
-    store.simLastTurn = floor;
-    store.simLastScene = scene || '';
-    setChatSummary(r.summary);
-    saveChatState(state, chatLastGraph());
-    committed=true;
-    const usedDepth = r.downgradedFrom ? 'standard' : (r.depth || s.simDepth);
-    s.simLastResult = {
-      at: stamp(), ok: true, depth: usedDepth,
-      downgradeReason: r.downgradeReason || '',
-      warmupAdded: r.warmupAdded || [],
-      callsUsed,
-      events: (r.events || []).length, dropped: (r.dropped || []).length,
-      moves: (r.moves || []).length, spreads: (r.spreads || []).length,
-      interactions: (r.interactions || []).length,
-      entryCuesAdded: Number(r.entryCuesAdded) || 0,
-      macroRan: Boolean(r.macroCallsUsed),
-      arcsCreated: r.arcsChanged?.created || 0, arcsUpdated: r.arcsChanged?.updated || 0,
-      compacted: !!r.compacted,
-      summary: r.summary, elapsedMs: r.elapsedMs, model: r.model,
-      applied: r.applied, candidates: r.candidateNames || [],
-      reasons: reason, cycle,
-    };
-    persistSettings();
-    c.logger?.info('simulate', '世界推进完成', {
-      depth: usedDepth, callsUsed, events: (r.events || []).length,
-      moves: (r.moves || []).length, spreads: (r.spreads || []).length,
-      downgraded: r.downgradeReason || undefined,
-      summary: r.summary?.slice(0, 40), model: r.model,
-    });
-    try { refs?.paintStatus?.(); refs?.paintProvider?.(); refs?.paintSim?.(); refs?.paintArcs?.(); refs?.paintMacro?.(); refs?.paintBrowser?.(); } catch { /* ignore */ }
-  } catch (e) {
-    if (provider && !provider.valid()) return;
-    failed=true;
-    const error = provider?.meter.run.stopped || '自动推进失败，已停止，下一周期再检查';
-    s.simLastResult = {at:stamp(),ok:false,error,callsUsed:provider?.meter.run.calls||0};
-    core.logger?.error('simulate',error,{cycle,floor});
-  } finally {
-    simRunning=false;
-    const run=provider?.meter.run;
-    const detail={reason,cycle,floor,selected:run?.selected||0,estimate:run?.estimate||0,calls:run?.calls||0,skip,failed};
-    if (chatStore()===store && (committed || !provider || provider.valid())) {
-      store.lastCycle=detail;
-      if (!skip) store.lastSimReport=s.simLastResult;
-      if(store.state===state) saveChatState(state,store.lastGraph);
-    }
-    core.logger?.info('simulate','自动周期结束',detail);
-    persistSettings();
-    try { refs?.paintSim?.(); refs?.paintProvider?.(); } catch {}
+  } catch { /* diagnostic only */ }
+  const result=await commands.start({kind,floor,chat,depth:s.simDepth,cycle,remaining,reason,owner:store,traceTicket:traceTk});
+  if(result.status==='stale'||(result.same&&!result.same())||chatStore()!==store){
+    try {
+      if (traceTk && ownsTempOp) diagTraceSuite?.store?.finishStoryPhase(traceTk, { outcome: 'stale', reason: 'chat_switched' });
+    } catch { /* diagnostic only */ }
+    return {status:'stale'};
   }
+  const {status,audit,info}=result;
+  if(status==='busy'){
+    try {
+      if (traceTk && ownsTempOp) diagTraceSuite?.store?.finishStoryPhase(traceTk, { outcome: 'skipped', reason: 'none' });
+    } catch { /* diagnostic only */ }
+    return result;
+  }
+  if(status==='failed'||status==='cancelled'||status==='skipped'&&/额度|预算|用完|未配置/.test(result.reason||''))
+    commands.actions.interrupt(store.state,floor,publishChanges);
+  if(status==='rejected')result.reason ||= '无法确认写入，已保留原档';
+  if(kind!=='macro'){
+    if(status==='accepted'){
+      s.simLastResult=info;
+      if(!info?.partial)publishChanges([[store,'revisionImpact',null,true]]);
+      s.simLastSkip=null;
+    }else if(status==='skipped'){
+      s.simLastSkip={at:stamp(),floor,kind,reason:result.reason,callsUsed:audit.calls,diagnosis:audit.diagnosis};
+      s.simLastResult=null;
+      publishChanges([...(automatic?[[store,'lastCycle',audit]]:[]),[store,'lastSimReport',null]]);
+    }else{
+      const report={at:stamp(),floor,ok:false,diagnosis:audit.diagnosis,error:result.reason||'未写入推演结果',callsUsed:audit.calls,cycle,reasons:reason};
+      s.simLastResult=report;
+      s.simLastSkip=null;
+      // Never mask a failed commit by doing a second write in finally.
+      if(status==='failed')publishChanges([[store,'lastSimReport',report],...(automatic?[[store,'lastCycle',audit]]:[])]);
+    }
+  }
+  display(()=>{
+    if(status==='failed'||status==='rejected'||info?.partial)
+      advanceLog?.warn('simulate',(status==='rejected'?'未能保存':info?.partial?'部分完成':'推进失败')+
+        ' · '+(audit.diagnosis||result.reason||'未能完成本步'),audit);
+    else advanceLog?.info('simulate',kind+' · '+status,audit);
+  });
+  try {
+    const col = diagTraceSuite?.collector;
+    if (col && traceTk) {
+      col.recordAdvanceAndBudget(traceTk, {
+        status: info?.partial ? 'partial' : status,
+        reason: result.reason,
+        callsUsed: Number.isSafeInteger(audit?.calls) ? audit.calls : null,
+        eventsCount: Number.isSafeInteger(info?.events) ? info.events : null,
+        partial: Boolean(info?.partial),
+      });
+      if (ownsTempOp) {
+        diagTraceSuite.store.finishStoryPhase(traceTk, {
+          outcome: status === 'accepted' ? (info?.partial ? 'partial' : 'completed') : (status === 'skipped' ? 'skipped' : 'failed'),
+        });
+      }
+    }
+  } catch { /* diagnostic only */ }
+  persistSettings();
+  return result;
+}
+function liveCycle(store){
+  if(!store)return '';
+  const run=commands.pages.local(store).live;
+  return run?'当前自动检查 #'+run.floor+' · 周期 '+run.cycle+' · '+run.step+' · 实发 '+run.calls+' 次':'';
+}
+function liveStep(store,cycle,step,calls){
+  const data=commands.pages.local(store);
+  if(!data.live||data.live.cycle!==cycle||chatStore()!==store)return;
+  if(!step)delete data.live;
+  else Object.assign(data.live,{step,...(calls==null?{}:{calls})});
+  display(()=>refs?.paintSim?.());
+}
+async function maybeRunWorldAdvance(floor, store, cycle, reason='interval', originTicket=null) {
+  const autoLog = core?.logger?.forScope?.() || core?.logger;
+  try {
+    const r=await advanceNow('automatic',floor,store,cycle,reason,originTicket);
+    if(chatStore()!==store)return;
+    if (r.status==='stale') {liveStep(store,cycle,'本次已失效，未写入');return;}
+    liveStep(store,cycle,r.status==='busy'?r.reason:r.status==='cancelled'?'已取消':r.audit?'':'已跳过');
+    for(const key of ['paintStatus','paintProvider','paintSim','paintArcs','paintMacro','paintLog','paintBrowser']){
+      display(()=>refs?.[key]?.());
+    }
+  } catch { liveStep(store,cycle,'已中断，不重发');display(()=>autoLog?.warn('simulate','自动推进中断，不重发')); }
 }
 
 function currentSpeakerName() {
@@ -807,7 +1755,7 @@ function currentBridgeContext(coreMod) {
   if (!c?.detectHaroEnvironment || !c?.resolveBridgePolicy) {
     return {
       env: { installed: false, enabled: false, hasInterceptor: false, hasBackup: false, backupStats: { npcs: 0, events: 0, facts: 0, edges: 0 }, summaryApi: null },
-      policy: { mode: s.bridgeMode || 'auto', coopActive: false, yieldDeltaRule: false, parseHaroDelta: false, yieldFloorMask: false, skipHaroPrompts: true },
+      policy: { mode: s.bridgeMode || 'auto', coopActive: false, yieldDeltaRule: false, parseHaroDelta: false, yieldFloorMask: false, skipHaroPrompts: false },
     };
   }
   const env = c.detectHaroEnvironment({
@@ -827,8 +1775,8 @@ function ensureDeltaRegex(options = {}) {
   try {
     const es = extensionSettings();
     if (!Array.isArray(es.regex)) es.regex = [];
-    const deltaPattern = core?.DELTA_HIDE_REGEX || '/\\s*<ep_delta\\b[^<>]*>(?:(?!<ep_delta\\b)[\\s\\S])*?<\\/ep_delta\\s*>/gi';
-    const haroPattern = core?.HARO_HIDE_REGEX || '/\\s*(?:<ta_graph_delta\\b[^<>]*>(?:(?!<ta_graph_delta\\b)[\\s\\S])*?<\\/ta_graph_delta\\s*>|<graph_op\\b[^<>]*>(?:(?!<graph_op\\b)[\\s\\S])*?<\\/graph_op\\s*>)/gi';
+    if(!core?.DELTA_HIDE_REGEX||!core?.HARO_HIDE_REGEX)return out;
+    const deltaPattern=core.DELTA_HIDE_REGEX,haroPattern=core.HARO_HIDE_REGEX;
 
     // 1. 我方 <ep_delta> 隐藏正则（含旧版升级）
     const dEntry = es.regex.find(r => r?.id === DELTA_REGEX_ID);
@@ -862,11 +1810,7 @@ function ensureDeltaRegex(options = {}) {
       out.delta = dEntry.disabled ? 'disabled' : 'ok';
     }
 
-    // 2. 原版 <ta_graph_delta>/<graph_op> 隐藏正则：若原版哈罗已有启用正则则主动避让，否则自动兜底
-    const otherHaroRegexActive = es.regex.some(r =>
-      r && r.id !== HARO_REGEX_ID && !r.disabled
-      && typeof r.findRegex === 'string' && r.findRegex.includes('ta_graph_delta'),
-    );
+    const otherHaroRegexActive=core.haroDisplayCovered(es.regex);
     const hEntry = es.regex.find(r => r?.id === HARO_REGEX_ID);
     if (otherHaroRegexActive) {
       if (hEntry && !hEntry.disabled) {
@@ -929,6 +1873,7 @@ function injectDeltaRule(chat) {
   }
   if (idx >= 0) chat.splice(idx, 0, rule);
   else chat.push(rule);
+  return rule.mes;
 }
 
 /** 把历史里的建图块从发送副本清掉（支持 <ep_delta> 及桥接状态下的 <ta_graph_delta>/<graph_op>） */
@@ -957,7 +1902,31 @@ function cleanHistoryDelta(chat, cleanHaro = false) {
 /* ───────── 拦截器（阶段一：楼层改写与规则注入；阶段二：最终提示词逐句遮罩）───────── */
 
 let pendingGenReport = null;
-let lastTurnWasNonStory = false;
+// Native chat history loses the system flag during host conversion. Match only
+// the exact blocks issued for this chat, never a user-supplied label or old state.
+const nativeInsertions = new WeakMap();
+let promptRun = null;
+function catgodChat(c, frame) {
+  try {
+    const ctx = ctxInfo();
+    return c.catgod.isChat(ctx?.chatCompletionSettings, globalThis.CatGodOracle,
+      ctx?.chatMetadata?.catgod_oracle?.oracleState, frame,
+      () => JSON.parse(globalThis.localStorage?.getItem('CatGod_Oracle_State') || 'null'));
+  } catch { return false; }
+}
+// A decision belongs to one generation and one live input. Do not carry it
+// across a cancel, a chat switch, an edited input or a later ordinary turn.
+let offstageTurn = null;
+function rememberOffstage() {
+  const ctx=ctxInfo(), input=ctx?.chat?.at(-1);
+  offstageTurn={run:promptRun,matches:commands.captureVisit(ctx),owner:ctx?.chatMetadata,chatId:ctx?.chatId,epoch:simulationEpoch,
+    input,text:msgText(input),slot:input?.swipe_id};
+}
+function matchesOffstage(input) {
+  const t=offstageTurn,ctx=ctxInfo();
+  return !!t && t.matches(ctx) && t.run===promptRun && t.epoch===simulationEpoch && t.owner===ctx?.chatMetadata &&
+    t.chatId===ctx?.chatId && input===t.input && input?.swipe_id===t.slot && msgText(input)===t.text;
+}
 
 function lastUserTextFromList(list) {
   if (!Array.isArray(list)) return '';
@@ -966,6 +1935,22 @@ function lastUserTextFromList(list) {
     if (m && (m.is_user || m.role === 'user')) return msgText(m);
   }
   return '';
+}
+
+// Read only the current live turn. Never borrow an earlier address from history.
+function frontPerspective(c,s,state){
+  const ctx=ctxInfo(), m=ctx?.chat?.at(-1);
+  const live=ctx?.groupId==null && (m?.is_user || m?.role==='user') && !m.is_system &&
+    !m.extra?.is_hidden && commands.compat.selected(m);
+  const base=c.resolvePerspective(state,{
+    manualSpeaker:s.manualSpeaker, charName:currentSpeakerName(), userName:currentUserName(), throughFloor:ctx?.chat?.length-1,
+    mode:s.perspectiveMode, includeUserInPresent:s.includeUserInPresent===true,
+    turn:live ? msgText(m) : '',
+  });
+  if(!live||!s.interceptorEnabled||s.perspectiveMode==='strict'||ctx?.groupId!=null||
+     commands.pages.unsettled?.(ctx?.chatMetadata?.[CHAT_KEY],ctx?.chat)||
+     commands.compat.temporary(m)||matchesOffstage(m)||s.oocMode!=='off')return base;
+  return commands.memory.requestedView(state,base,msgText(m),currentUserName(),ctx.chat.length-1);
 }
 
 // Host variants can hand us the live array or a shallow copy.
@@ -979,8 +1964,11 @@ function isolatePrompt(list) {
 async function weGenerateInterceptor(chat, contextSize, abort, type) {
   if (!isolatePrompt(chat)) return;
   const s = settings();
-  if (!s.interceptorEnabled && !s.autoGraph && !s.worldFeedInject && !s.sceneEchoInject) return;
+  // Even with every prompt feature off, simulation still consumes replies.
+  const monitorOnly = !s.interceptorEnabled && !s.autoGraph && !s.worldFeedInject && !s.sceneEchoInject;
+  if (monitorOnly && !s.simEnabled) return;
 
+  const owner = ctxInfo()?.chatMetadata, epoch = simulationEpoch, run=promptRun;
   const baseReport = {
     at: stamp(),
     type: String(type || ''),
@@ -995,11 +1983,13 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
 
   try {
     const c = await loadCore();
+    if (run!==promptRun || (run && !run.matches(ctxInfo())) || epoch !== simulationEpoch || owner !== ctxInfo()?.chatMetadata) return;
 
     // 0. 辅助工具请求（quiet / 数据库纪要总结 / 填表）100% 透明放行
     const auxCheck = c.isAuxiliaryToolRequest?.({ type, messages: chat });
-    if (auxCheck?.isAux) {
+    if (auxCheck?.isAux || c.catgod.isAuxiliary(chat)) {
       c.logger?.debug('interceptor', '辅助/静默请求已透明放行', { reason: auxCheck.reason });
+      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: 'tool', reason: 'aux_request', skipped: true });
       return;
     }
 
@@ -1012,11 +2002,13 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
       userInput: lastUserTextFromList(chat),
       manualOoc: s.oocMode,
     });
-    if (modeCheck?.isNonStory) {
-      lastTurnWasNonStory = true;
-      s.lastReport.skipped = `已休眠（${modeCheck.reason}）`;
+    if (modeCheck?.isNonStory || catgodChat(c)) {
+      rememberOffstage();
+      const wasManualOoc = s.oocMode !== 'off';
+      s.lastReport.skipped = `已休眠（${modeCheck?.reason || '小猫场外聊天'}）`;
       s.lastReport.graphRule = false;
       pendingGenReport.skipped = s.lastReport.skipped;
+      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: wasManualOoc ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
       if (s.oocMode === 'once') {
         s.oocMode = 'off';
         persistSettings();
@@ -1025,7 +2017,9 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
       paintReport();
       return;
     }
-    lastTurnWasNonStory = false;
+    diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: 'story', reason: 'none', skipped: false });
+    offstageTurn = null;
+    if (monitorOnly) return;
 
     const { policy } = currentBridgeContext(c);
 
@@ -1035,31 +2029,27 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
     }
 
     const curState = activeState();
-    const perspective = curState
-      ? c.resolvePerspective(curState, {
-          manualSpeaker: s.manualSpeaker,
-          charName: currentSpeakerName(),
-          userName: currentUserName(),
-          mode: s.perspectiveMode,
-          includeUserInPresent: s.includeUserInPresent === true,
-        })
-      : null;
+    const perspective = curState && frontPerspective(c,s,curState);
 
     // 2. 在插入任何新系统消息之前，先按原楼层索引完成近楼不在场改写与既有系统块遮罩
     if (s.interceptorEnabled) {
       if (!curState) {
         s.lastReport.skipped = '未载入图谱（本聊天还没有图谱，也没有测试场景）';
+        diagTraceSuite?.collector?.recordSkipCheck(run?.traceTicket, { stageKind: 'mask', reason: 'no_graph', perspectiveKind: 'none', audience: 0 });
       } else if (!perspective?.actorIds?.length) {
         s.lastReport.skipped = perspective?.skipped || '未识别出可用视角';
         s.lastReport.perspective = perspective?.kind || 'none';
         pendingGenReport.skipped = s.lastReport.skipped;
+        diagTraceSuite?.collector?.recordSkipCheck(run?.traceTicket, { stageKind: 'mask', reason: 'perspective_unresolved', perspectiveKind: perspective?.kind || 'none', audience: 0 });
       } else {
         const tagPatterns = s.tagPatterns.split(/[,\n]/).map(x => x.trim()).filter(Boolean);
         const plan = c.planMask(curState, chat, perspective.actorIds, {
+          throughFloor:ctxInfo()?.chat?.length-1,
           apply: s.apply === true,
           onlySystem: s.onlySystem === true,
           tagPatterns,
           maskTaggedOnly: s.maskTaggedOnly === true,
+          correct: correctionsFor(curState,perspective.actorIds)?.revise, memorySources: currentMemorySources(c), liveInput: lastUserTextFromList(ctxInfo()?.chat),
           maskAbsentFloors: s.maskAbsentFloors === true && !policy.yieldFloorMask,
           skipHaroPrompts: policy.skipHaroPrompts,
           speakerName: perspective.label,
@@ -1082,18 +2072,50 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
           haroCoop: policy.coopActive,
         };
         pendingGenReport = { ...s.lastReport, blocks: [...plan.blocks] };
+        const memStop = (plan.unresolvedPrivate && s.apply === true && !previewFixture && typeof abort === 'function') ? 'aborted' : null;
+        diagTraceSuite?.collector?.recordSourceAndPerspective(run?.traceTicket, {
+          blocks: plan.blocks.length,
+          perspectiveKind: perspective.kind,
+          audience: perspective.actorIds.length,
+          stale: plan.blocks.some(b => b.reason === 'memory:stale'),
+          duplicate: plan.blocks.some(b => b.reason === 'memory:overlap'),
+        });
+        diagTraceSuite?.collector?.recordMaskCheck(run?.traceTicket, {
+          stageKind: 'mask',
+          plan,
+          apply: s.apply === true,
+          memoryStop: memStop,
+          perspectiveKind: perspective.kind,
+          audience: perspective.actorIds.length,
+        });
+        if(memStop){
+          abort(true);
+          s.lastReport.memoryStop='aborted';
+          s.lastReport.graphRule=false;
+          globalThis.toastr?.warning?.(memoryStopNotice.aborted);
+          paintReport();
+          return;
+        }
       }
     }
 
     // 3. 最后再注入【在场动态回响】【世界动态】与【本回合建图】（协作让渡时不再重复塞 <ep_delta>）
+    const issued = [];
     try{
       const blocks=worldBlocks(c,s,curState,perspective);
-      if(blocks.echo)c.injectSceneEcho(chat,blocks.echo);
-      if(blocks.feed)c.injectWorldFeed(chat,blocks.feed);
+      if(blocks.echo && c.injectSceneEcho(chat,blocks.echo))
+        issued.push({name:c.SCENE_ECHO_ID, body:blocks.echo.trim()});
+      if(blocks.feed && c.injectWorldFeed(chat,blocks.feed))
+        issued.push({name:c.WORLDFEED_ID, body:c.buildWorldFeed(blocks.feed)});
     }catch(e){c.logger?.warn('simulate','注入失败',{name:e.name})}
 
     if (s.autoGraph && !policy.yieldDeltaRule) {
-      injectDeltaRule(chat);
+      const body = injectDeltaRule(chat);
+      if (body) issued.push({name:c.DELTA_RULE_ID, body, rule:true});
+    }
+    if (owner){
+      const input=ctxInfo().chat?.at(-1);
+      nativeInsertions.set(owner,{epoch,issued,run,state:curState,input,text:msgText(input)});
     }
 
     paintReport();
@@ -1104,27 +2126,341 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
 }
 if (!WE_ALREADY_LOADED) globalThis[INTERCEPTOR_KEY] = weGenerateInterceptor;
 
-/** 脚本版：在最终消息数组里、最后一条用户消息之前插入系统块（按标记去重；不带 name，兼容严格校验的 API） */
+const memoryStopNotice={
+  aborted:'同一段私密记忆的位置有冲突，已取消本次生成。请检查重复注入后再手动生成。',
+  requested:'私密记忆的位置有冲突，已请求酒馆停止。无法确认流式请求是否已发出，请检查重复注入。',
+  unconfirmed:'私密记忆的位置有冲突，未能确认请求停止。请检查重复注入。',
+};
+
+function currentMemorySources(c) {
+  const values=c.knotSources(globalThis.qqj_v3_public_bridge_v1,ctxInfo()?.chatId);
+  // Acquire again at the last hook. Unknown providers and writing rules
+  // are not assumed to be memory. No source text is stored in settings.
+  try{
+    const prompts=ctxInfo()?.extensionPrompts;
+    for (const [key,entry] of prompts instanceof Map ? prompts : Object.entries(prompts||{})) {
+      if (!/^(?:memory|summary|recall|chat_memory|history_summary|private_memory)$/i.test(key)) continue;
+      if(entry?.enabled===false || entry?.disabled)continue;
+      const value=entry?.value;
+      if(typeof value==='string' && value.trim()) values.push(value);
+    }
+  } catch { /* optional host interface */ }
+  return values;
+}
+
+function requestMemoryStop(ctx){
+  let requested=false;
+  try{requested=ctx.stopGeneration?.()===true}catch{ /* unavailable */ }
+  const status=requested?'requested':'unconfirmed';
+  globalThis.toastr?.warning?.(memoryStopNotice[status]);
+  return status;
+}
+
+// Keep one installed callback at the end of the settings event. The host
+// snapshots listeners on emit, so order must be set before that event starts.
+function armDelivery(c,run,state,perspective,messages,tables,policy) {
+  const ctx=ctxInfo(), es=ctx?.eventSource;
+  if(!es || !run || !Array.isArray(ctx?.chat) || !currentBoot())return;
+  const event=ctx.eventTypes?.CHAT_COMPLETION_SETTINGS_READY||'chat_completion_settings_ready';
+  const input=ctx.chat.at(-1);
+  run.delivery={
+    state, tables, input, length:ctx.chat.length, text:msgText(input), swipe:input?.swipe_id,
+    delegated:!!policy.skipHaroPrompts, yielded:!!policy.yieldFloorMask,
+    ids:perspective.actorIds.slice(), watch:commands.memory.watchPrompt(messages),
+  };
+  // ST makeLast moves a listener, while some compatible emitters append.
+  // Detach only our own listener so both keep a single callback.
+  if(es.makeLast && es.removeListener){
+    es.removeListener(event,stopBeforeSend);
+    es.makeLast(event,stopBeforeSend);
+  }
+}
+
+function checkAdditional(data,run,ctx,encoding=false) {
+  const pending=run?.delivery;
+  if(!pending || run!==promptRun || !currentBoot() || previewFixture || run.stopping || data?.dryRun ||
+     !run.matches(ctx) || run.epoch!==simulationEpoch || run.chatId!==ctx?.chatId ||
+     !Array.isArray(ctx.chat) || !Array.isArray(data?.messages) || ctx.chat===data.messages ||
+     ctx.chat.length!==pending.length || ctx.chat.at(-1)!==pending.input ||
+     msgText(pending.input)!==pending.text || pending.input?.swipe_id!==pending.swipe ||
+     pending.state!==ctx.chatMetadata?.[CHAT_KEY]?.state)return;
+  const messages=data.messages, changed=pending.watch(messages,encoding);
+  if(!changed)return;
+  const s=settings(), c=core;
+  if(!s.interceptorEnabled || !c || matchesOffstage(pending.input) ||
+     c.isAuxiliaryToolRequest?.({type:data.type||run.type,eventData:data,messages})?.isAux ||
+     (data.type&&c.isAuxiliaryToolRequest?.({type:run.type})?.isAux) ||
+     c.detectNonStoryMode?.({ctx,userInput:lastUserTextFromList(messages),manualOoc:s.oocMode})?.isNonStory)return;
+  const current=frontPerspective(c,s,pending.state);
+  if(!current.actorIds.length || current.actorIds.length!==pending.ids.length ||
+     current.actorIds.some(id=>!pending.ids.includes(id)))return;
+  const policy=currentBridgeContext(c).policy;
+  if(!encoding&&s.apply===true)commands.memory.onEncode(data,list=>{
+    if(promptRun!==run||run.delivery!==pending||run.stopping||list===ctx?.chat)return list;
+    const outgoing=list.slice();
+    checkAdditional({...data,messages:outgoing},run,ctxInfo(),true);
+    return outgoing;
+  });
+  const delegated=policy.coopActive&&s.apply===true;
+  if((pending.delegated&&!policy.skipHaroPrompts)||(pending.yielded&&!policy.yieldFloorMask)){
+    for(const [i,m] of messages.entries()){
+      if((m?.role==='system'||m?.role==='developer'||m?.role==='assistant')&&!changed.includes(i))changed.push(i);
+    }
+  }
+  if(!changed.length&&(!delegated||pending.checked))return;
+  const context={throughFloor:pending.length-1,shots:current.shots,liveInput:lastUserTextFromList(ctx.chat),
+    memorySources:currentMemorySources(c),tableSources:pending.tables?.(),
+    history:s.maskAbsentFloors===false?null:ctx.chat.map(m=>m&&!m.extra?.is_hidden&&commands.compat.selected(m)?m:null),
+    correct:correctionsFor(pending.state,pending.ids)?.revise,
+  };
+  const plan=changed.length?commands.memory.screenAdditional(c,pending.state,pending.ids,messages,changed,s,policy,context)
+    :{blocks:[],changed:false,applied:false,candidateCount:0,residual:[]};
+  if(delegated)c.checkDelegated(pending.state,pending.ids,messages,policy,context,pending.checked?changed:messages.keys(),plan);
+  if(!encoding){
+    pending.watch=commands.memory.watchPrompt(messages);
+    pending.checked=true;
+    pending.delegated=!!policy.skipHaroPrompts;
+    pending.yielded=!!policy.yieldFloorMask;
+  }
+  if(!plan.blocks.length&&!plan.unresolvedPrivate)return;
+  if(plan.unresolvedPrivate && s.apply===true){
+    if(encoding){
+      plan.memoryStop=requestMemoryStop(ctx);
+      throw new Error('世界引擎：新增记忆仍含无法分开的受限原文，已停止本次正文发送。');
+    }
+    run.stopping=true;
+    run.pendingStop=new WeakMap(plan.residual.map(i=>[messages[i],messages[i].content]));
+    plan.memoryStop='unconfirmed';
+  }
+  // JSON serializers can inspect the same request repeatedly. Protect each
+  // serialization, but account for a given set of changes only once.
+  if(encoding){
+    const key=plan.blocks.map(b=>[b.index,b.reason,!!b.changed].join('/')).join('|');
+    if(pending.lastCheck===key)return;
+    pending.lastCheck=key;
+  }
+  if(s.lastReport){
+    s.lastReport={...s.lastReport,changed:!!s.lastReport.changed||plan.changed,
+      applied:!!s.lastReport.applied||plan.applied,
+      candidateCount:(s.lastReport.candidateCount||0)+plan.candidateCount,
+      blocks:[...(s.lastReport.blocks||[]),...plan.blocks.map(b=>({...b,stage:'settings-ready'}))],
+      memoryStop:plan.memoryStop||s.lastReport.memoryStop};
+    display(()=>paintReport());
+  }
+  diagTraceSuite?.collector?.recordMaskCheck(run.traceTicket,{
+    stageKind:'final_check',plan,apply:s.apply===true,memoryStop:plan.memoryStop||null,
+    perspectiveKind:current.kind,audience:pending.ids.length,scriptSingleStage:SCRIPT_MODE,
+  });
+}
+
+// In ST 1.19 the stream has its own controller, created after PROMPT_READY.
+// A service request or another chat must never consume this cancellation.
+function stopBeforeSend(data){
+  const run=promptRun,ctx=ctxInfo();
+  try{checkAdditional(data,run,ctx)}catch{
+    if(run?.delivery)display(()=>core?.logger?.warn('interceptor','未完成追加记忆检查，请核对本轮发送情况'));
+  }
+  if(!run?.pendingStop || !Array.isArray(data?.messages) || !run.matches(ctx) ||
+     run.epoch!==simulationEpoch || run.chatId!==ctx?.chatId || !settings().apply)return;
+  if(!data.messages.some(m=>run.pendingStop.has(m) && run.pendingStop.get(m)===m.content))return;
+  delete run.pendingStop;
+  const report=settings().lastReport;
+  const status=requestMemoryStop(ctx);
+  if(report?.memoryStop){report.memoryStop=status;paintReport()}
+  diagTraceSuite?.collector?.recordMaskCheck(run?.traceTicket, {
+    stageKind: 'final_check',
+    plan: { candidateCount: report?.candidateCount ?? 0, blocks: report?.blocks || [], changed: !!report?.changed, applied: !!report?.applied },
+    apply: settings().apply === true,
+    memoryStop: status,
+    perspectiveKind: report?.perspective || 'unknown',
+    audience: report?.actorId ? String(report.actorId).split(',').filter(Boolean).length : null,
+  });
+}
+
+const requestedShotEvidence=new WeakMap();
+function finalMemory(c,s,state,perspective,messages,policy,run) {
+  const ctx=ctxInfo(), liveInput=lastUserTextFromList(ctx?.chat);
+  const current=run && run===promptRun && run.matches(ctx) &&
+    run.epoch===simulationEpoch && run.chatId===ctx.chatId;
+  const shotStory=current && s.apply && perspective.shots?.length>1 && !policy.coopActive && run.type==='normal'
+    ? commands.memory.shotEvidence(c,messages,selectedHistory(ctx.chat),commands.compat)
+    : '';
+  const tableSources=current?run.tables?.():undefined;
+  const history=current && s.maskAbsentFloors!==false && !policy.yieldFloorMask && Array.isArray(ctx?.chat)
+    ? ctx.chat.map(m=>m && !m.extra?.is_hidden && commands.compat.selected(m)?m:null) : undefined;
+  const plan=commands.memory.screen(c,state,perspective.actorIds,messages,s,policy,{
+    liveInput,history,tableSources,throughFloor:ctx?.chat?.length-1,memorySources:currentMemorySources(c),correct:current?correctionsFor(state,perspective.actorIds)?.revise:null
+  });
+  const store=ctx?.chatMetadata?.[CHAT_KEY];
+  if(current) {
+    const tables=run.tables;
+    delete run.tables;
+    if(!plan.unresolvedPrivate && !previewFixture && store?.state===state && !run.stopping)
+      armDelivery(c,run,state,perspective,messages,tables,policy);
+  }
+  if(plan.unresolvedPrivate){
+    if(current && !run.stopping && s.apply===true && !previewFixture && store?.state===state){
+      run.stopping=true;
+      if(ctx.eventTypes?.CHAT_COMPLETION_SETTINGS_READY){
+        run.pendingStop=new WeakMap(plan.residual.map(i=>[messages[i],messages[i].content]));
+        plan.memoryStop='unconfirmed';
+      }else plan.memoryStop=requestMemoryStop(ctx);
+    }
+    return plan;
+  }
+  if(current && !perspective.provisional && !run.stopping && (!run.used || run.used.has(messages)) && tableSources!==null && run.type==='normal' &&
+     !previewFixture && store?.state===state && !commands.pages.waiting(store,ctx.chat) &&
+     !commands.pages.local(store).fault && !policy.coopActive && ctx.groupId==null){
+    run.used ||= new WeakSet([messages]);
+    plan.mayRemind=true;
+    if(shotStory)requestedShotEvidence.set(plan,shotStory);
+  }
+  return plan;
+}
+
+const issuedReminders=new WeakMap();
+const feedbackUsage=new WeakMap();
+// Use only the remaining scene budget. Never replace existing echoes or add a
+// second copy when the host already supplied the material.
+// Issuing a prompt is not delivery. Keep only the records actually shown in
+// this generation, outside the graph. Host previews and auxiliary calls cannot
+// create receipts. The accepted story must establish the outcome separately.
+function finalFeedback(messages,run){
+  const stage=run?.feedback,ctx=ctxInfo();
+  if(!stage||run!==promptRun||run.type!=='normal'||run.stopping||previewFixture||
+     !run.matches(ctx)||run.epoch!==simulationEpoch||run.chatId!==ctx.chatId||
+     stage.input!==ctx.chat.at(-1)||stage.text!==msgText(stage.input)||!settings().sceneEchoInject)return;
+  const sent=messages.filter(m=>m?.role==='system'&&typeof m.content==='string').map(m=>m.content);
+  const rows=stage.echo&&sent.includes(stage.echo.trim())?stage.rows:[];
+  feedbackUsage.set(run.owner,sent.filter(t=>t===stage.echo||t===stage.feed||t===stage.offer?.body).reduce((n,t)=>n+t.length,0));
+  const asked=stage.offer&&sent.includes(stage.offer.body)?stage.offer.row:null;
+  if(rows.length||asked)run.receipt={rows,asked,next:ctx.chat.length,input:stage.input,text:stage.text};
+}
+function confirmFeedback(receipt,state,chat,idx,text,actions){
+  if(!receipt||!text||idx!==receipt.next||receipt.input!==chat[idx-1]||receipt.text!==msgText(chat[idx-1]))return;
+  for(const sig of state.living.signals){
+    const match=x=>x&&x.floor===sig.floor&&x.world===sig.world&&x.source===sig.source&&
+      x.channel===sig.channel&&x.where===sig.where&&x.text===sig.text&&x.basisFactId===sig.basisFactId&&
+      x.request===sig.request&&x.routeFactId===sig.routeFactId;
+    if(sig.request){
+      if(match(receipt.asked))sig.suggestedAt=idx;
+    }else if(!sig.delivered&&receipt.rows.some(match)&&actions.shown(text,sig.text))sig.delivered=idx;
+  }
+}
+function addPersonalShots(c,s,state,perspective,messages,frame,plan) {
+  const ctx=ctxInfo(),run=promptRun,chat=ctx?.chat,input=chat?.at(-1);
+  const evidence=plan&&requestedShotEvidence.get(plan);
+  if(!plan?.mayRemind||!evidence||!s.apply||!s.interceptorEnabled||plan.memoryStop||
+    !input?.is_user||ctx?.groupId!=null||!run||!commands.compat.selected(input))return;
+  const store=ctx.chatMetadata?.[CHAT_KEY];
+  const p=c.preferences({...store});
+  const used=run.feedback?.used||0;
+  const total=Number(p.budget)||c.ECHO_MODES[s.echoDensity]?.maxChars||c.ECHO_MODES.standard.maxChars;
+  const projection=correctionsFor(state,perspective.actorIds);
+  if(projection?.omitDigest)return;
+  const line=commands.memory.personalShots(c,state,perspective,messages,{
+    budget:total-used,floor:chat.length-1,turn:msgText(input),story:evidence,revise:projection?.revise,
+  });
+  if(!line)return;
+  const boundary=state.living?.boundary;
+  if(boundary?.env && c.restriction(line,{...boundary,p}))return;
+  if(frame){const active=c.catgod.layout(messages);if(active)c.catgod.place(messages,active,[{body:line}])}
+  else insertPromptSystem(messages,line,null);
+  const added=messages.find(m=>m?.role==='system'&&m.content===line);
+  if(added){
+    issuedReminders.set(added,line);plan.shotSize=line.length;
+    run.delivery.watch=commands.memory.watchPrompt(messages);
+  }
+}
+
+function remind(c,s,plan,ids,messages,frame){
+  if(!plan?.mayRemind || !ids?.length)return;
+  const store=ctxInfo()?.chatMetadata?.[CHAT_KEY];
+  const stage=promptRun?.feedback;
+  const used=(stage?.used||0)+(plan.shotSize||0);
+  const option=stage&&stage.option&&stage.scene.offer(stage.option.row)===stage.option.body&&stage.state===store?.state&&stage.input===ctxInfo().chat.at(-1)&&stage.text===msgText(stage.input)&&
+    stage.ids.length===ids.length&&ids.every(id=>stage.ids.includes(id))?stage.option:null;
+  const selected=m=>commands.compat.selected(m) && !commands.compat.temporary(m);
+  const story=text=>c.extractStoryDigest(text,{
+    customStoryTags:parseCustomStoryTags(s),customExcludeTags:[...parseCustomExcludeTags(s),'private_memory'],
+    includeSnapshot:false,includeParallel:false,promptOnlyRegexes:collectPromptOnlyRegexes(s),
+  });
+  const raw=commands.memory.reminder(c,store,s,ids,messages,ctxInfo().chat,lastUserTextFromList(ctxInfo().chat),used,selected,story,option?.body,stage?.scene);
+  const body=raw&&s.apply?correctionsFor(store?.state,ids)?.revise(raw)??raw:raw;
+  if(!body)return;
+  const before=messages.length;
+  if(frame){const active=c.catgod.layout(messages);if(active)c.catgod.place(messages,active,[{body}])}
+  else insertPromptSystem(messages,body,null);
+  if(messages.length>before){
+    const added=messages.find(m=>m?.role==='system' && m.content===body);
+    if(added){
+      issuedReminders.set(added,body);
+      if(option&&body===c.SCENE_ECHO_MARK+option.body)stage.offer={body,row:{...option.row}};
+    }
+  }
+}
+
 function worldBlocks(c,s,state,perspective){
-  const chat=ctxInfo()?.chat||[], floor=chat.length-1;
-  const p=c.preferences(chatStore()||{}), mode=['compact','standard','detailed'].includes(s.echoDensity)?s.echoDensity:'standard';
+  const chat=selectedHistory(ctxInfo()?.chat||[]), floor=chat.length-1;
+  const p=c.preferences({...chatStore()}), mode=['compact','standard','detailed'].includes(s.echoDensity)?s.echoDensity:'standard';
   const cap=Number(p.budget)||({compact:2000,standard:6000,detailed:12000})[mode];
-  const ids=perspective?.actorIds||[],place=state&&guessScenePlace(state);
-  const visible=text=>s.worldFeedOmniscient||!state||!ids.length?text:c.maskText(state,text,ids).text;
+  const ids=perspective?.actorIds||[],user=currentUserName(),input=chat.at(-1);
+  const original=state;
+  // The host can build a preview before announcing a generation. Project all
+  // display state, including legacy cleanup, without mutating the save.
+  if(state)state={...state,living:state.living?{...state.living,audit:{}}:undefined};
+  const boundary=state?.living?.boundary?.env;
+  const current=c.environment([],chat,p);
+  const world=current.world==='当前世界'&&boundary?.world?boundary.world:current.world;
+  const foreground=state?.facts?.findLast(f=>f.placeId && f.origin!=='sim' && !f.retracted&&!f.pendingHistory&&
+    !f.isFalse&&!(f.floor>floor)&&(!f.world||f.world===world));
+  const places=new Set(ids.map(id=>state?.actors?.find(a=>a.id===id)?.place).filter(Boolean));
+  const place=foreground?.placeId || (places.size===1 ? [...places][0] : null);
+  const placeName=state?.places?.find(x=>x.id===place)?.name;
+  const present=state?.actors?.filter(a=>ids.includes(a.id)).map(a=>a.name)||[];
+  const knowledge=state&&c.knowledgeView(state,floor);
+  const scene=state&&commands.actions.feedback(state,{world,floor,ids,user,knowledge,place,
+    input:input?.is_user&&!input.is_system&&!input.extra?.is_hidden?msgText(input):'',
+    blocked:!!perspective?.provisional||!!current.place&&current.place!==placeName});
+  // Even without a speaker an entirely public digest is safe to retain.
+  // Without a resolved audience never expose restricted or personal material.
+  const publicOnly = state && !ids.length && !state.facts.some(f=>f.isSecret||f.isFalse||f.requiresAbilities?.length)
+    && !state.grants.some(g=>!['ACTOR','WITNESS'].includes(g.sourceType));
+  const visible=(text,observedPlace=null)=>s.worldFeedOmniscient||!state||publicOnly ? text :
+    (ids.length ? c.maskText(state,text,ids,{observedPlace,view:knowledge}).text : '');
+  if(commands.pages.waiting(chatStore(),chat)||commands.pages.local(chatStore()).fault)return {echo:'',feed:''};
   let echo='',feed=s.worldFeedInject?visible(chatSummary()||state?.worldDigest||''):'';
   if(state){
     const l=c.life(state);
-    if(l.boundary?.env&&c.restriction(feed,{...l.boundary,p}))feed='';
+    const projection=s.apply?correctionsFor(original,ids):null;
+    const corrected=projection?.revise;
+    if(projection?.omitDigest)feed='';
+    else if(corrected)feed=corrected(feed);
+    feed=scene.ambient(feed);
+    if(l.boundary?.env&&c.restriction(feed,c.readingPolicy(state,p,currentUserName(),commands.actions,chat)))feed='';
     if(state.facts.some(f=>f.isSecret&&f.content&&feed.includes(f.content)))feed='';
-    if(s.sceneEchoInject){
-      c.pruneStaleEntryCues?.(state,{presentActorIds:ids,floor});
-      const raw=c.buildSceneEcho(state,{presentActorIds:ids,focusPlaceId:place,userActorId:c.resolveActorId(state,currentUserName()),currentFloor:floor,mode,maxChars:cap,recentText:chat.slice(-2).map(msgText).join('\n').slice(0,4000)});
-      const content=c.visiblePack(state,p,chat,state.places?.find(x=>x.id===place)?.name, state.actors.filter(a=>ids.includes(a.id)).map(a=>a.name),visible(raw.replace(c.SCENE_ECHO_MARK,'')),'',cap-c.SCENE_ECHO_MARK.length);
-      if(content)echo=c.SCENE_ECHO_MARK+content;
+    // An address is not proof of physical presence or delivery.
+    if(!perspective?.provisional&&s.sceneEchoInject && (ids.length || s.worldFeedOmniscient || publicOnly)){
+      const raw=c.buildSceneEcho(state,{scene,presentActorIds:ids,focusPlaceId:place,userActorId:c.resolveActorId(state,currentUserName()),currentFloor:floor,mode,maxChars:cap,recentText:chat.slice(-2).map(msgText).join('\n').slice(0,4000)});
+      const exRaw=readExpectRawReadOnly();
+      const guideFn=exRaw?.items?.length&&expectSuite?.guide?(lines,info)=>expectSuite.guide.apply(lines,info):null;
+      const content=c.visiblePack(state,p,chat,placeName,present,visible(raw.replace(c.SCENE_ECHO_MARK,''),place),'',cap-c.SCENE_ECHO_MARK.length,commands.actions,user,scene,guideFn);
+      if(content)echo=c.SCENE_ECHO_MARK+(corrected?corrected(content):content);
     }
     if(echo.includes(feed)||echo.length+c.buildWorldFeed(feed).length>cap)feed='';
-    l.audit.injected=echo.length+c.buildWorldFeed(feed).length;
-    l.audit.preview=(echo+'\n'+feed).slice(0,1400);
+    if(promptRun&&promptRun.matches(ctxInfo())&&promptRun.epoch===simulationEpoch&&input){
+      let option;
+      if(s.sceneEchoInject&&ids.length&&!projection?.omitDigest&&p.parallel!=='native'){
+        for(const row of c.readySignals(state,p,chat,placeName,present,commands.actions,user,true)){
+          const body=scene.offer(row);
+          if(body&&knowledge.redact(body,ids)===body&&visible(body,place)===body&&(!corrected||corrected(body)===body)){
+            option={row,body};break;
+          }
+        }
+      }
+      promptRun.feedback={state:original,ids,input,text:msgText(input),echo,feed:c.buildWorldFeed(feed),scene,option,
+        rows:(scene.rows||[]).map(x=>({...x})),used:echo.length+c.buildWorldFeed(feed).length};
+    }
   }
   return {echo,feed};
 }
@@ -1153,13 +2489,20 @@ function insertPromptSystem(messages, text, marker) {
  */
 async function runScriptModePromptStage(messages, eventData = null) {
   const s = settings();
-  if (!s.interceptorEnabled && !s.autoGraph && !s.worldFeedInject && !s.sceneEchoInject) return;
+  // Even with every prompt feature off, simulation still consumes replies.
+  const monitorOnly = !s.interceptorEnabled && !s.autoGraph && !s.worldFeedInject && !s.sceneEchoInject;
+  if (monitorOnly && !s.simEnabled) return;
+  const owner = ctxInfo()?.chatMetadata, epoch = simulationEpoch, run=promptRun;
   const c = await loadCore();
+  if (run!==promptRun || (run && !run.matches(ctxInfo())) || epoch !== simulationEpoch || owner !== ctxInfo()?.chatMetadata) return;
 
   // 0. 辅助工具请求（quiet / 数据库纪要总结 / 填表）100% 透明放行
-  const auxCheck = c.isAuxiliaryToolRequest?.({ type: eventData?.type, eventData, messages });
-  if (auxCheck?.isAux) {
+  const frame = c.catgod.layout(messages);
+  const generation = run?.owner === owner && run?.epoch === epoch ? run : null;
+  const auxCheck = c.isAuxiliaryToolRequest?.({ type: eventData?.type || generation?.type, eventData, messages });
+  if (auxCheck?.isAux || c.catgod.isAuxiliary(messages,frame)) {
     c.logger?.debug('interceptor', '脚本版辅助/静默请求已透明放行', { reason: auxCheck.reason });
+    diagTraceSuite?.collector?.recordEntry(generation?.traceTicket, { mode: 'tool', reason: 'aux_request', skipped: true });
     return;
   }
 
@@ -1169,12 +2512,14 @@ async function runScriptModePromptStage(messages, eventData = null) {
     userInput: lastUserTextFromList(messages),
     manualOoc: s.oocMode,
   });
-  if (modeCheck?.isNonStory) {
-    lastTurnWasNonStory = true;
+  if (modeCheck?.isNonStory || catgodChat(c, frame)) {
+    rememberOffstage();
+    const wasManualOoc = s.oocMode !== 'off';
     s.lastReport = {
-      at: stamp(), type: 'script-mode', skipped: `已休眠（${modeCheck.reason}）`,
+      at: stamp(), type: 'script-mode', skipped: `已休眠（${modeCheck?.reason || '小猫场外聊天'}）`,
       blocks: [], applied: false, changed: false, candidateCount: 0, graphRule: false, haroCoop: false,
     };
+    diagTraceSuite?.collector?.recordEntry(generation?.traceTicket, { mode: wasManualOoc ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
     if (s.oocMode === 'once') {
       s.oocMode = 'off';
       persistSettings();
@@ -1183,7 +2528,9 @@ async function runScriptModePromptStage(messages, eventData = null) {
     paintReport();
     return;
   }
-  lastTurnWasNonStory = false;
+  diagTraceSuite?.collector?.recordEntry(generation?.traceTicket, { mode: 'story', reason: 'none', skipped: false });
+  offstageTurn = null;
+  if (monitorOnly) return;
 
   const { policy } = currentBridgeContext(c);
 
@@ -1192,16 +2539,9 @@ async function runScriptModePromptStage(messages, eventData = null) {
   }
 
   const curState = activeState();
-  const perspective = curState
-    ? c.resolvePerspective(curState, {
-        manualSpeaker: s.manualSpeaker,
-        charName: currentSpeakerName(),
-        userName: currentUserName(),
-        mode: s.perspectiveMode,
-        includeUserInPresent: s.includeUserInPresent === true,
-      })
-    : null;
+  const perspective = curState && frontPerspective(c,s,curState);
 
+  let plan;
   const report = {
     at: stamp(), type: 'script-mode', skipped: null, blocks: [],
     applied: false, changed: false, candidateCount: 0,
@@ -1212,20 +2552,15 @@ async function runScriptModePromptStage(messages, eventData = null) {
   if (s.interceptorEnabled) {
     if (!curState) {
       report.skipped = '未载入图谱（本聊天还没有图谱，也没有测试场景）';
+      diagTraceSuite?.collector?.recordSkipCheck(generation?.traceTicket, { stageKind: 'final_check', reason: 'no_graph', perspectiveKind: 'none', audience: 0, scriptSingleStage: true });
     } else if (!perspective?.actorIds?.length) {
       report.skipped = perspective?.skipped || '未识别出可用视角';
       report.perspective = perspective?.kind || 'none';
+      diagTraceSuite?.collector?.recordSkipCheck(generation?.traceTicket, { stageKind: 'final_check', reason: 'perspective_unresolved', perspectiveKind: perspective?.kind || 'none', audience: 0, scriptSingleStage: true });
     } else {
-      const tagPatterns = s.tagPatterns.split(/[,\n]/).map(x => x.trim()).filter(Boolean);
-      const plan = c.planPromptMask(curState, messages, perspective.actorIds, {
-        apply: s.apply === true,
-        onlySystem: s.onlySystem === true,
-        tagPatterns,
-        maskTaggedOnly: s.maskTaggedOnly === true,
-        skipHaroPrompts: policy.skipHaroPrompts,
-        maskWorldFeed: !s.worldFeedOmniscient,
-      });
+      plan=finalMemory(c,s,curState,perspective,messages,policy,run);
       Object.assign(report, {
+        memoryStop:plan.memoryStop,
         speaker: perspective.label,
         actorId: perspective.actorIds.join(','),
         perspective: perspective.kind,
@@ -1234,20 +2569,49 @@ async function runScriptModePromptStage(messages, eventData = null) {
         applied: plan.applied,
         blocks: plan.blocks.map(b => ({ ...b, stage: 'prompt-ready' })),
       });
+      diagTraceSuite?.collector?.recordSourceAndPerspective(generation?.traceTicket, {
+        blocks: plan.blocks.length,
+        perspectiveKind: perspective.kind,
+        audience: perspective.actorIds.length,
+        stale: plan.blocks.some(b => b.reason === 'memory:stale'),
+        duplicate: plan.blocks.some(b => b.reason === 'memory:overlap'),
+      });
+      diagTraceSuite?.collector?.recordMaskCheck(generation?.traceTicket, {
+        stageKind: 'final_check',
+        plan,
+        apply: s.apply === true,
+        memoryStop: plan.memoryStop || null,
+        perspectiveKind: perspective.kind,
+        audience: perspective.actorIds.length,
+        scriptSingleStage: true,
+      });
     }
   }
 
+  if(report.memoryStop){
+    report.graphRule=false;
+    s.lastReport=report;
+    paintReport();
+    return;
+  }
+  const issued = [];
   try{
     const blocks=worldBlocks(c,s,curState,perspective);
-    if(s.apply&&s.interceptorEnabled&&curState&&perspective?.actorIds?.length)
-      c.protectKnots(messages,globalThis.qqj_v3_public_bridge_v1,t=>c.maskText(curState,t,perspective.actorIds).text);
-    insertPromptSystem(messages,blocks.echo,c.SCENE_ECHO_MARK);
-    insertPromptSystem(messages,c.buildWorldFeed(blocks.feed),c.WORLDFEED_MARK);
+    if (frame) {
+      issued.push({body:blocks.echo}, {body:c.buildWorldFeed(blocks.feed)});
+    } else {
+      insertPromptSystem(messages,blocks.echo,c.SCENE_ECHO_MARK);
+      insertPromptSystem(messages,c.buildWorldFeed(blocks.feed),c.WORLDFEED_MARK);
+    }
   }catch(e){c.logger?.warn('simulate','发送前注入失败',{name:e.name})}
 
   if (s.autoGraph && !policy.yieldDeltaRule) {
-    insertPromptSystem(messages, c.buildDeltaRule(), '【本回合建图】');
+    if (frame) issued.push({body:c.buildDeltaRule(), rule:true});
+    else insertPromptSystem(messages, c.buildDeltaRule(), '【本回合建图】');
   }
+  if (frame) c.catgod.place(messages,frame,issued);
+  addPersonalShots(c,s,curState,perspective,messages,frame,plan);
+  remind(c,s,plan,perspective?.actorIds,messages,frame);
 
   s.lastReport = report;
   paintReport();
@@ -1262,34 +2626,70 @@ async function onChatCompletionPromptReady(eventData) {
   if (eventData?.dryRun === true) return;
   const messages = eventData?.chat;
   if (!isolatePrompt(messages)) return;
+  // A host may reuse the outgoing array after an edit. Withdraw the exact
+  // object we supplied and check permissions again, even if disabled now.
+  for(let i=messages.length-1;i>=0;i--){
+    const m=messages[i];
+    if(m?.content && issuedReminders.get(m)===m.content)messages.splice(i,1);
+  }
   const s = settings();
+  if(promptRun){delete promptRun.receipt;delete promptRun.delivery;}
   if (SCRIPT_MODE) {
-    try { await runScriptModePromptStage(messages, eventData); } catch (e) {
+    const scriptRun=promptRun;
+    if(scriptRun)delete scriptRun.feedback;
+    try { await runScriptModePromptStage(messages, eventData);finalFeedback(messages,scriptRun); } catch (e) {
       if (s.lastReport) s.lastReport.skipped = '脚本版拦截异常：' + (e?.message || String(e));
       paintReport();
     }
     return;
   }
-  if (!s.interceptorEnabled) return;
+  const owner = ctxInfo()?.chatMetadata, epoch = simulationEpoch, run=promptRun;
+  const pending = nativeInsertions.get(owner);
+  if (!s.interceptorEnabled && !pending?.issued.length) return;
 
   try {
     const c = await loadCore();
-    const auxCheck = c.isAuxiliaryToolRequest?.({ type: eventData?.type, eventData, messages });
-    if (auxCheck?.isAux) return;
-    if (lastTurnWasNonStory || c.detectNonStoryMode?.({ ctx: ctxInfo(), userInput: lastUserTextFromList(messages), manualOoc: s.oocMode })?.isNonStory) {
+    if (run!==promptRun || (run && !run.matches(ctxInfo())) || epoch !== simulationEpoch || owner !== ctxInfo()?.chatMetadata) return;
+    const frame = c.catgod.layout(messages);
+    const aux = c.isAuxiliaryToolRequest?.({ type: eventData?.type || run?.type, eventData, messages })?.isAux ||
+      c.catgod.isAuxiliary(messages,frame);
+    const chatMode = !aux && frame && catgodChat(c, frame);
+    const offstage = !aux && (matchesOffstage(ctxInfo()?.chat?.at(-1)) || chatMode ||
+      c.detectNonStoryMode?.({ ctx: ctxInfo(), userInput: lastUserTextFromList(messages), manualOoc: s.oocMode })?.isNonStory);
+    const { policy } = currentBridgeContext(c);
+    if(offstage)rememberOffstage();
+    if(pending?.epoch===simulationEpoch){
+      const disabled=item=>!item.rule&&(item.name===c.SCENE_ECHO_ID?!s.sceneEchoInject:!s.worldFeedInject);
+      const invalid=aux||offstage||pending.run!==run||pending.state!==activeState()||pending.input!==ctxInfo().chat?.at(-1)||pending.text!==msgText(pending.input);
+      for(let i=messages.length-1;i>=0;i--){
+        const m=messages[i];
+        if(m?.role==='system'&&pending.issued.some(b=>!b.rule&&b.body===m.content&&(invalid||disabled(b))))messages.splice(i,1);
+      }
+      pending.issued=pending.issued.filter(item=>item.rule||!invalid&&!disabled(item));
+      if(invalid&&run)delete run.feedback;
+    }
+    if (frame && pending?.epoch === simulationEpoch) {
+      c.catgod.place(messages,frame,pending.issued,{
+        native:true, skip:aux || offstage, allowRule:s.autoGraph && !policy.yieldDeltaRule,
+      });
+    }
+    if (pending && nativeInsertions.get(owner) === pending && !aux) nativeInsertions.delete(owner);
+    if (aux) {
+      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: 'tool', reason: 'aux_request', skipped: true });
       return;
     }
-    const { policy } = currentBridgeContext(c);
+    if (offstage) {
+      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: s.oocMode !== 'off' ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
+      return;
+    }
+    if (!s.interceptorEnabled) return;
     const curState = activeState();
-    if (!curState) return;
+    if (!curState) {
+      diagTraceSuite?.collector?.recordSkipCheck(run?.traceTicket, { stageKind: 'final_check', reason: 'no_graph', perspectiveKind: 'none', audience: 0 });
+      return;
+    }
 
-    const perspective = c.resolvePerspective(curState, {
-      manualSpeaker: s.manualSpeaker,
-      charName: currentSpeakerName(),
-      userName: currentUserName(),
-      mode: s.perspectiveMode,
-      includeUserInPresent: s.includeUserInPresent === true,
-    });
+    const perspective = frontPerspective(c,s,curState);
 
     if (!perspective.actorIds.length) {
       s.lastReport = {
@@ -1297,18 +2697,29 @@ async function onChatCompletionPromptReady(eventData) {
         skipped: perspective.skipped,
         perspective: perspective.kind,
       };
+      diagTraceSuite?.collector?.recordSkipCheck(run?.traceTicket, { stageKind: 'final_check', reason: 'perspective_unresolved', perspectiveKind: perspective.kind, audience: 0 });
       paintReport();
       return;
     }
 
-    const tagPatterns = s.tagPatterns.split(/[,\n]/).map(x => x.trim()).filter(Boolean);
-    const plan = c.planPromptMask(curState, messages, perspective.actorIds, {
+    const plan=finalMemory(c,s,curState,perspective,messages,policy,run);
+    addPersonalShots(c,s,curState,perspective,messages,frame,plan);
+    remind(c,s,plan,perspective.actorIds,messages,frame);
+    if(!plan.memoryStop)finalFeedback(messages,run);
+    diagTraceSuite?.collector?.recordSourceAndPerspective(run?.traceTicket, {
+      blocks: plan.blocks.length,
+      perspectiveKind: perspective.kind,
+      audience: perspective.actorIds.length,
+      stale: plan.blocks.some(b => b.reason === 'memory:stale'),
+      duplicate: plan.blocks.some(b => b.reason === 'memory:overlap'),
+    });
+    diagTraceSuite?.collector?.recordMaskCheck(run?.traceTicket, {
+      stageKind: 'final_check',
+      plan,
       apply: s.apply === true,
-      onlySystem: s.onlySystem === true,
-      tagPatterns,
-      maskTaggedOnly: s.maskTaggedOnly === true,
-      skipHaroPrompts: policy.skipHaroPrompts,
-      maskWorldFeed: !s.worldFeedOmniscient,
+      memoryStop: plan.memoryStop || null,
+      perspectiveKind: perspective.kind,
+      audience: perspective.actorIds.length,
     });
 
     const stage1Blocks = (pendingGenReport?.blocks || []).filter(b => b.reason === 'floor:not-present');
@@ -1320,6 +2731,7 @@ async function onChatCompletionPromptReady(eventData) {
 
     s.lastReport = {
       at: pendingGenReport?.at || stamp(),
+      memoryStop:plan.memoryStop,
       type: pendingGenReport?.type || 'prompt-ready',
       skipped: null,
       speaker: perspective.label,
@@ -1341,11 +2753,13 @@ async function onChatCompletionPromptReady(eventData) {
 
 /* ───────── 建图：收到消息后解析 & 哈罗协作兼读 & 楼层生命周期同步 ───────── */
 
-function extractDeltaForMessage(msg, c) {
-  const text = msgText(msg);
-  if (text.includes('<ep_delta>')) {
-    return { parsed: c.parseDelta(text), fromExtra: false };
+function extractDeltaForMessage(msg, c, text) {
+  const last=text.lastIndexOf('<ep_delta>');
+  if(last>=0){
+    const end=text.indexOf('</ep_delta>',last);
+    return {parsed:end<0?null:c.parseDelta(text.slice(last,end+11)),fromExtra:false};
   }
+  if(/<(?:ep_delta|ta_graph_delta|graph_op)\b/i.test(msgText(msg)))return {parsed:null,fromExtra:false};
   const swipeKey = String(msg?.swipe_id ?? 0);
   const stored = msg?.extra?.world_engine_copies?.[swipeKey] ? null : msg?.extra?.world_engine_deltas?.[swipeKey];
   if (typeof stored === 'string' && stored.trim()) {
@@ -1361,14 +2775,53 @@ function noteReceipt(store,idx,reason){
   receiptReports.set(store,'最近回复 #'+idx+' · '+reason);
   try { refs?.paintSim?.(); } catch {}
 }
-async function onStoryReceived(messageId, type) {
-  const ctx=ctxInfo(), chat=ctx?.chat, store=chatStore(), s=settings();
+async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=false}={}) {
+  display(()=>refs?.reflections?.clear());
+  const ctx=ctxInfo();
+  // A reply can arrive after an in-place host switch and before CHAT_CHANGED.
+  // Do not initialize the new store, consume a turn or apply the old graph.
+  if (!studioFinal && promptRun && !promptRun.matches(ctx)) return;
+  const chat=ctx?.chat, store=chatStore(), s=settings();
   if (!Array.isArray(chat) || !store) return;
-  const idx=Number.isInteger(Number(messageId)) && chat[messageId] ? Number(messageId) : chat.length-1;
+  const idx=Number(messageId);
+  if(messageId==null||messageId===''||!Number.isSafeInteger(idx)||idx<0||!chat[idx])return;
   const m=chat[idx];
-  if (!m || m.is_user || m.is_system || m.role==='system' || m.role==='tool') return;
-  const live=bindAdvance({watchState:false,receiptFloor:idx});
+  if (!storySpeaker(m)) return;
+  const kind=typeof type==='string'?type:type?.type;
+  if(['review','rewrite','critique','audit'].includes(kind)||core?.isAuxiliaryToolRequest({type:kind,eventData:type}).isAux){
+    if(idx>(store.cadence?.through??-1)&&!store.storyEditions?.[idx])
+      serviceReceipts.set(m,{owner:ctx.chatMetadata,slot:m.swipe_id??0});
+    return;
+  }
+  const run=promptRun;
+  if(!studioFinal&&run?.receiptBook&&run.owner===ctx.chatMetadata&&run.chatId===ctx.chatId&&
+      run.epoch===simulationEpoch&&idx===chat.length-1&&idx===run.prefix.length&&
+      run.prefix.every(([row,text,slot],i)=>chat[i]===row&&msgText(row)===text&&row.swipe_id===slot)&&
+      run.variables===variableKey(ctx)&&run.before===JSON.stringify(scopeInput(core,ctx))&&
+      run.bookKey===bookContext().keyAtPrefix){
+    const valid=bindAdvance({watchState:false,initialFloor:idx});
+    const variables=run.variables;
+    bookTurn={id:++bookTurnId,receipt:run.receiptBook,valid:()=>valid()&&variables===variableKey(ctxInfo())};
+    run.receiptBook=null;
+  }
+  // Before the host has confirmed a new row it can notify an edit in the
+  // same turn. Accept only an observed display edit on that exact object.
+  const local=commands?.pages.local(store);
+  const arriving=local&&idx===chat.length-1&&idx>(store.cadence?.through??-1)&&!store.storyEditions?.[idx]
+    ? {row:m,floor:idx,text:msgText(m),initial:commands.pages.read(m)}:null;
+  if(arriving)local.arriving=arriving;
+  const context=captureContext({watchState:false,receiptFloor:idx});
+  let live=()=>context();
   const c=await loadCore();
+  if(arriving&&local.arriving===arriving){
+    delete local.arriving;
+    if(arriving.edited!==undefined&&context(arriving.edited)){
+      // New local intake only. No authorization to send a request.
+      simulationEpoch++;
+      noDispatch=true;
+      live=bindAdvance({watchState:false,receiptFloor:idx});
+    }
+  }
   if (!live() || chatStore()!==store || ctxInfo()?.chat?.[idx]!==m) {
     if(chatStore()===store) noteReceipt(store,idx,'未计轮：聊天或回复版本已变化');
     return;
@@ -1377,48 +2830,100 @@ async function onStoryReceived(messageId, type) {
   const q=c.syncCadence(store,!store.cadence && idx===chat.length-1 ? idx : chat.length,s.simEveryTurns,s.cadenceEpoch);
   const text=c.receiptText(msgText(m));
   const prev=chat[idx-1];
-  const kind=typeof type==='string'?type:type?.type;
-  const aux=c.isAuxiliaryToolRequest({type:kind,eventData:type}).isAux;
-  const offstage=lastTurnWasNonStory || m.extra?.world_engine_non_story || c.isNonStoryReply(text,m.extra) ||
+  // Historical receipts can be replayed while an imported chat opens.
+  // Edits and explicit replacement events have their own rollback handling.
+  if(store.continuation?.version===1&&idx<=store.continuation.through&&idx<=q.through&&
+      !['swipe','regenerate','continue'].includes(kind))return;
+  const offstage=(idx===chat.length-1 && matchesOffstage(prev)) ||
+    c.isNonStoryReply(text,m.extra) ||
     (prev?.is_user && c.isNonStoryUserInput(msgText(prev),prev.extra));
-  const skip = !s.simEnabled ? '自动推进已关闭'
-    : !text ? '未找到正文（空回复、草稿或仅建图）'
-    : aux ? '辅助请求'
-    : ['first_message','swipe','regenerate','continue','quiet','impersonate'].includes(kind) ? '开场、续写或重新生成'
-    : offstage ? '场外或特殊模式'
-    : /^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text) || c.isDataOnlyReply(text) ? '仅数据或世界事件'
-    : idx===0 ? '开场楼层' : idx<=q.through ? '重复楼层' : '';
-  const valid=!skip;
-  const first=idx>q.through;
-  const elapsed=msgText(m).match(/<ep_delta[^>]*>[\s\S]*?"(?:t|time)"\s*:\s*"([^"]+)"/)?.[1]||'';
-  const due=c.countReply(q,idx,valid);
-  const cycle=q.cycle;
-  noteReceipt(store,idx,skip ? '未计轮：'+skip : due ? '已计轮，达到周期' : '已计轮');
-  saveChatState(store.state,store.lastGraph);
-  if (aux || !text || /^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text)) return;
-  await onMessageReceived(idx,{receiptFloor:idx,offstage});
-  if (!live()) {
-    if(due && chatStore()===store) noteReceipt(store,idx,'已计轮，聊天变化，未启动推进');
+  const pages=commands.pages,rec=pages.local(store),view=pages.inspect(store,chat,idx);
+  if(view.transaction||!storySpeaker(m)||
+     view.stopped||view.pendingMvu||view.blocked){
+    if(!view.transaction&&view.rev)await onRevision(idx,'notice');
     return;
   }
-  if(first&&valid&&store===chatStore()&&store.state&&ctxInfo()?.chat?.[idx]===m){
-    const state=store.state,l=c.life(state),prefs=c.preferences(store);
-    c.noteContact(state,chat,idx,currentUserName());
-    const env=c.environment(wbDictCache.books||[],chat,prefs);
-    c.advanceClocks(l,env,elapsed,idx);
-    for(const sig of l.signals)if(!sig.delivered&&l.audit.pending?.includes(sig.text)&&sig.text.split(/[，。；、 ]/).some(k=>k.length>=2&&k!==sig.source&&text.includes(k)))sig.delivered=idx;
-    for(const ev of state.macroWorld?.events||[]){
-      const proof=state.facts.filter(f=>f.floor===idx&&(f.content?.includes(ev.title)||ev.factions?.some(n=>f.content?.includes(n))));
-      if(proof.length)ev.interventions=[...(ev.interventions||[]),...proof.map(f=>({floor:idx,id:f.id,text:f.content.slice(0,100)}))].slice(-6);
-    }
-    saveChatState(state,store.lastGraph);
+  if(!studioFinal&&view.last&&idx<=q.through){
+    if(view.changed||commands.clock.needsRefresh(store,chat,idx))return onRevision(idx,'receipt');
+    return;
   }
+  const {cfg}=timeContext(store,s);
+  const digest=text?c.extractStoryDigest(text,cfg):'';
+  const loose=store.cadenceMode==='relaxed';
+  const readable=!!digest||loose&&!!c.relaxedStory(text,cfg);
+  const formatted=c.onlyPayload(text);
+  const ignored = !text ? '未找到正文（空回复、草稿或仅建图）'
+    : ['first_message','swipe','regenerate','continue','append','appendFinal'].includes(kind) ? '开场、续写或重新生成'
+    : offstage ? '场外或特殊模式'
+    : /^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text) || c.isDataOnlyReply(text) || formatted ? '仅数据或世界事件'
+    : idx===0 ? '开场楼层' : idx<=q.through ? '重复楼层' : '';
+  const skip=s.simEnabled ? ignored : '自动推进已关闭';
+  const valid=!skip;
+  const first=idx>q.through;
+  const candidate=first&&idx>0&&!offstage&&!!text&&!formatted&&(!kind||kind==='normal');
+  if(candidate&&!studioFinal&&!view.rev&&commands.compat.studioAuto(ctx,globalThis[Symbol.for('st.auto-rewrite-studio.runtime')])){
+    rec.waiting={floor:idx};
+    rec.seen.set(idx,view.page);
+    noteReceipt(store,idx,'等待最终选稿');
+    return;
+  }
+  if(first)pages.save(store,idx,view.page,m);
+  // The clock follows the effective text even when automatic spending is off.
+  const timed=!ignored && readable && (s.simEnabled || s.autoGraph);
+  const due=c.countReply(q,idx,valid);
+  const cycle=q.cycle;
+  const unusable=valid&&(!readable||view.page.ignore);
+  if(due)rec.live={cycle,floor:idx,step:unusable?'本稿依据不足，未发送':'正在检查',calls:0};
+  noteReceipt(store,idx,skip ? '未计轮：'+skip : unusable?'已计轮，正文或建图依据未确认，未发送':due?'已计轮，达到周期':'已计轮');
+  saveChatState(store.state,store.lastGraph);
+  if(!text||formatted||/^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text)||unusable)return;
+  // Keep local receipt work separate from paid dispatch. An edit can arrive
+  // between the host's receipt, graph publication and clock publication.
+  const feedbackReceipt=promptRun?.matches(ctxInfo())&&promptRun.epoch===simulationEpoch?promptRun.receipt:null;
+  const receipt={committed:false};
+  async function finishLocal(selected,version,current){
+    const pending={floor:idx,epoch:simulationEpoch,finishLocal};
+    if(first&&timed&&!version.page.ignore)rec.receiving=pending;
+    try{
+      if(!receipt.committed)await onMessageReceived(idx,{receiptFloor:idx,offstage,edition:version.page,receipt});
+      if(!current())return;
+      if(first && (valid||timed) && (store.state||timed) && store===chatStore() && ctxInfo()?.chat?.[idx]===selected){
+        const measured=timed&&commands.clock.record(store.state,chat,idx,version,timeContext(store,s));
+        const state=measured||store.state;
+        if(measured&&!version.page.muted){
+          c.receiveMail(state,idx,commands.actions);
+          const earlier=chat[idx-1],input=earlier?.is_user&&!earlier.is_system&&!earlier.extra?.is_hidden&&
+            !c.isNonStoryUserInput(msgText(earlier),earlier.extra)?msgText(earlier):'';
+          commands.actions.observe(state,idx,digest,input,currentUserName());
+        }
+        if(timed&&state?.living&&!version.page.muted)confirmFeedback(feedbackReceipt,state,chat,idx,digest||loose&&c.relaxedStory(text,cfg)||'',commands.actions);
+        if(valid&&state){
+          c.noteContact(state,chat,idx,currentUserName(),m=>c.selectionText(m,cfg));
+          for(const ev of state.macroWorld?.events||[]){
+            const proof=state.facts.filter(f=>f.floor===idx&&(f.content?.includes(ev.title)||ev.factions?.some(n=>f.content?.includes(n))));
+            if(proof.length)ev.interventions=[...(ev.interventions||[]),...proof.map(f=>({floor:idx,id:f.id,text:f.content.slice(0,100)}))].slice(-6);
+          }
+        }
+        if(state)saveChatState(state,store.lastGraph);
+        display(()=>refs?.paintSim?.());
+      }
+    }finally{
+      if(rec.receiving===pending)delete rec.receiving;
+    }
+  }
+  await finishLocal(m,view,live);
+  if (!live()) {
+    if(due && chatStore()===store) {liveStep(store,cycle,'聊天变化，未启动推进');noteReceipt(store,idx,'已计轮，聊天变化，未启动推进');}
+    return;
+  }
+  if(due&&noDispatch){liveStep(store,cycle,'已确认选稿，本次不补发');return;}
   if (due && store===chatStore() && q===store.cadence && q.cycle===cycle && q.through===idx && ctxInfo()?.chat?.[idx]===m) {
-    void maybeRunWorldAdvance(idx,store,cycle);
+    const originTicket = activeStoryTicket();
+    void maybeRunWorldAdvance(idx,store,cycle,'interval',originTicket);
   }
 }
 
-async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) {
+async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,edition=null,rolled=false,receipt=null}={}) {
   const s = settings();
 
   try {
@@ -1438,19 +2943,20 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
         }
       }
     }
-    if (!msg || msg.is_user) return;
+    if (!storySpeaker(msg)) return;
 
     const receiving=bindAdvance({receiptFloor});
     const c = await loadCore();
-    if (!receiving()) return;
+    if (!receiving()||!storySpeaker(msg)) return;
     // Bind afresh to the live array. All asynchronous graph writes stay strict.
     const current=bindAdvance();
     const { policy } = currentBridgeContext(c);
-    const text = msgText(msg);
+    const text = c.graphMarkup(msgText(msg));
 
     // 场外/特殊模式楼层标记与安全跳过（配对标记上一条用户拷打输入 + 当前 AI 回复，防止下轮误读）
-    const nonStory = offstage || lastTurnWasNonStory || Boolean(c.isNonStoryReply?.(text, msg.extra));
-    lastTurnWasNonStory = false;
+    const preceding=chatArr[idxInChat-1];
+    const nonStory = offstage || c.isNonStoryReply(text,msg.extra) ||
+      (preceding?.is_user && c.isNonStoryUserInput(msgText(preceding),preceding.extra));
     if (nonStory) {
       try {
         if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
@@ -1461,20 +2967,20 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
           prevMsg.extra.world_engine_non_story = true;
         }
       } catch { /* ignore */ }
-      if (!text.includes('<ep_delta>')) {
-        s.lastGraph = { at: stamp(), ok: true, reason: '场外/特殊模式已休眠跳过', floor: effectiveFloor };
-        paintGraphReport();
-        return;
-      }
+      // Discussion may quote a valid graph block. It is never a graph submission.
+      s.lastGraph = { at: stamp(), ok: true, reason: '场外/特殊模式已休眠跳过', floor: effectiveFloor };
+      diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: false, acceptedCount: 0, skippedReason: '场外/特殊模式已休眠跳过' });
+      paintGraphReport();
+      return;
     }
 
     const hasHaroMarkup = /<(?:ta_graph_delta|graph_op)\b/i.test(text);
     const wantOwn = s.autoGraph === true;
-    const wantHaro = policy.parseHaroDelta && hasHaroMarkup;
+    const wantHaro = !edition?.ignore && policy.parseHaroDelta && hasHaroMarkup;
     const original = loadChatState();
     const existing = cloneGraph(original);
     // Keep the graph identity for live readers, but never expose a pending draft.
-    function commitGraph(next, report) {
+    function commitGraph(next, report,accepted=false) {
       if (original && next === existing) {
         for (const key of Object.keys(original)) {
           if (!Object.prototype.hasOwnProperty.call(next, key)) delete original[key];
@@ -1482,7 +2988,11 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
         Object.assign(original, next);
         next = original;
       }
-      return saveChatState(next, report);
+      const saved=saveChatState(next, report);
+      if(saved&&receipt)receipt.committed=true;
+      if(saved&&accepted&&report?.ok&&!nonStory&&(report.facts||report.grants||report.moves||report.flags))
+        commands.pages.confirm(chatStore(),effectiveFloor,msg,edition);
+      return saved;
     }
 
     // 即使停用自动建图（如依赖旧存档回填/世界书激活），只要启用了世界推进也照常激活提及角色并触发后台推进
@@ -1502,11 +3012,18 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
       return;
     }
 
-    if (existing) {
-      c.rollbackFloor(existing, effectiveFloor, { exact: true });
+    if(edition?.muted)return;
+    if (existing&&!rolled) {
+      // Replacing an already graphed source must also retire paths that
+      // referenced its old ids, even when the new local ids happen to match.
+      if(existing.facts?.some(f=>f.floor===effectiveFloor)&&existing.facts.some(f=>f.advanceBasis||f.causeGroups||f.basisFactIds?.length)){
+        const reset=commands.withdraw(c,existing,effectiveFloor,false,false,true);
+        if(reset.touched)existing.worldDigest='';
+      }else c.rollbackFloor(existing, effectiveFloor, { exact:true, keepCheckpoints:true });
     }
 
-    const { parsed, fromExtra } = extractDeltaForMessage(msg, c);
+    const { parsed, fromExtra } = edition?.ignore ? {} :
+      rolled&&!text.includes('<ep_delta>') ? {} : extractDeltaForMessage(msg, c, text);
 
     // 优先走 <ep_delta>；若没有则尝试桥接兼读原版哈罗 <ta_graph_delta>/<graph_op>
     if (!parsed) {
@@ -1526,7 +3043,7 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
           };
           await autoActivateMentionedForChat(c, state, effectiveFloor);
           if (!current()) return;
-          commitGraph(state, graph);
+          commitGraph(state, graph,true);
           s.lastGraph = graph;
           paintGraphReport();
           refs?.refresh?.();
@@ -1546,8 +3063,11 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
         }
       }
       if (wantOwn) {
-        const reason = text.includes('<ep_delta>') ? 'JSON 解析失败' : '本轮没有 <ep_delta> 块';
+        const reason = edition?.embeddedGraph ? '显示标签内含建图标记，未采用' :
+          edition?.ignore ? heldGraphReason :
+          text.includes('<ep_delta>') ? 'JSON 解析失败' : '本轮没有 <ep_delta> 块';
         s.lastGraph = { at: stamp(), ok: false, reason, floor: effectiveFloor };
+        diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: false, acceptedCount: 0, skippedReason: reason });
         commitGraph(loadChatState(), s.lastGraph);
         paintGraphReport();
         refs?.refresh?.();
@@ -1579,13 +3099,14 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
     const graph = {
       at: stamp(), ok: true, floor: effectiveFloor,
       facts: stat.factsAdded, grants: stat.grantsAdded,
-      actors: stat.actorsAdded, places: stat.placesAdded, moves: stat.moves,
+      actors: stat.actorsAdded, places: stat.placesAdded, moves: stat.moves, flags: stat.flagsAdded||0,
       errors: stat.errors.slice(0, 6),
       totalFacts: state.facts.length,
       totalGrants: state.grants.length,
     };
-    const saved = commitGraph(state, graph);
+    const saved = commitGraph(state, graph,true);
     s.lastGraph = graph;
+    diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: true, acceptedCount: stat.factsAdded, persistence: saved ? 'memory_only' : 'failed' });
     if (!saved) graph.errors = [...(graph.errors || []), '会话元数据不可写，图谱只留在内存'];
     paintGraphReport();
     refs?.refresh?.();
@@ -1597,59 +3118,334 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false}={}) 
   }
 }
 
-async function onMessagesDeleted() {
-  simulationEpoch++;
-  try {
-    const store=chatStore(), turns=store?.cadence?.floors?.length;
-    const q=initCadence();
-    if(q && turns===q.floors.length+1 && turns%q.every===0 && store?.lastCycle?.calls>0 &&
-       store.lastCycle.cycle===q.cycle)q.undoneBoundary=turns;
-    if (chatStore()) saveChatState(loadChatState(),chatLastGraph());
-    refs?.paintSim?.();
-    const ctx = ctxInfo();
-    const state = loadChatState();
-    if (!state) return;
-    const current=bindAdvance();
-    const c = await loadCore();
-    if (!current()) return;
-    const chatLen = Array.isArray(ctx?.chat) ? ctx.chat.length : 0;
-    const removed = c.rollbackFloor(state, chatLen, { exact: false });
-    if (removed.macroChanged || removed.factsRemoved || removed.grantsRemoved || removed.actorsRemoved || removed.placesRemoved || removed.flagsRemoved) {
-      c.buildCanonical(state);
-      saveChatState(state, chatLastGraph());
-      c.logger?.info('graph', '删楼回滚图谱', { chatLen, ...removed });
-      refs?.refresh?.();
-      updateChrome();
+// Only host-confirmed receipts change the counter. All edit paths converge
+// here even when the host reuses an object or merges a temporary tail.
+function timeContext(store,s=settings()){
+  return {prefs:core.preferences({...store}),books:clockBooks(),loose:store.cadenceMode==='relaxed',
+    cfg:{customStoryTags:parseCustomStoryTags(s),customExcludeTags:parseCustomExcludeTags(s),
+      includeSnapshot:false,includeParallel:false,promptOnlyRegexes:collectPromptOnlyRegexes(s)}};
+}
+function prepareGraphChange(i,action){
+  const ctx=ctxInfo(),store=ctx?.chatMetadata?.[CHAT_KEY],chat=ctx?.chat,m=chat?.[i];
+  const restore=action==='restore', {pages,clock}=commands;
+  const stale='聊天或选稿有变化，请重新核对。';
+  function selection(){
+    if(!m||!store?.state||!store.storyEditions?.[i]||previewFixture||!currentBoot()||
+       pages.waiting(store,chat)||pages.local(store).fault||pages.local(store).receiving||
+       pages.local(store).positions?.get(m)!==i||clock.needsRefresh(store,chat,i))return;
+    const view=pages.inspect(store,chat,i);
+    if(view.changed||view.blocked||view.transaction||!pages.owner(m,view.page))return;
+    return view;
+  }
+  const view=selection();
+  if(!view)return {text:'第 '+i+' 楼没有能核实的定稿记录，或选稿仍在变化。'};
+  if(restore&&!view.page.muted)return {text:'第 '+i+' 楼没有已撤销的建图。'};
+  if(!restore&&view.page.muted)return {text:'第 '+i+' 楼已撤销，不会自动重建。'};
+  if(!restore&&(!view.page.confirmed||view.page.ignore))return {text:'缺少这份稿件成功建图的依据，未撤销。'};
+  const revision=store.storyEditions[i],valid=bindAdvance();
+  const text='第 '+i+' 楼 · '+(restore?
+    '将读取当前稿已有的建图块，不根据正文推测。请确认建图块与正文一致。':
+    '撤销这一稿的事实、知情、可回退的关联结果和对应耗时。保留聊天、独立记录和已发生的费用。');
+  return {floor:i,text:text+' 不调用模型。',confirm(){
+    if(!valid()||store.storyEditions[i]!==revision)return stale;
+    const now=selection();
+    if(!now||now.page.key!==view.page.key||now.page.muted!==view.page.muted||
+       now.page.confirmed!==view.page.confirmed)return stale;
+    const page=now.page,state=store.state;
+    if(restore){
+      const rebuilt=commands.reconstruct(core,clock,cloneGraph(state),chat,i,now,timeContext(store),
+        core.graphMarkup(msgText(m)),currentBridgeContext(core).policy.parseHaroDelta);
+      if(!rebuilt)return '本稿缺少可用的建图块或时间依据，保持撤销。请核对这份稿件。';
+      rebuilt.page.confirmed=pages.owner(m,page);
+      rebuilt.report.at=stamp();
+      if(!valid()||!publishChanges([[store,'state',rebuilt.state],[store,'lastGraph',rebuilt.report],
+        [store.storyEditions,i,rebuilt.page]]))return '记录未能写入，保持撤销。';
+      settings().lastGraph=rebuilt.report;
+      revisions.set(store,(revisions.get(store)||0)+1);
+    }else{
+      const held={slot:page.slot,clock:clock.previous(store,i)};
+      const entry={...page,muted:true,ignore:true,holds:[...(page.holds||[]),held]};
+      delete entry.confirmed;
+      delete entry.untimed;
+      withdrawRevision(store,i,false,null,null,false,[[store.storyEditions,i,entry]]);
     }
-  } catch { /* ignore */ }
+    simulationEpoch++;
+    try {
+      const tk = diagTraceSuite?.store?.beginOperation({ kind: 'manual_action', floorHint: i, isolated: true, config: diagTraceSuite.host?.readSafeConfig?.() });
+      if (tk) {
+        diagTraceSuite.collector?.recordRevision(tk, { withdrawn: !restore });
+        diagTraceSuite.collector?.recordPersistence(tk, { persistence: 'memory_only' });
+        diagTraceSuite.store.finishStoryPhase(tk, { outcome: 'completed' });
+      }
+    } catch { /* diagnostic only */ }
+    display(()=>{refs?.refresh?.();updateChrome()});
+    return '第 '+i+' 楼'+(restore?'已按本稿记录重新建图。':'已撤销，保留原文。')+'随酒馆下次正常保存。';
+  }};
 }
 
-async function onMessageSwipedOrEdited(messageId) {
+function latestGraphFloor(){
+  const store=ctxInfo()?.chatMetadata?.[CHAT_KEY];
+  if(!store?.storyEditions||previewFixture)return 0;
+  const keys=Object.keys(store.storyEditions);
+  for(let j=keys.length-1;j>=0;j--){
+    const page=commands.pages.previous(store,Number(keys[j]));
+    if(page?.confirmed||page?.muted)return Number(keys[j]);
+  }
+  return 0;
+}
+
+function withdrawRevision(store,index,tail=false,view=null,prior=null,firstTimed=false,extra=[]){
+  const state=store.state, s=settings();
+  let next=state?cloneGraph(state):null;
+  const outcome=next?commands.withdraw(core,next,index,tail):{};
+  retainedHistory.delete(store);
+  if(view && !view.page.muted && (prior||firstTimed) && !ctxInfo().chat[index]?.is_user)
+    next=commands.clock.record(next,ctxInfo().chat,index,view,timeContext(store,s),prior)||next;
+  if(next)commands.actions.refreshMail(next,ctxInfo().chat.length-1,false);
+  const report=store.lastSimReport;
+  const invalid=outcome.touched||outcome.limited||store.simLastTurn>=index||
+    (report?.ok&&report?.floor>=index)||
+    Boolean(store.summary&&!Number.isInteger(report?.floor)&&!(store.simLastTurn>=0));
+  const failedOld=!invalid&&report?.ok===false&&report.floor>=index;
+  const changes=[];
+  if(next&&!state)changes.push([store,'state',next]);
+  if(next&&state){
+    if(invalid)next.worldDigest='';
+    // Keep existing graph references live. Publish the validated copy and
+    // all related metadata in the same reversible change set.
+    for(const key of Object.keys(next))changes.push([state,key,next[key]]);
+    for(const key of Object.keys(state))if(!Object.hasOwn(next,key))changes.push([state,key,null,true]);
+  }
+  if(store.lastGraph?.floor>=index)changes.push([store,'lastGraph',null]);
+  if(invalid){
+    changes.push([store,'summary',''],[store,'lastSimReport',null],
+      [store,'simLastTurn',-1],[store,'simLastScene',''],
+      [store,'revisionImpact',{floor:index,limited:!!outcome.limited,retained:outcome.retained||0,summary:!!store.summary,
+        actions:!!outcome.touched,grants:!!outcome.stats?.grantsRemoved}]);
+  }
+  if(failedOld)changes.push([store,'lastSimReport',null]);
+  if(!publishChanges([...changes,...extra]))throw Error('当前存档无法安全更新');
+  if(invalid||failedOld){s.simLastResult=null;s.simLastSkip=null;}
+  s.lastGraph=store.lastGraph||null;
+  revisions.set(store,(revisions.get(store)||0)+1);
+  try { expectSuite?.progress?.invalidate?.(); expectSuite?.edit?.refresh?.(); } catch { /* ignore */ }
+  return outcome;
+}
+
+function recoveryNote(state){
+  const i=state?.living?.recoveryFloor;
+  return Number.isSafeInteger(i)?'第 '+i+' 楼超出完整快照范围。已核对可追溯的记录，旧目标和事件进度可能无法完整还原。已用额度保留。':'';
+}
+function revisionMessage(store){
+  const rec=commands.pages.local(store);
+  if(rec.fault)return '无法核实改稿结果。已暂停相关推进，请保留原档并检查选稿。';
+  if(rec.waiting)return '正在等待重写工作台确认最终稿，本次尚未计轮。';
+  if(rec.busy.size)return '正在核对改稿和相关记录。';
+  if(commands.pages.waiting(store,ctxInfo()?.chat))return '等待选稿完成或本稿变量确认，暂不推进。';
+  const note=store.revisionImpact;
+  if(!note)return '';
+  const parts=[note.summary?'上次摘要':'',note.actions?'相关行动':'',note.grants?'相关知情记录':''].filter(Boolean);
+  const scope=parts.length?parts.join('、'):'相关推进结果';
+  const kept=note.retained?'有独立依据的行动已保留。':'';
+  const pause=settings().simEnabled?'默认等下一次正常推进。':'自动推进已关闭。';
+  if(note.limited)return recoveryNote(store.state)+pause;
+  return '第 '+note.floor+' 楼已变更，'+scope+'已停用。'+kept+pause+'手动推进可能产生新的费用。';
+}
+function noteRevision(store,index,page){
+  const reason=page.stopped?'已停止的稿件未生效':page.pendingMvu?'变量尚未确认':
+    page.page.ignore?'旧建图块未沿用，等待新依据':page.blocked?'等待最终选稿':'已更新选稿，不重复计轮';
+  noteReceipt(store,index,reason);
+}
+
+function refreshTime(store,chat,i,view){
+  const {clock,withdraw,actions}=commands,original=store.state;
+  if(!clock.needsRefresh(store,chat,i))return false;
+  const affected=original?.facts?.some(f=>f.journey&&f.floor>=i)||original?.grants?.some(g=>g.transit&&g.knownAtFloor>=i)||
+    original?.actors?.some(a=>a.offstageEnd?.floor>=i)||original?.macroWorld?.chronicle?.some(c=>c.ruling?.floor>=i);
+  if(!affected)return clock.refresh(store,chat,i,view,timeContext(store));
+  const copy={...store,state:cloneGraph(original)};
+  if(!clock.refresh(copy,chat,i,view,timeContext(store)))return false;
+  const checked=withdraw(core,copy.state,i,false,true);
+  actions.refreshMail(copy.state,chat.length-1,false);
+  if(checked.touched||checked.stats.grantsRemoved)copy.state.worldDigest='';
+  const changes=Object.keys(copy.state).map(k=>[original,k,copy.state[k]]);
+  if(checked.touched||checked.stats.grantsRemoved){
+    changes.push([store,'summary',''],[store,'lastSimReport',null],
+      [store,'revisionImpact',{floor:i,limited:!!checked.limited,summary:!!store.summary,actions:checked.touched,grants:!!checked.stats.grantsRemoved}]);
+  }
+  if(!publishChanges(changes))throw Error('时间与后续结果无法一起更新');
+  if(checked.touched||checked.stats.grantsRemoved)settings().simLastResult=null;
+  return true;
+}
+
+async function onRevision(messageId,kind='edit',moved=null) {
+  display(()=>refs?.reflections?.clear());
+  const ctx=ctxInfo(),store=chatStore(),index=Number(messageId),chat=ctx?.chat;
+  if(!store||!Array.isArray(chat)||!Number.isInteger(index)||index<0||!chat[index]||!currentBoot())return;
+  const m=chat[index],pages=commands.pages,rec=pages.local(store);
+  const last=moved?.entry||pages.previous(store,index);
+  const prior=moved?moved.clock:commands.clock.previous(store,index)||(last?.muted&&last.holds?.find(h=>h.slot===last.slot)?.clock);
+  const user=m.is_user||m.role==='user';
+  if(!prior&&!user&&(m.is_system||m.role==='system'||serviceRow(m)))return;
+  const view=pages.inspect(store,chat,index,kind,last);
+  if(view.transaction)return;
+  const arriving=rec.arriving;
+  if(!moved&&!prior&&!view.last&&arriving?.floor===index){
+    // An edit notification is not a second receipt. A simultaneous rewrite
+    // or slot change must not apply the old block before admission.
+    const same=arriving.row===m&&!view.blocked&&!view.page.ignore;
+    if(same&&arriving.edited===undefined&&arriving.text===msgText(m)&&arriving.initial.key===view.page.key)return;
+    if(same&&arriving.initial.displayKey&&arriving.initial.displayKey===view.page.displayKey)
+      arriving.edited=msgText(m);
+    else{
+      simulationEpoch++;
+      rec.seen.set(index,{...arriving.initial,ignore:true});
+    }
+    return;
+  }
+  // A change to the opening timestamp also changes the following interval.
+  if(user && !prior && kind!=='delete' && commands.clock.previous(store,index+1) && chat[index+1]){
+    const next=pages.inspect(store,chat,index+1);
+    if(!next.changed && refreshTime(store,chat,index+1,next)){
+      simulationEpoch++;
+      revisions.set(store,(revisions.get(store)||0)+1);
+      display(()=>refs?.paintSim?.());
+    }
+  }
+  // Even a service-marked player row can remove the next floor's time
+  // anchor. Recheck that span first, but never adopt a payload from this row.
+  if(user&&!prior&&(serviceRow(m)||!m.is_user))return;
+  const request=rec.waiting?.floor===index?rec.waiting:null;
+  if(!view.changed&&!request&&!rec.fault&&!moved){
+    if(refreshTime(store,chat,index,view)){
+      simulationEpoch++;
+      revisions.set(store,(revisions.get(store)||0)+1);
+      display(()=>refs?.paintSim?.());
+    }
+    return;
+  }
+  const pending=rec.receiving;
+  const firstTimed=!moved&&!request&&!prior&&pending?.floor===index&&pending.epoch===simulationEpoch;
+  if((view.displayOnly||view.keepEdit||view.page.muted&&last?.muted&&view.page.slot===last.slot)&&!moved&&!rec.fault&&!rec.busy.has(index)&&
+     !commands.clock.needsRefresh(store,chat,index)){
+    // Fence all old writes, including an add/remove cycle. If the initial
+    // graph was still being built, finalize only the latest local selection.
+    simulationEpoch++;
+    revisions.set(store,(revisions.get(store)||0)+1);
+    if(request)rec.seen.set(index,view.page);
+    else if(store.storyEditions?writableField(store.storyEditions,index):writableField(store,'storyEditions'))
+      pages.save(store,index,view.page,m);
+    else if(view.keepEdit){rec.fault=true;noteReceipt(store,index,'无法保存本次选稿标识，原记录已保留。');return;}
+    if(firstTimed)
+      await pending.finishLocal(m,view,bindAdvance({watchState:false,receiptFloor:index}));
+    return;
+  }
+  if(!view.last&&!view.rev&&!request&&kind==='notice')return;
+  if(request&&view.rev&&!view.blocked){
+    delete rec.waiting;
+    return onStoryReceived(index,'normal',{studioFinal:true,noDispatch:kind==='variable'||kind==='reload'});
+  }
+  if(request&&!view.rev&&kind==='notice')return;
+  if(request&&!view.blocked)delete rec.waiting;
+  const ticket=Symbol();
+  rec.busy.set(index,ticket);
   simulationEpoch++;
-  const idx = Number(messageId);
-  if (!Number.isFinite(idx) || idx < 0) return;
+  try{
+    // An old operation may finish billing, but cannot publish into this page.
+    withdrawRevision(store,index,false,view,prior,firstTimed);
+    pages.save(store,index,view.page,m);
+    if(!view.page.muted&&storySpeaker(m)&&!view.blocked&&!core.onlyPayload(core.receiptText(msgText(m)))&&
+       (settings().autoGraph||currentBridgeContext(core).policy.parseHaroDelta)){
+      await onMessageReceived(index,{edition:view.page,rolled:true});
+    }
+    if(chatStore()!==store||rec.busy.get(index)!==ticket)return;
+    rec.fault=false;
+    noteRevision(store,index,view);
+  }catch{
+    rec.fault=true;
+  }finally{
+    if(rec.busy.get(index)===ticket)rec.busy.delete(index);
+    if(chatStore()===store)display(()=>{refs?.refresh?.();refs?.paintSim?.();updateChrome()});
+  }
+}
+
+async function onMessagesDeleted() {
+  display(()=>refs?.reflections?.clear());
+  const ctx=ctxInfo(),store=chatStore(),chat=ctx?.chat;
+  if(!store||!Array.isArray(chat))return;
+  simulationEpoch++;
+  const pages=commands.pages,rec=pages.local(store);
   try {
-    const s = settings();
-    const state = loadChatState();
-    const current=bindAdvance();
-    const c = await loadCore();
-    if (!current() || !ctxInfo()?.chat?.[idx]) return;
-    if (state) {
-      const removed = c.rollbackFloor(state, idx, { exact: true });
-      if (removed.macroChanged || removed.factsRemoved || removed.grantsRemoved || removed.actorsRemoved || removed.placesRemoved || removed.flagsRemoved) {
-        c.buildCanonical(state);
-        saveChatState(state, chatLastGraph());
-        c.logger?.info('graph', '重刷/编辑回滚楼层', { floor: idx, ...removed });
-      }
+    const moved=commands.clock.shifted(store,chat);
+    const turns=store.cadence?.floors?.length;
+    const q=initCadence();
+    if(q&&turns===q.floors.length+1&&turns%q.every===0&&store.lastCycle?.calls>0&&
+       store.lastCycle.cycle===q.cycle)q.undoneBoundary=turns;
+    pages.trim(store,chat.length);
+    withdrawRevision(store,chat.length,true);
+    // Studio replaces the source row before emitting the tail deletion.
+    // A native middle deletion may have moved more than the last row.
+    for(let i=0;i<chat.length;i++){
+      if(chatStore()!==store||ctxInfo()?.chat!==chat)return;
+      const prev=pages.previous(store,i);
+      if(moved.has(i)||prev&&chat[i]&&pages.read(chat[i]).key!==prev.key)await onRevision(i,'delete',moved.get(i));
     }
-    const { policy } = currentBridgeContext(c);
-    if (s.autoGraph || policy.parseHaroDelta) {
-      await onMessageReceived(idx);
-    } else {
-      refs?.refresh?.();
-      updateChrome();
+    display(()=>{refs?.refresh?.();refs?.paintSim?.();updateChrome()});
+  } catch {rec.fault=true;}
+}
+// An automatic review may stop without emitting a final replacement.
+// Only a later real user turn confirms the original in this case. Do not
+// turn a delayed confirmation into a retroactive model request.
+async function onNextUser(id){
+  display(()=>refs?.reflections?.clear());
+  const store=chatStore(),chat=ctxInfo()?.chat;
+  if(!store||!chat?.[id]?.is_user||serviceRow(chat[id])||commands.compat.temporary(chat[id]))return;
+  const rec=commands.pages.local(store),i=rec.waiting?.floor;
+  if(!Number.isInteger(i)||i>=Number(id)||!chat[i])return;
+  const view=commands.pages.inspect(store,chat,i);
+  if(view.transaction||view.blocked)return;
+  delete rec.waiting;
+  await onStoryReceived(i,'normal',{studioFinal:true,noDispatch:true});
+}
+async function checkDelayedVariables(store) {
+  if(!store)return;
+  const chat=ctxInfo()?.chat;
+  if(!chat)return;
+  for(const [key,page] of Object.entries(store.storyEditions||{})){
+    if(!page?.pendingMvu)continue;
+    const i=Number(key);
+    if(store!==chatStore()||ctxInfo()?.chat!==chat)return;
+    if(chat[i]&&commands.pages.inspect(store,chat,i).changed)await onRevision(i,'variable');
+  }
+}
+async function onMessageEdited(id){return onRevision(id,'edit')}
+async function onChangedRow(id){return onRevision(id,'notice')}
+
+function watchSelectedRows(){
+  const ctx=ctxInfo();
+  if(!Array.isArray(ctx?.chat) || (!ctx.chat.length && !peekChatStore()))return;
+  const store=chatStore();
+  if(!store)return;
+  const pages=commands.pages;
+  pages.seed(store,ctx.chat);
+  try{
+    for(const floor of commands.actions.lostChoices(store.state,ctx.chat))
+      withdrawRevision(store,floor);
+    if(commands.clock.recover(store,ctx.chat,timeContext(store)))
+      revisions.set(store,(revisions.get(store)||0)+1);
+  }catch{pages.local(store).fault=true}
+  initCadence();
+  // Reload checks previously tracked rows only. Never count or spend on load.
+  const keys=Object.keys(store.storyEditions||{});
+  if(!keys.length)return;
+  return (async()=>{
+    if(keys.some(k=>Number(k)>=ctx.chat.length))await onMessagesDeleted();
+    for(const key of keys){
+      if(chatStore()!==store||ctxInfo()?.chat!==ctx.chat)return;
+      const i=Number(key);
+      if(ctx.chat[i]&&(pages.inspect(store,ctx.chat,i).changed||commands.clock.needsRefresh(store,ctx.chat,i)))await onRevision(i,'reload');
     }
-  } catch { /* ignore */ }
+  })();
 }
 
 /* ───────── 界面 ───────── */
@@ -1700,17 +3496,7 @@ async function checkNotice(manual=false){
 const TEMPLATE = `
   <div class="we-panes">
     <div class="we-pane" data-tab="overview">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.11.4</summary>
-      <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
-      <button class="menu_button" id="we-rescan">重新检测</button>
-      <button class="menu_button" id="we-detach">清除失效关联缓存</button>
-      ${sw('we-news-auto','自动检查更新','每 12 小时读取 GitHub 公告，失败时尝试 jsDelivr，可关闭')}
-      <input id="we-news-repo" class="text_pole" placeholder="GitHub 公告仓库 owner/repo">
-      <button class="menu_button" id="we-news-check">检查更新</button>
-      <button class="menu_button" id="we-news-later">24 小时后提醒</button>
-      <button class="menu_button" id="we-news-ignore">忽略此版本</button>
-      <div id="we-news-text" style="white-space:pre-wrap"></div>
-      <a href="https://discord.com/channels/1134557553011998840/1580926617251745792" target="_blank" rel="noopener noreferrer">前往社区下载</a><button hidden type="button" class="menu_button" id="we-update-manager">链接安装 · 前往扩展管理更新</button></details>
+
       <div class="we-hero" id="we-hero">
         <div class="we-hero-top">
           <span class="we-pulse-dot" id="we-hero-dot"></span>
@@ -1722,11 +3508,82 @@ const TEMPLATE = `
         <div class="we-hero-actions">
           <button type="button" class="menu_button menu_button_small we-goto-canvas">✦ 关系星图</button>
           <button type="button" class="menu_button menu_button_small we-goto-sim">后台推进</button>
+          <button type="button" class="menu_button menu_button_small" id="we-reflections-open" aria-expanded="false" aria-controls="we-reflections-box">世界余响</button>
+          <button type="button" class="menu_button menu_button_small" id="we-expect-open" aria-expanded="false" aria-controls="we-expect-panel">世界期望</button>
           <button type="button" id="we-ooc-quick" class="menu_button menu_button_small">场外免打扰：关</button>
-          <button type="button" id="we-apply-recommended" class="menu_button menu_button_small we-btn-primary">一键套用安全推荐配置</button><small>开启自动建图、提取图谱块、系统标签遮蔽和缺席楼层保护。关闭用户在场判定与全知动态。保留推演档位、暖场、情感设置、API 和预算，可撤销。</small>
-          <button type="button" id="we-undo-safe" class="menu_button menu_button_small" disabled>撤销上次配置</button>
+
         </div>
       </div>
+      <section id="we-expect-panel" class="we-card we-expect-panel" hidden aria-label="世界期望">
+        <div class="we-expect-panel-head">
+          <strong>世界期望</strong>
+          <button type="button" class="menu_button menu_button_small" id="we-expect-collapse">收起</button>
+        </div>
+        <div id="we-expect-hint" class="we-expect-hint"></div>
+        <div id="we-expect-protection-summary" class="we-note"></div>
+        <div class="we-expect-panel-actions">
+          <button type="button" class="menu_button menu_button_small" id="we-expect-goto-policy">定位本档保护设置 →</button>
+        </div>
+        <div id="we-expect-edit-root">
+          <div class="we-expect-modes" role="group" aria-label="填写方式">
+            <button type="button" class="menu_button menu_button_small" id="we-expect-mode-smart" aria-pressed="true">智能整理</button>
+            <button type="button" class="menu_button menu_button_small" id="we-expect-mode-manual" aria-pressed="false">手动分类</button>
+          </div>
+          <div id="we-expect-smart-wrap">
+            <textarea id="we-expect-raw" class="text_pole" rows="2" maxlength="2000" placeholder="可留空。例如：开家面包店，偶尔冒险，不接救世任务"></textarea>
+            <div class="we-expect-row">
+              <select id="we-expect-channel" class="text_pole" aria-label="整理通道">
+                <option value="">请选择整理通道（未选不发送）</option>
+                <option value="side">副 API</option>
+                <option value="main">主 API（聊天补全）</option>
+              </select>
+              <button type="button" class="menu_button menu_button_small" id="we-expect-preview">预览外发与费用</button>
+              <button type="button" class="menu_button menu_button_small we-btn-primary" id="we-expect-send" disabled>确认发送整理</button>
+              <button type="button" class="menu_button menu_button_small" id="we-expect-cancel">取消</button>
+            </div>
+            <div id="we-expect-cost" class="we-note" hidden></div>
+            <pre id="we-expect-out-preview" class="we-expect-out" hidden></pre>
+            <div id="we-expect-draft" hidden></div>
+            <div class="we-expect-row">
+              <button type="button" class="menu_button menu_button_small we-btn-primary" id="we-expect-adopt" disabled>确认采用草稿</button>
+            </div>
+          </div>
+          <div id="we-expect-manual-wrap" hidden>
+            <div class="we-expect-row">
+              <select id="we-expect-manual-kind" class="text_pole" aria-label="条目分类">
+                <option value="goal">目标</option>
+                <option value="preference">偏好</option>
+                <option value="boundary">边界</option>
+              </select>
+              <input id="we-expect-manual-text" class="text_pole" type="text" maxlength="160" placeholder="填写一条期望（免费保存，不调用模型）">
+              <button type="button" class="menu_button menu_button_small we-btn-primary" id="we-expect-manual-add">添加</button>
+            </div>
+          </div>
+          <div id="we-expect-status" class="we-note" role="status" aria-live="polite"></div>
+          <div id="we-expect-items"></div>
+        </div>
+      </section>
+      <section id="we-reflections-box" hidden aria-label="世界余响">
+        <div class="we-ref-row"><strong>世界余响</strong><button type="button" class="menu_button" id="we-reflections-close">收起</button></div>
+        <p>场外回顾 · 只读当前分支。楼号表示记录位置。查看不会推进剧情或调用模型。</p>
+        <div class="we-ref-tabs" role="group" aria-label="回顾范围">
+          <button type="button" class="menu_button" id="we-reflections-people">故人后来</button>
+          <button type="button" class="menu_button" id="we-reflections-causes">因果脉络</button>
+          <button type="button" class="menu_button" id="we-reflections-world">世界变迁</button>
+          <button type="button" class="menu_button" id="we-reflections-others">未曾相遇</button>
+          <button type="button" class="menu_button" id="we-reflections-uncertain">传闻与推测</button>
+        </div>
+        <div class="we-ref-row">
+          <input id="we-reflections-query" class="text_pole" type="search" maxlength="80" autocomplete="off" aria-label="查找当前分类" placeholder="人物或事件关键词">
+          <button type="button" id="we-reflections-search" class="menu_button">查找</button>
+          <button type="button" id="we-reflections-refresh" class="menu_button">刷新</button>
+        </div>
+        <div class="we-ref-row"><span id="we-reflections-status" role="status"></span>
+          <button type="button" id="we-reflections-prev" class="menu_button">上一页</button>
+          <button type="button" id="we-reflections-next" class="menu_button">下一页</button>
+        </div>
+        <div id="we-reflections-body"></div>
+      </section>
       <div class="we-metrics">
         <button type="button" class="we-metric" data-jump-sub="actors"><b id="we-m-actors">0</b><span>在图角色</span></button>
         <button type="button" class="we-metric" data-jump-sub="places"><b id="we-m-places">0</b><span>地点锚点</span></button>
@@ -1740,19 +3597,12 @@ const TEMPLATE = `
         </div>
         <div class="we-warn">存档保护已开启。图谱随酒馆下一次正常保存写入，手动操作后立即刷新或切档可能丢失未保存的图谱进度。请勿多端同时编辑同一聊天。</div>\n        <div id="we-overview-pulse" class="we-pulse-grid"><div class="we-empty">（加载中）</div></div>
       </div>
-      <div class="we-card">
-        <h4>运行状态</h4>
-        <div id="we-status" class="we-kv-list"><div class="we-empty">（加载中）</div></div>
-      </div>
-      <div class="we-card">
-        <h4>最近一次建图</h4>
-        <div id="we-graph" class="we-box"><div class="we-empty">（还没有建图记录）</div></div>
-      </div>
+
     </div>
 
     <div class="we-pane" data-tab="api">
       <div class="we-card">
-        <h4>副 API 概览（插件专用，不占主线额度）</h4>
+        <h4>副 API 用量</h4>
         <div id="we-api-summary" class="we-kv-list"><div class="we-empty">（加载中）</div></div>
         <div class="we-grid-2" style="margin-top:8px">
           <div class="we-field">
@@ -1763,6 +3613,11 @@ const TEMPLATE = `
             <button type="button" id="we-prov-import-haro" class="menu_button" style="display:none">从哈罗记忆库导入总结接口</button>
           </div>
         </div>
+        <div class="we-grid-2">
+          <label class="we-field">单次输入预算（0 不限）<input id="we-input-cap" class="text_pole" type="number" min="0" step="1"></label>
+          <label class="we-field">每日费用预算（元，0 不限）<input id="we-cost-cap" class="text_pole" type="number" min="0" step="0.000001"></label>
+        </div>
+        <div class="we-note">按本机日期计算，三种安装方式在同一浏览器和酒馆地址下共用。输入按 UTF-8 字节数加 64 预留，缺用量回执保留整笔估算。限额只管插件副请求，正文主请求及渠道额外开销请另行核对。</div>
       </div>
       <div class="we-card">
         <h4>副 API 存档</h4>
@@ -1798,7 +3653,15 @@ const TEMPLATE = `
             </select>
             <button type="button" id="we-prov-fetch-models" class="menu_button">读取模型</button>
           </div>
-          ${sw('we-prov-stream', '使用流式请求（SSE）', '默认开启，兼容 pg / gg 等反代防止非流返回空正文')}
+          ${sw('we-prov-stream', '使用流式请求（SSE）', '中断或截断的回复不会写入')}
+          <details><summary>直连价格与金额预算</summary>
+            <div class="we-grid-2">
+              <label class="we-field">输入最高价（元 / 百万 Token）<input id="we-in-price" type="number" min="0" step="0.001" class="text_pole"></label>
+              <label class="we-field">输出最高价（元 / 百万 Token）<input id="we-out-price" type="number" min="0" step="0.001" class="text_pole"></label>
+            </div>
+            <label><input id="we-price-confirm" type="checkbox"> 已核实本端点和模型只按上述单价或更低价格收费，遵守输入估算及输出上限</label>
+            <div class="we-note">填好后保存配置。更换渠道、模型或密钥后需重新确认。开启金额预算时，配置档、缺少价格依据或当日存在未定价请求都会暂停发送。这里只能估算本地用量。</div>
+          </details>
         </div>
         <div id="we-prov-profile" style="display:none">
           <div class="we-row">
@@ -1810,7 +3673,7 @@ const TEMPLATE = `
           <label for="we-prov-max-tokens" class="we-label">输出上限 (max_tokens)</label>
           <input id="we-prov-max-tokens" class="text_pole" type="number" min="1024" max="32768" step="512" value="4096">
         </div>
-        <div class="we-note" style="margin:-2px 0 8px">非思考/Flash 模型默认 4096 即可；用 <code>deepseek-reasoner</code> 等思考模型会自动抬高至 ≥8192 并支持超限自动加倍重试（或改用 <code>deepseek-chat</code> 更快更省）。</div>
+        <div class="we-note">推进按设置发送，至少 3072。回填至少 2000，补漏至少 3600，连接测试 1024。不会自动加大、换模型或重发。</div>
         <div class="we-row">
           <button type="button" id="we-prov-test" class="menu_button">测试连接</button><small>测试使用编辑中的配置，后台推进使用已启用的配置。</small>
           <button type="button" id="we-prov-save" class="menu_button we-btn-primary">保存配置</button>
@@ -1820,12 +3683,8 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="graph">
-      <div class="we-card">
-        <h4>自动建图</h4>
-        ${sw('we-autograph', '每轮追加建图规则', '在正文结尾附带 <ep_delta> 记录新事实，不额外发请求')}
-        ${sw('we-strip-extra', '备份建图块至消息元数据', '保留聊天原文，仅在显示和发送副本中隐藏建图块')}
-      </div>
-      <div class="we-card">
+
+      <div class="we-card we-atlas-browser">
         <div class="we-card-head">
           <h4>图谱浏览</h4>
           <div id="we-browser-tabs" class="we-subtabs">
@@ -1904,6 +3763,33 @@ const TEMPLATE = `
         <div id="we-browser-list" class="we-browser-list"><div class="we-empty">当前还没有图谱数据。</div></div>
       </div>
       <div class="we-card">
+        <h4>自动建图</h4>
+        ${sw('we-autograph', '每轮追加建图规则', '在正文结尾附带 <ep_delta> 记录新事实，不额外发请求')}
+        ${sw('we-strip-extra', '备份建图块至消息元数据', '保留聊天原文，仅在显示和发送副本中隐藏建图块')}
+      </div>
+      <div class="we-card">
+        <details class="we-details" id="we-copy-details">
+          <summary>旧档续玩 · 创建安全副本</summary>
+          <div class="we-details-body">
+            <div class="we-note">仅在本机处理，不调用模型，不写原档。副本包含完整聊天，请妥善保管。</div>
+            <div class="we-row" style="flex-wrap:wrap">
+              <button type="button" id="we-copy-live" class="menu_button">读取已保存的聊天</button>
+              <button type="button" id="we-copy-pick" class="menu_button">选择原档</button>
+              <input type="file" id="we-copy-source" hidden aria-label="选择原始聊天文件">
+              <input type="file" id="we-copy-result" hidden aria-label="选择需要核验的副本">
+            </div>
+            <div class="we-box" id="we-copy-status" role="status" aria-live="polite" style="white-space:pre-line"></div>
+            <div class="we-row" style="flex-wrap:wrap">
+              <button type="button" id="we-copy-save" class="menu_button we-btn-primary" disabled>下载续玩副本</button>
+              <button type="button" id="we-copy-repair" class="menu_button we-btn-primary" hidden disabled>确认修复选稿编号并下载副本</button>
+              <button type="button" id="we-copy-verify" class="menu_button" disabled>核验副本</button>
+              <button type="button" id="we-copy-reset" class="menu_button" disabled>取消并清空</button>
+            </div>
+            <div class="we-note">保存时请用新文件名。重新打开后，先选择同一份原档，再核验已下载的副本。不会自动导入或切换聊天。</div>
+          </div>
+        </details>
+      </div>
+      <div class="we-card">
         <details class="we-details" id="we-backfill-details">
           <summary>旧存档增量回填（副 API · 断点续传）</summary>
           <div class="we-details-body">
@@ -1921,7 +3807,7 @@ const TEMPLATE = `
             </div>
             <div class="we-grid-2">
               <div class="we-field" id="we-bf-recent-wrap" style="display:none">
-                <label for="we-bf-recent">最近扫描楼数（30~300）</label>
+                <label for="we-bf-recent">最近扫描楼数（10~500）</label>
                 <input id="we-bf-recent" class="text_pole" type="number" min="10" max="500" step="10" value="80">
               </div>
               <div class="we-field">
@@ -1941,9 +3827,41 @@ const TEMPLATE = `
               <button type="button" id="we-bf-reset" class="menu_button">重置进度</button>
             </div>
             <div id="we-bf-prog" style="display:none"></div>
-            <div id="we-bf-out" class="we-box"><div class="we-empty">（适合中途开启本插件的老存档；自动跳过已建图楼层，逐批更新图谱，随酒馆下一次正常保存。立即刷新或切档可能丢失本轮进度）</div></div>
+            <div id="we-bf-receipt" role="status" aria-live="polite" style="white-space:pre-line"></div>
+            <div id="we-bf-out" class="we-box" style="white-space:pre-line"><div class="we-empty">（适合中途开启本插件的老存档；自动跳过已建图楼层，逐批更新图谱，随酒馆下一次正常保存。立即刷新或切档可能丢失本轮进度）</div></div>
           </div>
         </details>
+      </div>
+      <div class="we-card">
+        <h4>单楼建图</h4>
+        <p class="we-note">定稿后手改正文会保留原记录。要纠正这一楼，请先撤销建图。楼层编号与事实列表中的 # 一致。</p>
+        <div class="we-row">
+          <label for="we-graph-floor">楼层</label>
+          <input class="text_pole" id="we-graph-floor" type="number" inputmode="numeric" min="1" step="1" placeholder="输入楼层编号">
+          <button type="button" class="menu_button" id="we-graph-withdraw">撤销本楼建图</button>
+          <button type="button" class="menu_button" id="we-graph-restore">重新建图</button>
+        </div>
+        <div id="we-graph-notice" role="status" aria-live="polite" class="we-note"></div>
+        <div class="we-row">
+          <button type="button" class="menu_button we-btn-primary" id="we-graph-accept" style="display:none">确认</button>
+          <button type="button" class="menu_button" id="we-graph-cancel" style="display:none">取消</button>
+        </div>
+      </div>
+      <div class="we-card">
+        <h4>剧情纠正</h4>
+        <div class="we-note">明确且唯一的纠正会自动应用。疑问只列在这里，确认前保留原记录。示例：更正：把“小周开红车”改成“小周开蓝车”。</div>
+        <div id="we-fix-count" role="status"></div>
+        <div id="we-fix-fields">
+          <div class="we-row"><button type="button" class="menu_button" id="we-fix-prev">上一条</button><button type="button" class="menu_button" id="we-fix-more">下一条</button></div>
+          <div class="we-note" id="we-fix-label"></div>
+          <label>原楼编号<input class="text_pole" type="number" min="0" step="1" id="we-fix-floor"></label>
+          <label>原说法<input class="text_pole" maxlength="90" id="we-fix-old"></label>
+          <label>更正内容<input class="text_pole" maxlength="90" id="we-fix-next"></label>
+          <div class="we-note">只停用能对应的旧说法。新内容还要有有效正文和人物知情依据。不改聊天与数据库。</div>
+          <div class="we-row"><button type="button" class="menu_button" id="we-fix-save">预览纠正</button><button type="button" class="menu_button" id="we-fix-ignore">忽略或撤销</button></div>
+          <div id="we-fix-preview" class="we-note" role="status"></div>
+          <button type="button" class="menu_button" id="we-fix-apply" style="display:none">确认本次操作</button>
+        </div>
       </div>
       <div class="we-card">
         <h4>图谱维护</h4>
@@ -1968,7 +3886,7 @@ const TEMPLATE = `
         ${sw('we-apply', '实际改写提示词（谨慎）', '开启后会在发送副本里遮蔽角色不该知道的句子')}
         <div id="we-apply-warn" class="we-warn" style="display:none">⚠️ 实际改写已开启：发送给 AI 的副本会遮蔽未获知内容（不会修改你的聊天存档）。</div>
         ${sw('we-onlysystem', '仅处理系统注入块', '关闭后也会按额外标签检查非系统消息')}
-        ${sw('we-tagged-only', '仅遮罩命中的记忆标签块（防误伤普通预设）', '开启后只检查带上方标签的块，跳过未加标签的普通系统提示词')}
+        ${sw('we-tagged-only', '限制关键词检查范围', '普通预设不按关键词改写。已定位的记忆片段与独立成行的秘密原句仍会按视角检查')}
         ${sw('we-floors', '近楼不在场改写', '发言视角当时不在场的剧情楼，发送副本替换为〔不在场〕')}
         ${sw('we-include-user', '在场视角包含玩家', '关闭时，世界卡只要有其他角色在场就会排除玩家独享秘密，防止 NPC 读心')}
         <div class="we-row">
@@ -2041,11 +3959,61 @@ const TEMPLATE = `
         </div>
         ${sw('we-wb-dict-enabled', '启用世界书随身人设字典（推荐）', '静态索引人物人设与别名（0 调用），后台推进时按需查阅，不再向图谱批量灌入未出场僵尸角色')}
         ${sw('we-wb-auto-activate', '正文提及角色时自动按需激活进图谱', '仅当聊天正文真正提到字典人物或别名时，自动建档并补齐别名归并（如 陈墨瞳 → 诺诺）')}
+        <div id="we-book-review" class="we-note"></div>
+        <button type="button" id="we-book-history" class="menu_button" disabled>本次沿用旧档人物经历</button>
         <div id="we-wb-dict-status" class="we-box we-out-pre">（正在索引当前角色关联世界书…）</div>
         <div class="we-row" style="margin-top:8px">
           <button type="button" id="we-wb-prune-zombies" class="menu_button we-btn-primary">清理旧存档未出场世界书僵尸角色</button>
         </div>
         <div id="we-wb-dict-out" class="we-note" style="margin-top:6px">只清理批量导入但 0 事实、0 认知边、0 暗线关联的僵尸条目，100% 保留所有活跃角色与全部剧情事实。</div>
+      </div>
+      <div class="we-card">
+        <details class="we-details" id="we-wa-panel">
+          <summary>世界资料 · 本地查阅、分析与推进框架</summary>
+          <div class="we-details-body">
+            <div class="we-row"><button type="button" id="we-wa-read" class="menu_button">读取本档资料（免费）</button><button type="button" id="we-wa-undo" class="menu_button">撤销本档索引</button></div>
+            <div class="we-note" id="we-wa-count"></div>
+            <input class="text_pole" id="we-wa-query" aria-label="搜索世界资料" placeholder="搜出处、条目、正文或已启用的分类与摘要">
+            <select class="text_pole" id="we-wa-item" aria-label="匹配的资料"></select>
+            <div class="we-box we-out-pre" id="we-wa-detail" style="max-height:16rem;overflow:auto;overflow-wrap:anywhere"></div>
+            <div class="we-row">
+              <button type="button" class="menu_button" id="we-wa-add">选中或移除这一条</button>
+              <button type="button" class="menu_button" id="we-wa-clear">清空选择</button>
+            </div>
+            <div id="we-wa-list" class="we-note"></div>
+            <label>一次深度分析
+              <select class="text_pole" id="we-wa-mode">
+                <option value="side">当前副 API</option><option value="main">酒馆主 API（聊天补全）</option>
+              </select>
+            </label>
+            <div class="we-note">所选正文可能包含隐私。请核对下方将发往模型的完整文本。两种通道都计入当前槽位及每日预算。取消后已发出的请求仍可能收费。</div>
+            <button type="button" class="menu_button" id="we-wa-preview">预览材料和费用（免费）</button>
+            <div class="we-box we-out-pre" id="we-wa-prompt" style="max-height:16rem;overflow:auto;overflow-wrap:anywhere"></div>
+            <div class="we-note" id="we-wa-cost"></div>
+            <div class="we-row"><button type="button" id="we-wa-send" class="menu_button" disabled>确认发送一次</button><button type="button" id="we-wa-cancel" class="menu_button">取消分析</button></div>
+            <div class="we-note" role="status" id="we-wa-status"></div>
+            <div class="we-note" id="we-wa-guide"></div>
+            <textarea class="text_pole" id="we-wa-edit" rows="5" aria-label="资料索引草稿" placeholder="每行一项，例如 r0|规则|只在港口开放期间通行"></textarea>
+            <button type="button" class="menu_button" id="we-wa-use">保存为本档索引</button>
+            <div class="we-wa-frame">
+              <h4>世界推进框架</h4>
+              <div class="we-note" id="we-wa-frame-state" role="status">默认只供本档搜索。读取本档资料后，可预览给推进模型的公开摘要。</div>
+              <div class="we-note">换档无需重建。手动、自动和宏观推进按需参考，轻量最多 2 条、常规 4 条、深度 8 条。无额外调用，输入费用可能增加。保存新索引会停用旧框架。</div>
+              <div class="we-row">
+                <button type="button" class="menu_button" id="we-wa-frame-preview">预览推进框架</button>
+                <button type="button" class="menu_button" id="we-wa-frame-stop" disabled>停用框架，保留索引</button>
+              </div>
+              <div id="we-wa-frame-review" hidden>
+                <div class="we-note">请核对出处、条件和隐私。以下摘要会按需提供给当前配置的推进模型。编号和出处只在本地显示。</div>
+                <div id="we-wa-frame-content" class="we-box we-out-pre" style="max-height:18rem;overflow:auto;overflow-wrap:anywhere" tabindex="0"></div>
+                <div class="we-row">
+                  <button type="button" id="we-wa-frame-use" class="menu_button we-btn-primary" disabled>用于后台推进</button>
+                  <button type="button" id="we-wa-frame-cancel" class="menu_button">取消</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
       <div class="we-card">
         <details class="we-details" id="we-book-legacy-details">
@@ -2168,11 +4136,15 @@ const TEMPLATE = `
         <details class="we-card" id="we-policy"><summary>当前存档 · 世界规则与情感保护</summary>
           ${sw('we-sim-allow-warmup','世界书暖场','仅放行具有因果证据的间接影响')}
           ${sw('we-l-romance','NPC 自主恋爱','保留既有关系')}
-          ${sw('we-l-protect','玩家感情保护','确认关系后保护，可额外指定名单')}
+          ${sw('we-l-protect','玩家感情保护','默认保护已有承诺，私下点名只保留机会')}
           ${sw('we-l-mutable','允许原作感情变化','必须由实际剧情推动')}
           ${sw('we-l-historyOnly','数据库仅导入纪要与纲要','配合世界书表格导入使用')}
           <label>点名放行（顿号分隔）<input class="text_pole" id="we-l-allow"></label>
-          <label>额外保护名单<input class="text_pole" id="we-l-protected"></label>
+          <label>私下想追求的人（顿号分隔）<input class="text_pole" id="we-l-protected"></label>
+          <div class="we-note">只限制后台新增的关系，不改原卡判定、好感和知情。明确婉拒或放弃后解除对应机会。没有发展意愿时可以留空。</div>
+          ${sw('we-l-allowDeath','允许后台推演重要人物死亡','仅限原卡允许且证据充分的情况。关闭不影响已发生的剧情。')}
+          <label>后台保护的人或事（用顿号分隔）<input class="text_pole" id="we-l-preserve" placeholder="人物名、店名、地点名"></label>
+          <div class="we-note">点名的人物也受寿终保护。店铺可以受损和停业，后台不能永久摧毁。名单不改变正文或原卡判定。</div>
           <label>当前世界或副本标识（留空自动）<input class="text_pole" id="we-l-world"></label>
           <label>副本小时 / 现实小时（0 自动）<input type="number" class="text_pole" id="we-l-ratio" min="0"></label>
           <label>剧情锁<select id="we-l-lock" class="text_pole"><option value="auto">自动</option><option value="on">锁定</option><option value="off">已离开副本</option></select></label>
@@ -2180,10 +4152,13 @@ const TEMPLATE = `
           <label>卡内事件<select id="we-l-parallel" class="text_pole"><option value="coop">协同</option><option value="native">原卡优先</option><option value="off">独立</option></select></label>
           <label>正文总预算（字符，0 跟随密度）<input id="we-l-budget" class="text_pole" type="number" min="0"></label>
           <pre class="we-note" id="we-l-audit" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>
+        <label class="we-field">本档计轮方式<select id="we-cadence-mode"><option value="standard">标准</option><option value="relaxed">宽松（兼容正文美化）</option></select></label>
+        <div id="we-revision" class="we-note" hidden></div>
         <div id="we-cadence" class="we-hint" style="white-space:pre-line"></div>
-        <div class="we-hint">发送前按输入字节和最大输出预留。无用量回执按估算统计，宿主附加内容及内部重试可能未计入。手动推进不改变周期。</div>
+        <div class="we-hint">先为完整任务预留，缺回执保留估算。手动推进不改变周期。失败后请先查看原因，再决定是否重新发起。</div>
         <div class="we-row">
-          <button type="button" id="we-sim-run" class="menu_button we-btn-primary">手动推进 / 失败后重试</button>
+          <button type="button" id="we-sim-run" class="menu_button we-btn-primary">手动推进</button>
+          <button type="button" id="we-sim-stop" class="menu_button">停止本档推进</button>
           <button type="button" id="we-sim-purge-protag" class="menu_button">清理误推主角事件</button>
           <button type="button" id="we-sim-clear" class="menu_button">清除推演事实</button>
         </div>
@@ -2203,7 +4178,8 @@ const TEMPLATE = `
         </div>
         <div class="we-row">
           <button type="button" id="we-macro-run" class="menu_button">手动推一次宏观事件</button>
-          <button type="button" id="we-macro-clear" class="menu_button">清空宏观事件</button>
+          <button type="button" id="we-macro-stop" class="menu_button">停止本档推进</button>
+          <button type="button" id="we-macro-clear" class="menu_button">清空宏观事件及相关后台判定</button>
         </div>
         <div id="we-macro-out" class="we-note" style="margin:6px 0"></div>
         <div id="we-macro-list" class="we-arc-list"><div class="we-empty">（当前暂无宏观事件：每 2 次世界推进会自动生成/推进）</div></div>
@@ -2255,6 +4231,10 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="bridge">
+      <details class="we-card ww-home-advanced" id="we-quick-safe"><summary>安全配置与撤销</summary>
+          <button type="button" id="we-apply-recommended" class="menu_button menu_button_small we-btn-primary">一键套用安全推荐配置</button><small>开启自动建图、提取图谱块、系统标签遮蔽和缺席楼层保护。关闭用户在场判定与全知动态。保留推演档位、暖场、情感设置、API 和预算，可撤销。</small>
+          <button type="button" id="we-undo-safe" class="menu_button menu_button_small" disabled>撤销上次配置</button>
+      </details>
       <div class="we-card">
         <div class="we-card-head">
           <h4>原版「哈罗记忆库」桥接状态</h4>
@@ -2276,7 +4256,7 @@ const TEMPLATE = `
         ${sw('we-bridge-yield-delta', '协作时让渡主线建图规则', '开启后检测到原版哈罗时不再注入 <ep_delta>，避免与 <ta_graph_delta> 双重出块')}
         ${sw('we-bridge-parse-haro', '自动兼读 <ta_graph_delta> 与 <graph_op>', '收到消息时顺手吸收哈罗建图结果（0 额外请求）')}
         ${sw('we-bridge-yield-floor', '协作时让渡近楼不在场改写', '避免与哈罗重复把缺席楼层替换成占位文本')}
-        ${sw('we-bridge-skip-prompts', '放行哈罗注入的记忆提示块', '白名单跳过 <epistemic_long_term_memory> / <private_memory> / <narrator_memory>')}
+        ${sw('we-bridge-skip-prompts', '自动协作时放行哈罗记忆块', '哈罗启用且自动协作时优先由它处理。发送前仍核对禁见原文和同一句内多条线索唯一命中的改述。其他情况照常检查。')}
       </div>
 
       <div class="we-card">
@@ -2313,6 +4293,25 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.0</summary>
+      <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
+      <button class="menu_button" id="we-rescan">重新检测</button>
+      <button class="menu_button" id="we-detach">清除失效关联缓存</button>
+      ${sw('we-news-auto','自动检查更新','每 12 小时读取 GitHub 公告，失败时尝试 jsDelivr，可关闭')}
+      <input id="we-news-repo" class="text_pole" placeholder="GitHub 公告仓库 owner/repo">
+      <button class="menu_button" id="we-news-check">检查更新</button>
+      <button class="menu_button" id="we-news-later">24 小时后提醒</button>
+      <button class="menu_button" id="we-news-ignore">忽略此版本</button>
+      <div id="we-news-text" style="white-space:pre-wrap"></div>
+      <a href="https://discord.com/channels/1134557553011998840/1580926617251745792" target="_blank" rel="noopener noreferrer">前往社区下载</a><button hidden type="button" class="menu_button" id="we-update-manager">链接安装 · 前往扩展管理更新</button></details>
+      <div class="we-card">
+        <h4>运行状态</h4><div class="we-note" id="we-runtime-summary"></div>
+        <div id="we-status" class="we-kv-list"><div class="we-empty">（加载中）</div></div>
+      </div>
+      <div class="we-card">
+        <h4>最近一次建图</h4>
+        <div id="we-graph" class="we-box"><div class="we-empty">（还没有建图记录）</div></div>
+      </div>
       <div class="we-card">
         <div class="we-card-head">
           <h4>运行日志</h4>
@@ -2323,12 +4322,15 @@ const TEMPLATE = `
             <button type="button" class="we-subtab" data-lvl="info">信息</button>
           </div>
         </div>
+        <div id="we-diag-ops-box" class="we-box"></div>
         <div class="we-row">
           <button type="button" id="we-diag-export" class="menu_button we-btn-primary">导出完整诊断包</button>
           <button type="button" id="we-diag-copy" class="menu_button">复制诊断摘要</button>
           <button type="button" id="we-log-export" class="menu_button">导出日志</button>
           <button type="button" id="we-log-clear" class="menu_button we-btn-danger">清空</button>
         </div>
+        <div id="we-diag-preview-box" class="we-box" hidden></div>
+        <div id="we-diag-status"></div>
         <div id="we-log" class="we-box we-log-list"><div class="we-empty">（暂无日志）</div></div>
       </div>
     </div>
@@ -2343,6 +4345,7 @@ function renderReportHtml(rep) {
   const flagTxt = rep.applied ? '已改写' : (rep.changed ? '可改写（未应用）' : '无可改写');
   const head = [
     `<span class="we-chip ${flagCls}">${flagTxt}</span>`,
+    rep.memoryStop ? '<span class="we-chip we-chip-warn">'+escHtml(memoryStopNotice[rep.memoryStop]||'请检查重复注入')+'</span>' : '',
     `<span class="we-chip">${escHtml(rep.at || '')}</span>`,
     `<span class="we-chip">类型 ${escHtml(rep.type || '?')}</span>`,
     rep.haroCoop ? '<span class="we-chip we-chip-accent">哈罗协作</span>' : '',
@@ -2360,8 +4363,10 @@ function renderReportHtml(rep) {
 
   const items = rep.blocks.map(b => {
     const stageTag = b.stage ? ` · ${b.stage}` : '';
-    const statusChip = b.changed
-      ? `<span class="we-chip we-chip-warn">遮 ${b.maskedCount} 句</span>`
+    const statusChip = b.reason==='memory:stale' ? '<span class="we-chip we-chip-warn">来源已变化，已放弃关联</span>'
+      : b.uncertain ? '<span class="we-chip we-chip-warn">来源位置不唯一，未自动改写</span>' : b.changed
+      ? `<span class="we-chip we-chip-warn">遮 ${b.maskedCount} 处${b.partialCoverage?'，换词复述仍可能漏检':''}</span>`
+      : b.partialCoverage ? '<span class="we-chip">未改写，换词复述可能漏检</span>'
       : '<span class="we-chip we-chip-ok">无变化</span>';
     const quotes = (b.masked || []).slice(0, 4).map(m =>
       `<div class="we-masked-quote">${escHtml(m.sentence)} ${m.blockedBy.map(id => `<span class="we-chip">${escHtml(id)}</span>`).join('')}</div>`,
@@ -2370,6 +4375,16 @@ function renderReportHtml(rep) {
   }).join('');
 
   return `<div class="we-report-head">${head}</div>${meta}${items}`;
+}
+
+const heldGraphReason='选稿与建图依据不一致，未沿用旧建图块';
+function graphReportForDisplay() {
+  const store=peekChatStore(),graph=store?.lastGraph;
+  // Older builds used a JSON error for ignored revisions. Correct only
+  // the readout when the same chat still records the reason for withholding.
+  if(graph?.reason==='JSON 解析失败'&&store.storyEditions?.[graph.floor]?.ignore===true)
+    return {...graph,reason:heldGraphReason};
+  return graph||settings().lastGraph||null;
 }
 
 function renderGraphHtml(g) {
@@ -2394,29 +4409,94 @@ function renderGraphHtml(g) {
 let refs = null;
 function paintReport() { try { refs?.$report.html(renderReportHtml(settings().lastReport)); } catch { /* ignore */ } }
 function paintGraphReport() {
-  try { refs?.$graph.html(renderGraphHtml(chatLastGraph() || settings().lastGraph)); } catch { /* ignore */ }
+  try { refs?.$graph.html(renderGraphHtml(graphReportForDisplay()));refs?.graphTools?.refresh();refs?.corrections?.refresh(); } catch { /* ignore */ }
 }
 
+// This panel is local. Revalidate both source rows and the chat on every action.
+function bindCorrections(root){
+  const el=id=>root.find('#we-fix-'+id);
+  let items=[],index=0,owner,valid,floor,prepared;
+  function clear(){
+    items=[];index=0;prepared=null;valid=null;owner=null;
+    for(const k of ['old','next','floor'])el(k).val('');
+    el('preview').text('');el('label').text('');el('apply').hide();
+  }
+  function refresh(){
+    const store=ctxInfo()?.chatMetadata?.[CHAT_KEY];
+    if(owner!==store)clear();
+    owner=store;items=correctionRows(store).reverse();
+    const pending=items.filter(x=>x.mode==='pending');
+    el('count').text('待确认 '+pending.length+' · 已应用 '+items.filter(x=>x.mode==='confirmed'||x.mode==='auto').length);
+    el('fields').toggle(!!items.length);
+    if(!items.length){clear();return}
+    if(index>=items.length)index=0;
+    const item=items[index];
+    valid=bindAdvance();floor=item.at;prepared=null;
+    el('label').text((index+1)+' / '+items.length+' · 第 '+floor+' 楼 · '+
+      ({pending:'待确认',auto:'已自动应用',confirmed:'已确认',ignored:'已停用'})[item.mode]+' · '+item.input);
+    el('floor').val(item.from??'');el('old').val(item.old||'');el('next').val(item.value||'');
+    el('preview').text('');el('apply').hide();
+  }
+  function move(step){if(items.length){index=(index+step+items.length)%items.length;refresh()}}
+  el('prev').on('click',()=>move(-1));el('more').on('click',()=>move(1));
+  const notice=t=>el('preview').text(t);
+  const selection=()=>{
+    const ctx=ctxInfo(),item=items[index];
+    return item&&ctx?.chatMetadata?.[CHAT_KEY]===owner&&currentBoot()&&!previewFixture&&valid?.()&&
+      !commands.pages.waiting(owner,ctx.chat)&&!commands.pages.local(owner).fault&&
+      correctionRows(owner).some(x=>x.at===floor&&x.token===item.token);
+  };
+  const fields=()=>[String(el('floor').val()??'').trim(),String(el('old').val()??'').trim(),String(el('next').val()??'').trim()];
+  function prepare(action){
+    prepared=null;el('apply').hide();
+    if(!selection())return notice('聊天或选稿已变化，请重新查看。');
+    const input=fields(),[n,old,value]=input;
+    const next=commands.memory.decide(items[index],ctxInfo().chat,action,n?Number(n):NaN,old,value);
+    if(!next)return notice('请填写原楼编号、能在该楼找到的原说法和更正内容。');
+    if(action==='manual'){
+      const copy={...owner,memoryDecisions:{...owner.memoryDecisions,[floor]:next}};
+      if(!correctionRows(copy).some(x=>x.at===floor&&x.mode==='confirmed'))
+        return notice('原楼不是当前有效正文，或找不到原说法。');
+    }
+    prepared={next,input};el('apply').show();
+    notice(action==='manual'?'第 '+n+' 楼「'+old+'」改为「'+value+'」。只影响本分支后续读取。':'停用这条纠正，恢复使用有效原记录。');
+  }
+  el('save').on('click',()=>prepare('manual'));
+  el('ignore').on('click',()=>prepare('ignore'));
+  el('apply').on('click',()=>{
+    if(!prepared||!selection()||fields().some((v,i)=>v!==prepared.input[i]))return notice('内容已变化，请重新预览。');
+    if(!publishChanges([[owner,'memoryDecisions',{...owner.memoryDecisions,[floor]:prepared.next}]]))return notice('本档不可写，未修改。');
+    simulationEpoch++;revisions.set(owner,(revisions.get(owner)||0)+1);
+    display(()=>refs?.reflections?.clear());
+    refresh();notice('已应用，随酒馆下次正常保存。未调用模型。');
+  });
+  return {refresh,clear};
+}
 async function buildPanel() {
-  const [c, graphUi, avatarUi] = await Promise.all([
+  const [c, graphUi, avatarUi, backfillUi, graphTools, recap, recapUi] = await Promise.all([
     loadCore(),
     import(coreUrl('./src/ui/graph_canvas.mjs')),
     import(coreUrl('./src/ui/avatars.mjs')),
+    loadBackfillPanel(),
+    import(coreUrl('./src/ui/graph-tools.mjs')),
+    import(coreUrl('./src/core/application/reflections.mjs')),
+    import(coreUrl('./src/ui/reflections.mjs')),
   ]);
   const $ = jQuery;
   const $root = $(TEMPLATE);
   const s = settings();
 
   let preview;
-  const fields=['romance','protect','mutable','historyOnly','allow','protected','world','ratio','lock','genre','parallel','budget','warm'];
-  const flag=k=>['romance','protect','mutable','historyOnly','warm'].includes(k);
+  const fields=['romance','protect','mutable','historyOnly','allow','protected','allowDeath','preserve','world','ratio','lock','genre','parallel','budget','warm'];
+  const flag=k=>['romance','protect','mutable','historyOnly','allowDeath','warm'].includes(k);
   const field=k=>$root.find(k==='warm'?'#we-sim-allow-warmup':'#we-l-'+k);
   const renderPolicy=()=>{
-    const store=chatStore();if(!store)return;
-    const p=c.preferences(store),l=store.state?.living;
-    for(const k of fields)if(flag(k))field(k).prop('checked',!!p[k]);else field(k).val(p[k]??'');
+    const store=peekChatStore()||{};
+    const p=c.preferences({ ...store }),l=store.state?.living;
+    for(const k of fields)if(flag(k))field(k).prop('checked',k==='allowDeath'?p[k]!==false:!!p[k]);else field(k).val(p[k]??'');
     const env=l?.boundary?.env;
     const a=l?.audit||{};
+    const injected=feedbackUsage.get(ctxInfo()?.chatMetadata)??a.injected??0;
     const bb=c.detectBaiBaiEnvironment({globalObj:globalThis});
     let qq='未安装';try{qq=globalThis.qqj_v3_public_bridge_v1?.getStatus()?.status||qq}catch{qq='未就绪'}
     const parallel=ctxInfo()?.chat?.some(c.parallelFloor);
@@ -2427,15 +4507,22 @@ async function buildPanel() {
       env?'世界 '+env.world+' ｜ '+(env.locked?'副本锁定':'未锁定')+' ｜ '+(env.hard?'复杂战斗':'通用规则'):'规则待确认'
     ].join('\n'));
     $root.find('#we-l-audit').text(['本轮选角 '+(a.selected||0)+' ｜ 请求 '+(a.actual||0),
-      ...(a.decisions||[]),'待传播 '+(l?.signals?.filter(x=>!x.delivered).length||0)+' ｜ 待核实 '+(l?.review?.length||0),
+      ...(Number.isInteger(a.seedCount)?['本轮可追踪线索 '+a.seedCount+' 条（不代表已发生后续）']:[]),
+      ...(a.decisions||[]),'待传播 '+((l?.signals?.filter(x=>!x.delivered&&!Number.isSafeInteger(x.suggestedAt)).length||0)+(l?.mail?.length||0))+' ｜ 待核实 '+(l?.review?.length||0),
       ...(l?.review||[]).slice(-3).map(x=>'#'+x.floor+' '+x.reason+' '+x.detail),
-      ...(l?.worlds||[]).slice(-4).map(x=>x.name+' · 已知流逝 '+x.hours+'h，折算外界 '+(x.outsideHours??'未知')+'h'),
-      '最近注入 '+(a.injected||0)+' 字符（约 '+Math.ceil((a.injected||0)*0.8)+' Token）',a.preview||''].join('\n'));
+      ...commands.clock.describe(store.state),...(recoveryNote(store.state)?[recoveryNote(store.state)]:[]),
+      '最近注入 '+injected+' 字符（约 '+Math.ceil(injected*0.8)+' Token）',a.preview||''].join('\n'));
+    try { expectEntry?.refreshPanel?.(); } catch { /* ignore */ }
   };
   for(const k of fields)field(k).on('change',e=>{
     const store=chatStore();if(!store)return;
     const p=c.preferences(store);
     p[k]=flag(k)?e.target.checked:['ratio','budget'].includes(k)?Math.min(60000,Math.max(0,Number(e.target.value)||0)):String(e.target.value||'').trim().slice(0,300);
+    if(k==='protected'){
+      const at=Math.max(0,(ctxInfo()?.chat?.length||0)-1);
+      p.namedSince=Object.fromEntries(String(p[k]).split(/[、,，\n]/).map(n=>n.trim()).filter(Boolean)
+        .map(n=>[n,Number.isSafeInteger(p.namedSince?.[n])?p.namedSince[n]:at]));
+    }
     if(k==='budget'&&p[k])p[k]=Math.max(400,Math.trunc(p[k]));
     simulationEpoch++;saveChatState(store.state,store.lastGraph);renderPolicy();
   });
@@ -2444,25 +4531,37 @@ async function buildPanel() {
     const text=$root.find('#we-qqj-text').val()||'';
     try{
       const info=c.knotsPreview(globalThis.qqj_v3_public_bridge_v1,text);
-      preview={store:chatStore(),epoch:simulationEpoch,info,text};
+      preview={store:chatStore(),valid:bindAdvance(),info:cloneGraph(info),text};
       $root.find('#we-qqj-out').text('人物 '+info.people.map(x=>x.name).join('、')+' ｜ 地点 '+info.places.map(x=>x.name+'('+x.source+')').join('、'));
       $root.find('#we-qqj-import').prop('disabled',!(info.people.length+info.places.length));
     }catch{$root.find('#we-qqj-out').text('接口未就绪，请稍后再试。')}
   });
-  $root.find('#we-qqj-import').on('click',()=>{
+  async function importSource(output,command,describe) {
     const store=chatStore();
-    if(!store||preview?.store!==store||preview.epoch!==simulationEpoch||preview.text!==($root.find('#we-qqj-text').val()||''))return;
-    try{
-      const data=c.knotsPreview(globalThis.qqj_v3_public_bridge_v1,preview.text);
-      if(JSON.stringify(data)!==JSON.stringify(preview.info))throw Error();
-      const state=store.state||c.emptyState(),n=c.importKnots(state,data);
-      c.buildCanonical(state);saveChatState(state,store.lastGraph);preview=null;
-      $root.find('#we-qqj-out').text('只读导入完成，新增 '+n+' 项。');refs?.refresh?.();
-    }catch{$root.find('#we-qqj-out').text('快照已变，请重新预览。')}
+    if(!store){output.text('请先打开聊天。');return;}
+    const result=await commands.importData(command);
+    if(ctxInfo()?.chatMetadata?.[CHAT_KEY]!==store)return;
+    if(result.status!=='accepted'){
+      display(()=>output.text(result.reason||'记录已变化或不能写入，原档未改动。'));
+      return;
+    }
+    display(()=>output.text(describe(result.info)+' 已应用，等待酒馆保存。'));
+    for(const paint of [()=>fillSpeakers(loadChatState()),paintBrowser,paintGraphReport,paintStatus,
+       paintArcs,paintBridge,()=>refs?.backfill?.estimate(),refreshFillEstimate])display(paint);
+  }
+  $root.find('#we-qqj-import').on('click',async()=>{
+    const snapshot=preview,output=$root.find('#we-qqj-out');
+    const text=()=>$root.find('#we-qqj-text').val()||'';
+    if(!snapshot?.valid()||snapshot.text!==text()){output.text('记录已变，请重新预览。');return;}
+    preview=null;
+    $root.find('#we-qqj-import').prop('disabled',true);
+    const read=()=>c.knotsPreview(globalThis.qqj_v3_public_bridge_v1,snapshot.text);
+    await importSource(output,{kind:'knots',read,options:{expected:JSON.stringify(snapshot.info)},
+      watch:()=>[snapshot.valid(),text(),read()]},r=>'导入完成，新增 '+r.added+' 项。');
   });
   $root.find('#we-rescan').on('click',()=>{renderPolicy();paintBridge()});
   $root.find('#we-detach').on('click',()=>{
-    preview=null;wbDictCache={key:'',dict:null,sources:[]};$root.find('#we-qqj-out').text('');renderPolicy();paintBridge();
+    preview=null;invalidateBooks();$root.find('#we-qqj-out').text('');renderPolicy();paintBridge();
   });
   $root.find('#we-news-repo').val(s.newsRepo||'').on('change',e=>{s.newsRepo=e.target.value.trim();s.newsChecked=0;s.news=null;persistSettings()});
   if(!SCRIPT_MODE && WE_LINK_INSTALL) $root.find('#we-update-manager').prop('hidden',false).on('click',()=>{
@@ -2484,7 +4583,6 @@ async function buildPanel() {
   let editingAvatarActorId = null;
   let pendingDeleteActorId = null;
   let editingIdentityActorId = null;
-  let backfillStopFlag = false, backfillRunning = false;
 
   const paintIgnoredActors = () => {
     const st = activeState();
@@ -2543,10 +4641,19 @@ async function buildPanel() {
     doc: typeof document !== 'undefined' ? document : null,
   });
 
+  // Failed images in the list and avatar editor use the same label as the chart.
+  $root[0]?.addEventListener?.('error', e => {
+    const img = e.target;
+    if (!img?.matches?.('img.we-av-thumb')) return;
+    const mark = img.ownerDocument.createElement('span');
+    mark.className = 'we-av-thumb we-av-fallback';
+    mark.textContent = graphUi.nameMark(img.alt);
+    img.replaceWith(mark);
+  }, true);
   const renderThumbHtml = (name, url) => (
     url
       ? `<img class="we-av-thumb" src="${escHtml(url)}" alt="${escHtml(name)}">`
-      : `<span class="we-av-thumb we-av-fallback">${escHtml(String(name || '?').slice(0, 1))}</span>`
+      : `<span class="we-av-thumb we-av-fallback">${escHtml(graphUi.nameMark(name))}</span>`
   );
 
   const openAvatarEditor = aid => {
@@ -2556,7 +4663,7 @@ async function buildPanel() {
     editingAvatarActorId = actor.id;
     const vis = getAvatarResolver(st).resolve(actor);
     $root.find('#we-av-name').text(`${actor.name} · 头像设置`);
-    $root.find('#we-av-source').text(`当前来源：${AV_SRC_LABELS[vis.source] || '未设置头像（显示首字印记）'}`);
+    $root.find('#we-av-source').text(`当前来源：${AV_SRC_LABELS[vis.source] || '未设置头像（显示姓名星徽）'}`);
     $root.find('#we-av-preview').html(renderThumbHtml(actor.name, vis.url));
     $root.find('#we-av-url').val(vis.source === 'custom' && vis.url && !vis.url.startsWith('data:') ? vis.url : '');
     $root.find('#we-avatar-editor').show();
@@ -2577,8 +4684,10 @@ async function buildPanel() {
       if (normKey) s.customAvatars[normKey] = nextUrl;
     }
 
-    if (loadChatState() && st) saveChatState(st, chatLastGraph());
-    else persistSettings();
+    const store = chatStore();
+    if (st && store?.state === st && saveChatState(st, chatLastGraph())) {
+      appearance.set(store, (appearance.get(store) || 0) + 1);
+    }
     persistSettings();
 
     paintBrowser();
@@ -2649,6 +4758,7 @@ async function buildPanel() {
     const st = activeState();
     const q = String($root.find('#we-browser-search').val() || '').trim().toLowerCase();
     $browserList.toggleClass('we-browser-list-canvas', browserSub === 'canvas');
+    $browserList[0]?.closest?.('.we-atlas-browser')?.classList?.toggle('we-sky-open',browserSub === 'canvas');
     const avResolver = st ? getAvatarResolver(st) : null;
 
     if (browserSub === 'canvas') {
@@ -2656,7 +4766,9 @@ async function buildPanel() {
         try { if (browserSub === 'canvas') paintBrowser(); } catch { /* ignore */ }
       });
       graphUi.renderGraphCanvas($browserList[0], st, {
+        owner: peekChatStore() || st,
         query: q,
+        personaName: previewFixture ? '' : currentUserName(),
         avatarResolver: avResolver,
         onInspectActor: jumpToActorPerspective,
         onEditAvatar: openAvatarEditor,
@@ -2802,6 +4914,16 @@ async function buildPanel() {
 
   refs = {
     $report, $graph,
+    reflections:recapUi.bindReflections($root,()=>{
+      const ctx=ctxInfo(),store=ctx?.chatMetadata?.[CHAT_KEY];
+      if(!currentBoot()||previewFixture||ctx?.groupId!=null)return {blocked:true};
+      if(!store?.state)return {empty:true};
+      const cfg=timeContext(store,s).cfg;
+      return recap.readReflections({store,chat:ctx.chat,user:currentUserName(),core:c,
+        pages:commands.pages,compat:commands.compat,story:t=>c.extractStoryDigest(t,cfg)});
+    },escHtml),
+    corrections:bindCorrections($root),
+    graphTools:graphTools.bindGraphTools($root,{latest:latestGraphFloor,prepare:prepareGraphChange}),
     // 惰性包装：paintStatus / paintSim / paintArcs / paintProvider / paintBridge 是下面的 const
     paintStatus: () => paintStatus(),
     paintProvider: () => paintProvider(),
@@ -2810,9 +4932,38 @@ async function buildPanel() {
     paintArcs: () => paintArcs(),
     paintMacro: () => paintMacro(),
     paintBrowser: () => paintBrowser(),
-    refreshBooks: () => { fillBooks(); try { refreshFillEstimate(); } catch { /* ignore */ } try { paintWbDict(true); } catch { /* ignore */ } },
+    refreshBooks: () => { fillBooks(); try { refreshFillEstimate(); } catch { /* ignore */ } try { paintWbDict(false); } catch { /* ignore */ } },
     refresh: () => { fillSpeakers(activeState()); paintGraphReport(); paintProvider(); paintBridge(); paintStatus(); paintSim(); paintArcs(); paintMacro(); paintBrowser(); try { syncDeepOptsUi(); } catch { /* ignore */ } },
   };
+
+  try{refs.copyTools=await mountCopyTools($root,c)}
+  catch{$root.find('#we-copy-status').text('副本工具未能加载。请检查安装是否完整。')}
+  try{
+    const ctrl=await ensureExpectEntry();
+    if(ctrl&&expectUi){
+      expectUi.mountPanel($root[0],{onToggle:v=>ctrl.togglePanel(v),onOpenPolicy:()=>ctrl.openPolicy()});
+      ctrl.refreshPanel();
+    }
+    const suite=await ensureExpectSuite();
+    if(suite){
+      suite.editUi.mount($root[0],{
+        onMode:m=>suite.edit.setMode(m),
+        onChannel:ch=>suite.edit.setChannel(ch),
+        onRawInput:t=>suite.edit.setRawInput(t),
+        onPreview:()=>suite.edit.previewSort(),
+        onSend:()=>suite.edit.sendSort(),
+        onCancel:()=>suite.edit.cancel(),
+        onReviewDraft:(items,expected)=>suite.edit.reviewDraft(items,expected),
+        onAdopt:(items,expected)=>suite.edit.adoptDraft(items,{expected}),
+        onManualDraft:(k,t)=>suite.edit.setManualDraft(k,t),
+        onAdd:(k,t,tok)=>suite.edit.manualAdd(k,t,tok),
+        onUpdate:(id,k,t,tok)=>suite.edit.manualUpdate(id,k,t,tok),
+        onRemove:(id,tok)=>suite.edit.manualRemove(id,tok),
+      });
+      suite.edit.refresh();
+    }
+    void ensureDiagExport($root[0]);
+  }catch{/* ignore */}
 
   function buildSampleMemoFromState(state) {
     const facts = Array.isArray(state?.facts) ? state.facts : [];
@@ -2943,7 +5094,8 @@ async function buildPanel() {
     if (!st || !editingIdentityActorId || !srcId) return;
     const isSecret = $root.find('#we-id-secret').prop('checked') === true;
     const knownBy = String($root.find('#we-id-known-by').val() || '').split(/[,，、\s]+/).filter(Boolean);
-    const r = c.mergeActors?.(st, srcId, editingIdentityActorId, { isPublic: !isSecret, knownBy, setActive: isSecret });
+    const r = c.mergeActors?.(st, srcId, editingIdentityActorId, { isPublic: !isSecret, knownBy, setActive: isSecret, confirmed:true });
+    if (r && !r.ok) { globalThis.toastr?.warning?.(r.error); return; }
     if (r?.ok) {
       if (loadChatState()) saveChatState(st, chatLastGraph());
       else persistSettings();
@@ -2999,149 +5151,12 @@ async function buildPanel() {
   });
 
   // ── 旧存档增量回填 ──
-  const computeBackfillPlan = () => {
-    const ctx2 = ctxInfo();
-    const chat = Array.isArray(ctx2?.chat) ? ctx2.chat : [];
-    const st = activeState();
-    const mode = String($root.find('#we-bf-mode').val() || 'smart');
-    const recentFloors = parseInt($root.find('#we-bf-recent').val(), 10) || c.BACKFILL_RECENT_DEFAULT;
-    const maxBatches = parseInt($root.find('#we-bf-max-batches').val(), 10) || c.BACKFILL_DEFAULT_MAX_BATCHES;
-    const preferBaiBaiDigest = $root.find('#we-bf-use-baibai').prop('checked') !== false;
-    let baibaiHistory = null;
-    if (preferBaiBaiDigest) {
-      try {
-        baibaiHistory = globalThis.STBaiBaiBook?.getInjectedHistory?.() || globalThis.STBaiBaiBook?.getHistory?.() || null;
-      } catch {
-        baibaiHistory = null;
-      }
-    }
-    const tags = String(s.tagPatterns || '').split(/[,\n]/).map(x => x.trim()).filter(Boolean);
-    return {
-      chat,
-      st,
-      plan: c.planBackfill(chat, st, { mode, recentFloors, maxBatches, tagPatterns: tags, preferBaiBaiDigest, baibaiHistory }),
-    };
-  };
-
-  const renderBackfillPlanSummary = () => {
-    const { plan } = computeBackfillPlan();
-    const isRecent = plan.mode === 'recent';
-    $root.find('#we-bf-recent-wrap').toggle(isRecent);
-    $root.find('#we-bf-warn').toggle(Boolean(plan.warnFullTooLarge));
-
-    const summaryHint = plan.baibaiDigestBatches > 0
-      ? `含 ${plan.baibaiDigestBatches} 批柏宝书摘录（${plan.baibaiDigestNodes} 节点）`
-      : (plan.mode === 'smart'
-        ? (plan.hasSummaryBlocks
-          ? (plan.summaryBatchCount ? `含 1 批记忆总结（${plan.summaryBlockCount} 段）` : '记忆总结块已回填')
-          : '未检测到记忆总结块，将自动扫最近 60 楼')
-        : (plan.mode === 'recent' ? `从 #${plan.rangeStartFloor} 楼起` : `全量 0~#${Math.max(0, plan.totalChatFloors - 1)} 楼`));
-
-    const lines = [
-      `聊天共 ${plan.totalChatFloors} 楼 ｜ ${summaryHint} ｜ 已建图跳过 ${plan.skippedBuiltFloors} 楼`,
-      plan.totalBatches > 0
-        ? `待回填 ${plan.pendingFloors} 楼 → 共 ${plan.totalBatches} 批，本次计划跑 ${plan.plannedBatches} 批（约消耗 ${plan.plannedBatches} 次副 API）`
-        : '✅ 当前范围内已无待回填的新楼层。',
-    ];
-    $root.find('#we-bf-out').html(lines.map(l => `<div class="we-kv-row"><span class="we-kv-v" style="text-align:left">${escHtml(l)}</span></div>`).join(''));
-    return plan;
-  };
-
-  $root.find('#we-bf-mode, #we-bf-recent, #we-bf-max-batches, #we-bf-use-baibai').on('change', () => {
-    try { renderBackfillPlanSummary(); } catch { /* ignore */ }
-  });
-  $root.find('#we-bf-plan').on('click', () => {
-    renderBackfillPlanSummary();
-  });
-  $root.find('#we-bf-stop').on('click', () => {
-    backfillStopFlag = true;
-    $root.find('#we-bf-stop').text('正在停止…').prop('disabled', true);
-  });
-  $root.find('#we-bf-reset').on('click', () => {
-    const st = loadChatState();
-    if (!st) {
-      $root.find('#we-bf-out').text('当前聊天暂无图谱状态。');
-      return;
-    }
-    delete st.backfillMeta;
-    saveChatState(st, chatLastGraph());
-    $root.find('#we-bf-prog').hide().empty();
-    renderBackfillPlanSummary();
-    if (typeof toastr !== 'undefined') toastr.info('已重置本聊天回填断点记录');
-  });
-  $root.find('#we-bf-run').on('click', async () => {
-    const ctx2 = ctxInfo();
-    if (!ctx2?.chatMetadata || !Array.isArray(ctx2?.chat)) {
-      $root.find('#we-bf-out').text('没有打开的聊天，无法执行旧存档回填。');
-      return;
-    }
-    if (backfillRunning || !ctx2.chat.length) return;
-    let current=bindAdvance();
-    const valid=()=>!backfillStopFlag && current();
-    const prov = buildProvider(c,false,false,null,valid);
-    if (!prov.isConfigured()) {
-      $root.find('#we-bf-out').text('副 API 未配置：请先前往「副 API」页配置接口后再运行（绝不改用主线）。');
-      return;
-    }
-    const { chat, plan } = computeBackfillPlan();
-    if (!plan.batches.length) {
-      renderBackfillPlanSummary();
-      return;
-    }
-
-    const st = cloneGraph(loadChatState()) || c.emptyState();
-    const maxBatches = parseInt($root.find('#we-bf-max-batches').val(), 10) || c.BACKFILL_DEFAULT_MAX_BATCHES;
-    const $runBtn = $root.find('#we-bf-run');
-    const $stopBtn = $root.find('#we-bf-stop');
-    const $prog = $root.find('#we-bf-prog');
-    const $out = $root.find('#we-bf-out');
-
-    backfillStopFlag = false;
-    backfillRunning = true;
-    $runBtn.prop('disabled', true).text('回填中…');
-    $stopBtn.show().prop('disabled', false).text('停止');
-    $prog.show().html(renderQuotaBarHtml(0, plan.plannedBatches, '回填进度'));
-
-    try {
-      const res = await c.runBackfill({
-        provider: prov,
-        chat,
-        state: st,
-        plan,
-        maxBatches,
-        shouldStop: () => !valid(),
-        onBatch: async ({ index, total, state: curSt }) => {
-          if (!valid()) return;
-          saveChatState(cloneGraph(curSt), chatLastGraph());
-          current=bindAdvance();
-          $prog.html(renderQuotaBarHtml(index + 1, total, '回填进度'));
-          $out.text(`已更新第 ${index + 1}/${total} 批 · 当前图谱：角色 ${curSt.actors.length} / 事实 ${curSt.facts.length}`);
-        },
-      });
-
-      if (!valid()) { $out.text("回填已停止。未提交过期结果，已完成批次随酒馆下次正常保存。"); return; }
+  refs.backfill = backfillUi.attachBackfill({
+    root:$root, app:backfillApp, progress:renderQuotaBarHtml,
+    refresh:() => {
       fillSpeakers(loadChatState());
-      paintStatus();
-      paintProvider();
-      refs.paintArcs();
-      paintBrowser();
-
-      const summary = [
-        res.stopped ? `⏹️ 已停止（已完成 ${res.executedBatches} 批）` : `✅ 本轮回填结束，随酒馆下次正常保存（共调用副 API ${res.callsUsed} 次）`,
-        `新增：事实 +${res.factsAdded} ｜ 角色 +${res.actorsAdded} ｜ 地点 +${res.placesAdded} ｜ 关系 +${res.flagsAdded}`,
-        res.remainingBatches > 0 ? `剩余待补 ${res.remainingBatches} 批（可再次点「开始 / 继续回填」断点续跑）` : '本轮计划已执行，请检查失败数',
-        res.failures.length ? `失败 ${res.failures.length} 批（${res.failures[0].error}）` : '',
-      ].filter(Boolean).join('\n');
-      $out.text(summary);
-      if (log) log.info('backfill', '旧存档回填完成', { mode: res.mode, callsUsed: res.callsUsed, factsAdded: res.factsAdded, stopped: res.stopped });
-    } catch (err) {
-      $out.text(`回填失败：${err?.message || err}`);
-      if (log) log.error('backfill', '旧存档回填异常', { error: err?.message || String(err) });
-    } finally {
-      backfillRunning = false;
-      $runBtn.prop('disabled', false).text('开始 / 继续回填');
-      $stopBtn.hide();
-    }
+      paintStatus(); paintProvider(); refs.paintArcs(); paintBrowser();
+    },
   });
   $root.find('#we-av-close').on('click', () => {
     editingAvatarActorId = null;
@@ -3205,9 +5220,9 @@ async function buildPanel() {
     paintBrowser();
   });
 
-  $root.find('#we-autograph').on('change', e => { s.autoGraph = e.target.checked; persistSettings(); updateChrome(); });
+  $root.find('#we-autograph').on('change', e => { s.autoGraph = e.target.checked; persistSettings(); updateChrome(); checkExpectEntry(); });
   $root.find('#we-strip-extra').on('change', e => { s.stripDeltaToExtra = e.target.checked; persistSettings(); });
-  $root.find('#we-enabled').on('change', e => { s.interceptorEnabled = e.target.checked; persistSettings(); updateChrome(); });
+  $root.find('#we-enabled').on('change', e => { s.interceptorEnabled = e.target.checked; persistSettings(); updateChrome(); checkExpectEntry(); });
   $root.find('#we-apply').on('change', e => {
     s.apply = e.target.checked;
     syncWarn();
@@ -3251,7 +5266,9 @@ async function buildPanel() {
       const valid=bindAdvance({watchState:false});
       const sample=await loadFixture();
       if (!valid()) return;
+      refs?.reflections?.clear();
       previewFixture=sample;
+      expectEntry?.invalidate('preview');
       fillSpeakers(sample);
       paintStatus();
       refs.paintArcs();
@@ -3265,7 +5282,8 @@ async function buildPanel() {
     s.state = null; s.speaker = ''; s.lastReport = null; s.lastGraph = null;
     simulationEpoch++;
     const cleared=chatStore();
-    if(cleared){cleared.summary='';delete cleared.lastCycle;delete cleared.lastSimReport;delete cleared.simLastTurn;delete cleared.simLastScene;}
+    refs?.graphTools?.clear();refs?.corrections?.clear();
+    if(cleared){cleared.summary='';delete cleared.memoryDecisions;delete cleared.storyEditions;delete cleared.revisionImpact;delete cleared.lastCycle;delete cleared.lastSimReport;delete cleared.simLastTurn;delete cleared.simLastScene;}
     s.simLastResult=null;s.simLastSkip=null;
     saveChatState(null, null);
     persistSettings();
@@ -3279,17 +5297,24 @@ async function buildPanel() {
     if (!st) { $statsOut.text('当前聊天还没有图谱。'); return; }
     const ctx2 = ctxInfo();
     const chatLen = Array.isArray(ctx2?.chat) ? ctx2.chat.length : 0;
-    const removed = c.rollbackFloor(st, chatLen, { exact: false });
-    c.buildCanonical(st);
-    saveChatState(st, chatLastGraph());
-    fillSpeakers(st); paintGraphReport(); paintStatus(); paintBrowser();
+    const owner=chatStore();
+    if(previewFixture||!currentBoot()||!Array.isArray(ctx2?.chat)||!chatLen||!owner||commands.pages.waiting(owner,ctx2.chat)){
+      $statsOut.text('当前没有已确认的聊天，未执行清理。');return;
+    }
+    let removed;
+    try{
+      simulationEpoch++;
+      removed=withdrawRevision(owner,chatLen,true).stats;
+      commands.pages.trim(owner,chatLen);initCadence();
+    }catch{$statsOut.text('无法安全清理，请核对当前记录。');return}
+    fillSpeakers(st); paintGraphReport(); paintStatus(); paintBrowser();paintSim();paintMacro();
     $statsOut.text(`已按当前楼层（< ${chatLen}）清理：事实 -${removed.factsRemoved}｜认知边 -${removed.grantsRemoved}｜幽灵角色 -${removed.actorsRemoved}｜幽灵地点 -${removed.placesRemoved}｜关系 -${removed.flagsRemoved}`);
   });
 
   // ── 日志 ──
   const log = c.logger || null;
   const paintLog = () => {
-    const raw = (s.logs || []).filter(e => logFilter === 'all' || e.level === logFilter);
+    const raw = scopedLegacyLogs(s.logs).filter(e => logFilter === 'all' || e.level === logFilter);
     const list = raw.slice(-60).reverse();
     const $logEl = $root.find('#we-log');
     if (!list.length) {
@@ -3358,18 +5383,19 @@ async function buildPanel() {
     const heroTitle = !s.interceptorEnabled
       ? '边界拦截已暂停'
       : (bridge.policy.coopActive
-        ? '双开协作运行中 · 零额外主线消耗'
-        : (s.apply ? '防全知与世界推演全链路守卫中' : '当前仅只读诊断（未实际改写提示词）'));
+        ? '与哈罗协作中'
+        : (s.apply ? '知情边界已开启' : '当前仅只读诊断（未实际改写提示词）'));
     const heroSub = `主线：${mainModel} ｜ 副 API：${provReady ? provDesc : '未配置'} ｜ 视角：${s.perspectiveMode === 'strict' ? '严格在场' : '自动识别'}`;
     $root.find('#we-hero-dot').attr('data-kind', dotKind);
     $root.find('#we-hero-title').text(heroTitle);
-    $root.find('#we-hero-sub').text(heroSub);
+    $root.find('#we-hero-sub').text(s.perspectiveMode==='strict'?'严格在场':'自动识别视角');
+    $root.find('#we-runtime-summary').text(heroSub);
 
     // 世界脉搏快览卡
     const today = todayKey();
     const used = (s.simDailyDate === today ? s.simDailyCount : 0);
     const ripples = Array.isArray(cur?.publicRipples) ? cur.publicRipples.slice(-2).reverse() : [];
-    const activeArcs = cur ? c.ensureArcs(cur).filter(a => a.status === 'active').slice(0, 3) : [];
+    const activeArcs = Array.isArray(cur?.arcs) ? cur.arcs.filter(a => a.status === 'active').slice(0, 3) : [];
     const lastSim = s.simLastResult;
 
     const formatRippleText = x => {
@@ -3410,7 +5436,7 @@ async function buildPanel() {
     const rows = [
       ['主线模型（正文）', mainModel],
       ['运行方式', SCRIPT_MODE ? '酒馆助手脚本版（聊天补全 API；近楼不在场改写不可用）' : '酒馆扩展版（完整功能）'],
-      ['副 API（插件）', `${provDesc}（调用 ${s.providerStats?.calls || 0}｜成功 ${s.providerStats?.ok || 0}｜失败 ${s.providerStats?.fail || 0}）`],
+      ['副 API（插件）', `${provDesc}（调用 ${s.providerStats?.calls || 0}｜收到完整响应 ${s.providerStats?.ok || 0}｜失败 ${s.providerStats?.fail || 0}）`],
       ['建图与隔离', bridge.policy.yieldDeltaRule ? '哈罗协作：兼读 <ta_graph_delta> · 零额外调用' : (s.autoGraph ? (s.stripDeltaToExtra ? '自动建图开 · 保留原文' : '自动建图开 · 零额外调用') : '自动建图关')],
       ['生态桥接', bridgeDesc],
       ['图谱来源', loadChatState() ? `当前聊天（角色 ${st?.actors?.length || 0} / 地点 ${st?.places?.length || 0} / 事实 ${st?.facts?.length || 0}）` : (st ? '测试场景' : '空')],
@@ -3428,6 +5454,11 @@ async function buildPanel() {
   const saveSlot=(config)=>{
     const current=slot();
     if(config.url!==current.config.url||config.apiKey!==current.config.apiKey)delete current.models;
+    if(['model','url','mode','apiKey','profileId'].some(k=>(config[k]||'')!==(current.config[k]||''))){
+      delete config.prices;
+      $root.find('#we-price-confirm').prop('checked',false);
+      $root.find('#we-in-price, #we-out-price').val('');
+    }
     current.config={...config};
     if(s.activeSlot===editing)s.provider={...config};
     persistSettings();
@@ -3444,6 +5475,9 @@ async function buildPanel() {
     $root.find('#we-prov-stream').prop('checked', prov.stream !== false);
     $root.find('#we-prov-max-tokens').val(Number(prov.maxTokens) || 4096);
     $root.find('#we-api-limit').val(s.simDailyLimit);
+    $root.find('#we-price-confirm').prop('checked',prov.prices?.confirmed===true);
+    $root.find('#we-in-price').val(prov.prices?prov.prices.input/1000:'');
+    $root.find('#we-out-price').val(prov.prices?prov.prices.output/1000:'');
     const isProfile = (prov.mode === 'profile');
     $root.find('#we-prov-endpoint').toggle(!isProfile);
     $root.find('#we-prov-profile').toggle(isProfile);
@@ -3488,8 +5522,8 @@ async function buildPanel() {
       : '未配置完整（端点模式填地址+模型，配置档模式请选档）';
     $root.find('#we-api-summary').html([
       ['连接状态', statusDesc],
-      ['今日消耗', `${used} / ${s.simDailyLimit} 次`],
-      ['累计调用', `共 ${s.providerStats?.calls || 0} 次（成功 ${s.providerStats?.ok || 0}｜失败 ${s.providerStats?.fail || 0}）`],
+      ...commands.budgetUI.summary(s,today,editing),
+      ['累计调用', `共 ${s.providerStats?.calls || 0} 次（收到完整响应 ${s.providerStats?.ok || 0}｜失败 ${s.providerStats?.fail || 0}）`],
     ].map(([k, v]) =>
       `<div class="we-kv-row"><span class="we-kv-k">${escHtml(k)}</span><span class="we-kv-v">${escHtml(v)}</span></div>`,
     ).join('') + renderQuotaBarHtml(used, s.simDailyLimit));
@@ -3498,11 +5532,13 @@ async function buildPanel() {
   };
 
   $root.on('click', '.we-goto-api', () => { uiPanel?.setTab?.('api'); });
+  const recordLimits=()=>commands.budget.setLimits().catch(()=>$root.find('#we-prov-out').text('未能登记预算，请检查浏览器存储。'));
   $root.find('#we-api-limit').on('change', e => {
     const v = parseInt(e.target.value, 10);
     s.simDailyLimit = Number.isFinite(v) && v > 0 ? v : 40;
     e.target.value = s.simDailyLimit;
     $root.find('#we-sim-limit').val(s.simDailyLimit);
+    recordLimits();
     persistSettings();
     paintProvider();
     paintSim();
@@ -3538,7 +5574,8 @@ async function buildPanel() {
       profileName: String($root.find('#we-prov-profile-id option:selected').text() || ''),
       maxTokens,
       timeoutMs: 60000,
-      retry: 1,
+      retry:0,prices:commands.budgetUI.prices($root.find('#we-in-price').val(),
+        $root.find('#we-out-price').val(),$root.find('#we-price-confirm').prop('checked')),
     };
   };
 
@@ -3581,10 +5618,7 @@ async function buildPanel() {
       const res = await prov.listModels();
       if(serial!==requestSerial)return;
       slot().models = { url: normUrl, list: res.models.slice(0, 300), at: stamp() };
-      if (!String(slot().config.model || '').trim() && res.models.length) {
-        saveSlot({...slot().config,model:res.models[0]});
-        $root.find('#we-prov-model').val(res.models[0]);
-      }
+      // Listing models never authorizes selecting the first paid route.
       persistSettings();
       paintProvider();
       $root.find('#we-prov-out').text(`✅ 已读取 ${res.models.length} 个模型（${res.elapsedMs}ms），可在上方「可用模型」下拉切换或手填。`);
@@ -3631,20 +5665,27 @@ async function buildPanel() {
     if (typeof toastr !== 'undefined') toastr.success('副 API 配置已保存');
   });
   $root.find('#we-prov-test').on('click', async () => {
+    const button=$root.find('#we-prov-test');
+    if(button.prop('disabled'))return;
+    button.prop('disabled',true);
+    let prov;
     storeForm();
     persistSettings();
     const serial=requestSerial;
     $root.find('#we-prov-out').text('测试中…');
     try {
-      const prov = makeProvider();
+      prov=makeProvider();
       if (!prov.isConfigured()) throw new Error('还没配置完整（端点模式需要地址+模型，配置档模式需要选档）');
-      const r = await prov.complete({ prompt: '只回复两个字：可用', maxTokens: 1024, purpose: 'selftest' });
+      const r = await requestOnce(prov,{ prompt: '只回复两个字：可用', maxTokens: 1024, purpose: 'selftest' });
       if(serial!==requestSerial)return;
-      $root.find('#we-prov-out').text(`✅ 可用\n模型：${r.model || '(未知)'}\n耗时：${r.elapsedMs}ms\n回复：${String(r.text).slice(0, 80)}`);
+      if(!r.ok||r.incomplete)throw Error('回复不完整，请核对输出上限');
+      const tested=prov.getConfig();
+      const route=tested.mode==='profile'?'酒馆配置档 '+(tested.profileName||tested.profileId):'端点模型 '+tested.model;
+      $root.find('#we-prov-out').text(`✅ 可用\n测试配置（槽位 ${editing+1}）：${route}\n此处显示请求配置，服务端实际选模需核对回执。\n耗时：${r.elapsedMs}ms\n回复：${String(r.text).slice(0, 80)}`);
     } catch (e) {
-      $root.find('#we-prov-out').text('❌ 失败：' + (e?.message || e));
-      if (log) log.error('provider', '测试连接失败', { error: String(e?.message || e) });
-    }
+      if(serial!==requestSerial)return;
+      $root.find('#we-prov-out').text('测试失败，实发 '+(prov?.meter?.run.calls||0)+' 次。'+(e?.message||'未连接')+'。不会自动重发。');
+    }finally{button.prop('disabled',false)}
     persistSettings();
     paintProvider();
     paintLog();
@@ -3674,18 +5715,6 @@ async function buildPanel() {
     s.importBook = String(wanted || '');
   }
 
-  async function loadBookData(value) {
-    const ctx2 = ctxInfo();
-    if (!value) throw new Error('没有选择世界书');
-    if (value === '__embedded__') {
-      const cb = ctx2?.characters?.[ctx2?.characterId]?.data?.character_book;
-      if (!cb) throw new Error('角色卡没有内嵌世界书');
-      return cb;
-    }
-    const data = await ctx2.loadWorldInfo(value);
-    if (!data) throw new Error(`读不到世界书「${value}」`);
-    return data;
-  }
 
   const currentSchema = (det) => (s.schemaOverride || det.schema);
 
@@ -3695,11 +5724,13 @@ async function buildPanel() {
   const $fillStopBtn = $root.find('#we-fill-stop');
   $fillMaxBatches.val(String([1, 3, 5].includes(s.fillMaxBatches) ? s.fillMaxBatches : 3));
   let fillRunning = false;
-  let fillStopRequested = false;
+  let fillEpoch = 0;
 
   const $fillOut = $root.find('#we-fill-out');
 
+  let estimateRequest=0;
   const refreshFillEstimate = async () => {
+    const request=++estimateRequest;
     try {
       const bookName = String($book.val() || '');
       if (!bookName) {
@@ -3707,9 +5738,9 @@ async function buildPanel() {
         $fillBtn.prop('disabled', true);
         return;
       }
-      const data = await loadBookData(bookName);
+      const {data,dict}=await readSelectedWorldbook(c,bookName,true);
+      if(request!==estimateRequest||bookName!==String($book.val()||""))return;
       const st = loadChatState() || core.emptyState();
-      const dict = await getWorldbookDictionary(c, { force: true });
       const cache = s.fillCache[bookName] || {};
       const maxBatches = Number($fillMaxBatches.val()) || 3;
       const sel = core.selectFillCandidates(data, st, cache, {
@@ -3738,6 +5769,8 @@ async function buildPanel() {
         `本次上限：最多 ${maxBatches} 次调用（实际预计 ${willRun} 次；今日剩余额度 ${quotaLeft}/${s.simDailyLimit}）`,
       ].join('\n'));
     } catch (e) {
+      if(request!==estimateRequest)return;
+      $fillBtn.prop('disabled',true);
       $fillEst.text('统计待补条目失败：' + (e?.message || e));
     }
   };
@@ -3751,9 +5784,25 @@ async function buildPanel() {
   $root.find('#we-wb-dict-enabled').prop('checked', s.wbDictEnabled !== false);
   $root.find('#we-wb-auto-activate').prop('checked', s.wbAutoActivateMentioned !== false);
 
+  const $review=$root.find('#we-book-review'),$history=$root.find('#we-book-history');
+  let shownReview;
   const paintWbDict = async (force = false) => {
+    shownReview=null;$history.prop('disabled',true).hide();$review.text('');
     try {
-      const dict = await getWorldbookDictionary(c, { force: true });
+      const pack=await readBooks(c,{panel:true,join:!force});
+      if(!pack||pack!==wbDictCache)return false;
+      const {dict,review}=pack;
+      if(review){
+        const {people,prices,retained,origins}=review;
+        const ids=origins.slice(0,6).map(([role,uid])=>(role==='bound'?'绑定':'内嵌')+' #'+(uid??'待核对'));
+        $review.text(['资料冲突 · '+ids.join('、'),people?(retained?'已沿用本档人物经历，矛盾条目仍隔离。':'涉及 '+people+' 位人物，暂缓相关行动。旧档经历不变。'):'',
+          prices.length?prices.length+' 项收费标准待核对，过去的交易不变。':'',
+          people?'选择只在当前聊天本次打开期间有效，依据改变后重新核对。':''].filter(Boolean).join(' '));
+        if(people&&!pack.blocked&&!previewFixture){
+          shownReview={owner:chatStore(),pack,valid:bindAdvance()};
+          $history.text(retained?'恢复暂缓相关行动':'本次沿用旧档人物经历').prop('disabled',false).show();
+        }
+      }
       const st = activeState();
       const totalActors = st?.actors?.length ?? 0;
       const zombieEstimate = (st?.actors || []).filter(a => {
@@ -3764,38 +5813,60 @@ async function buildPanel() {
         const usedInArc = (st?.arcs || []).some(arc => (arc?.actors || []).includes(a.id));
         return !usedInFact && !usedInGrant && !usedInArc;
       }).length;
-      const srcStr = wbDictCache.sources?.length ? wbDictCache.sources.join('、') : '未挂载世界书';
+      const env=c.environment(pack.books,selectedHistory(ctxInfo()?.chat||[]),c.preferences({...peekChatStore()}));
+      const local=commands.sources.catalog(pack);
+      const scopeNote=local.sources.filter(s=>s.role!=='reference'&&s.total).map(s=>
+        (s.role==='embedded'?'内嵌':'绑定')+' '+s.available+' / '+s.total+' 条').join(' · ');
+      const srcStr=commands.sources.describe(pack.sources)+(env.coverage?'\n'+env.coverage:'');
       const llmNote = (dict?.stats?.fromLlmDict || 0) > 0 ? ` · 含副API补漏 ${dict.stats.fromLlmDict} 位` : '';
       $wbDictStatus.text([
-        `书目来源：${srcStr}`,
+        `书目来源（${s.wbDictEnabled?"字典开启":"字典关闭，仅预览"}）\n${srcStr}${pack.blocked?"\n资料未读全，世界推进已暂停。":""}`,
+        scopeNote?'可供分析预览的静态条目（未发送） · '+scopeNote:'',
         `已索引人物：${dict?.stats?.acceptedChars ?? 0} 位专属人设卡（0 调用${llmNote}｜已过滤章节/设定词 ${dict?.stats?.skippedNonChar ?? 0} 条）`,
         `当前聊天图谱：共 ${totalActors} 位角色${zombieEstimate > 0 ? `（其中 ${zombieEstimate} 位为未出场僵尸条目，可点下方一键清理）` : '（图谱很清爽）'}`,
       ].join('\n'));
+      return !pack.blocked&&!pack.sources.some(v=>['failed','partial','unconfirmed'].includes(v.status));
     } catch (e) {
-      $wbDictStatus.text('读取随身字典状态失败：' + (e?.message || e));
+      $wbDictStatus.text('读取随身字典状态失败，请重新检查资料。');
     }
   };
-  paintWbDict(true);
+  $history.on('click',async()=>{
+    const shown=shownReview;
+    if(previewFixture||!shown||!shown.valid()||shown.owner!==chatStore())return paintWbDict(true);
+    shownReview=null;$history.prop('disabled',true);
+    const next=await readBooks(c,{panel:true});
+    const prior=shown.pack.review;
+    if(previewFixture||!next||next.blocked||!shown.valid()||next.review?.stamp!==prior.stamp||next.review.retained!==prior.retained)
+      return paintWbDict(true);
+    if(prior.retained)retainedHistory.delete(shown.owner);
+    else retainedHistory.set(shown.owner,prior.stamp);
+    bookEpoch++;invalidateBooks(true);
+    await paintWbDict(true);
+  });
+  paintWbDict(false);
+  if(!previewFixture)refs.analysis=commands.bookUI.bindAnalysis($root,analysisHooks(c));
 
   $root.find('#we-wb-dict-enabled').on('change', e => {
+    bookEpoch++;
     s.wbDictEnabled = e.target.checked;
-    wbDictCache = { key: '', dict: null, sources: [] };
+    invalidateBooks();
     persistSettings();
-    paintWbDict(true);
+    paintWbDict(false);
   });
   $root.find('#we-wb-auto-activate').on('change', e => {
     s.wbAutoActivateMentioned = e.target.checked;
     persistSettings();
   });
   $root.find('#we-wb-dict-refresh').on('click', async () => {
-    await paintWbDict(true);
-    if (typeof toastr !== 'undefined') toastr.success('已重新索引世界书随身字典（0 调用）');
+    if(await paintWbDict(true) && typeof toastr !== 'undefined') toastr.success('已重新索引世界书随身字典（0 调用）');
   });
   $root.find('#we-wb-prune-zombies').on('click', () => {
     const st = loadChatState();
     if (!st) { $wbDictOut.text('当前聊天还没有图谱。'); return; }
+    const prefs = ctxInfo()?.chatMetadata?.[CHAT_KEY]?.livingPrefs || {};
+    const protectedNames = c.protectedNames(st, prefs, currentUserName());
     const res = c.pruneZombieWorldbookActors
-      ? c.pruneZombieWorldbookActors(st)
+      ? c.pruneZombieWorldbookActors(st, {...prefs, protected:protectedNames.join('、')})
       : { removedActors: 0, remainingActors: st.actors.length, keptFacts: st.facts.length };
     const placeRes = c.pruneInvalidWorldbookPlaces
       ? c.pruneInvalidWorldbookPlaces(st)
@@ -3823,7 +5894,7 @@ async function buildPanel() {
     if (typeof toastr !== 'undefined') toastr.success(`已为图谱瘦身：清理 ${res.removedActors} 个僵尸角色${extraNote}`);
   });
 
-  $book.on('change', () => { s.importBook = String($book.val() || ''); wbDictCache = { key: '', dict: null, sources: [] }; persistSettings(); refreshFillEstimate(); paintWbDict(true); });
+  $book.on('change', () => { bookEpoch++; fillEpoch++; if (fillRunning) commands.fill.cancel(fillRunning); s.importBook = String($book.val() || ''); invalidateBooks(); persistSettings(); refreshFillEstimate(); paintWbDict(false); });
   $root.find('#we-schema').on('change', () => { s.schemaOverride = String($root.find('#we-schema').val() || ''); persistSettings(); });
   $root.find('#we-lore').on('change', e => { s.loreAsFacts = e.target.checked; persistSettings(); });
   $root.find('#we-other').on('change', e => { s.includeOtherKinds = e.target.checked; persistSettings(); });
@@ -3841,7 +5912,7 @@ async function buildPanel() {
   $root.find('#we-book-preview').on('click', async () => {
     try {
       const current=bindAdvance();
-      const data = await loadBookData(String($book.val() || ''));
+      const {data,dict:dictNow}=await readSelectedWorldbook(c,String($book.val()||""));
       if (!current()) return;
       const det = core.detectSchema(data);
       const schema = currentSchema(det);
@@ -3867,7 +5938,6 @@ async function buildPanel() {
         planLine = `名册：实体 ${plan.total} ${JSON.stringify(plan.stats)}`;
       }
       const bookName = String($book.val() || '');
-      const dictNow = await getWorldbookDictionary(c, { force: true });
       const sel = core.selectFillCandidates(data, loadChatState() || core.emptyState(), s.fillCache[bookName] || {}, {
         batchSize: core.FILL_BATCH_SIZE,
         maxBatches: Number($fillMaxBatches.val()) || 3,
@@ -3888,305 +5958,95 @@ async function buildPanel() {
     } catch (e) { $bookOut.text('检测失败：' + e.message); }
   });
 
-  $root.find('#we-book-import').on('click', async () => {
-    try {
-      const ctx2 = ctxInfo();
-      if (!ctx2?.chatMetadata) { $bookOut.text('没有打开的聊天：世界书要导入到具体聊天里。'); return; }
-      const current=bindAdvance();
-      const data = await loadBookData(String($book.val() || ''));
-      if (!current()) return;
-      const det = core.detectSchema(data);
-      const schema = currentSchema(det);
-      const state = loadChatState() || core.emptyState();
-      const bookName = String($book.val() || '');
-      const includeOther = $root.find('#we-other').is(':checked');
-      let stat;
-      let extraRosterStat = null;
-      if (schema === 'city' || schema === 'region') {
-        const sk = core.buildSkeleton(data, { schema });
-        stat = core.applySkeleton(state, sk, { bookName });
-        if (schema === 'region') core.linkSameRegion(state, 2);
-        const extraPlan = core.buildRoster(data, { kinds: ['actor', 'faction'] });
-        if (extraPlan.total) {
-          extraRosterStat = core.applyRoster(state, extraPlan, { bookName });
-          state.worldbookImports[bookName] = {
-            at: new Date().toISOString(),
-            mode: 'skeleton+roster',
-            schema,
-            ...stat,
-            actors: extraRosterStat.actors,
-            aliases: extraRosterStat.aliases,
-          };
-        }
-      } else {
-        const plan = core.buildRoster(data, {
-          kinds: includeOther
-            ? ['actor', 'place', 'faction', 'skill', 'item', 'other']
-            : ['actor', 'place', 'faction', 'skill', 'item'],
-          assumeKind: schema === 'role' ? 'actor' : undefined,
-        });
-        stat = core.applyRoster(state, plan, { bookName });
-      }
-      let tableStat = null;
-      if ($root.find('#we-tables').is(':checked')) {
-        const tp = core.planFromTables(data,{historyOnly:c.preferences(chatStore()).historyOnly});
-        if (tp.stats.tables) tableStat = core.applyTablePlan(state, tp, { bookName });
-      }
-      s.parseTables = $root.find('#we-tables').is(':checked');
-      let loreCount = 0;
-      if ($root.find('#we-lore').is(':checked')) {
-        const lorePlan = core.planImport(data, { includeLore: true, kinds: [] });
-        const r2 = core.applyWorldbook(state, lorePlan, { bookName });
-        loreCount = r2.loreFacts;
-      }
-      core.buildCanonical(state);
-      saveChatState(state, chatLastGraph());
-      s.loreAsFacts = $root.find('#we-lore').is(':checked');
-      s.includeOtherKinds = includeOther;
+  $root.find('#we-book-import').on('click',async()=>{
+    const selection=()=>({bookName:String($book.val()||''),override:s.schemaOverride,
+      includeOther:$root.find('#we-other').is(':checked'),parseTables:$root.find('#we-tables').is(':checked'),
+      lore:$root.find('#we-lore').is(':checked'),historyOnly:c.preferences({...chatStore()}).historyOnly});
+    const options=selection();
+    if(!options.bookName){$bookOut.text('请先选择世界书。');return;}
+    const watch=()=>[selection(),fillEpoch,options.bookName==='__embedded__'?
+      ctxInfo()?.characters?.[ctxInfo()?.characterId]?.data?.character_book:null];
+    await importSource($bookOut,{kind:'worldbook',read:()=>loadBookData(options.bookName),watch,options},r=>{
+      const {schema,stat,extraRosterStat,tableStat,loreCount}=r;
+      s.loreAsFacts=options.lore;s.parseTables=options.parseTables;s.includeOtherKinds=options.includeOther;
       persistSettings();
-      fillSpeakers(state); paintGraphReport(); paintStatus(); paintBrowser(); refreshFillEstimate();
-      $bookOut.text([
+      return [
         `已导入（${schema} · 0 调用）：`,
         `  主提取：${JSON.stringify(stat)}`,
         extraRosterStat ? `  补充角色/势力名册：角色 +${extraRosterStat.actors}｜别名 +${extraRosterStat.aliases}｜其它 +${extraRosterStat.others}` : '',
         tableStat ? `  表格：角色 +${tableStat.actors}｜地点 +${tableStat.places}｜其它 +${tableStat.others}｜记录 +${tableStat.records}` : '  表格：未解析或无表格',
         `  公共事实 +${loreCount}`,
-        `  图谱总计：角色 ${state.actors.length}｜地点 ${state.places.length}｜事实 ${state.facts.length}｜认知边 ${state.grants.length}`,
-      ].filter(Boolean).join('\n'));
-      if (log) log.info('worldbook', '导入完成', { book: bookName, schema, stat, extraRosterStat });
-    } catch (e) {
-      $bookOut.text('导入失败：' + e.message);
-      if (log) log.error('worldbook', '导入失败', { error: e.message });
-    }
-    paintLog();
-  });
-
-  $fillStopBtn.on('click', () => {
-    if (!fillRunning) return;
-    fillStopRequested = true;
-    $fillStopBtn.prop('disabled', true).text('正在停止…');
-    $bookOut.text('正在等待当前这一批返回后停止（已完成批次已保存）…');
-  });
-
-  $root.find('#we-fill-reset-cache').on('click', () => {
-    const bookName = String($book.val() || '');
-    if (!bookName) return;
-    if (s.fillCache && s.fillCache[bookName]) {
-      delete s.fillCache[bookName];
-    }
-    if (s.wbDictCustom && s.wbDictCustom[bookName]) {
-      delete s.wbDictCustom[bookName];
-    }
-    wbDictCache = { key: '', dict: null, sources: [] };
-    persistSettings();
-    refreshFillEstimate();
-    paintWbDict(true);
-    $fillOut.text(`已清除「${bookName}」的补漏缓存与字典补充条目，可重新预估或扫描。`);
-  });
-
-  $fillBtn.on('click', async () => {
-    if (fillRunning) return;
-    const owner=bindAdvance();
-    const valid=()=>owner() && !fillStopRequested && String($book.val() || "")===bookName;
-    const prov = buildProvider(core,false,false,editing,valid);
-    if (!prov.isConfigured()) { $fillOut.text('副 API 未配置：智能补漏需要先配置副 API（不会改用主线）。'); return; }
-
-    const today = todayKey();
-    if (s.simDailyDate !== today) { s.simDailyDate = today; s.simDailyCount = 0; }
-    const remainingQuota = core.budgetLeft(s.simDailyCount, s.simDailyLimit);
-    if (remainingQuota <= 0) {
-      $fillOut.text(`今日副 API 额度已用完（${s.simDailyCount}/${s.simDailyLimit}），本次不再调用。`);
-      return;
-    }
-
-    const bookName = String($book.val() || '');
-    fillRunning = true;
-    fillStopRequested = false;
-    $fillBtn.prop('disabled', true).text('补漏中…');
-    $fillStopBtn.prop('disabled', false).text('停止').show();
-
-    try {
-      const data = await loadBookData(bookName);
-      if (!valid()) return;
-      const state = loadChatState() || core.emptyState();
-      const dict = await getWorldbookDictionary(c, { force: true });
-      if (!valid()) return;
-      const cache = s.fillCache[bookName] || (s.fillCache[bookName] = {});
-      const selectedMaxBatches = Number($fillMaxBatches.val()) || 3;
-      const sel = core.selectFillCandidates(data, state, cache, {
-        batchSize: core.FILL_BATCH_SIZE,
-        maxBatches: selectedMaxBatches,
-        worldbookDict: dict,
-        dictOnly: true,
-      });
-
-      if (!sel.candidates.length) {
-        $fillOut.text('这本书的可识别人物已经全部进入随身字典或扫描完毕，无需调用副 API。');
-        return;
-      }
-
-      const effectiveMaxBatches = Math.min(selectedMaxBatches, remainingQuota);
-      let dictAdded = 0;
-      let dictSkipped = 0;
-      let totalAccepted = 0;
-
-      $fillOut.text(`正在为随身字典补漏…待识别 ${sel.candidates.length} 条，本次最多跑 ${effectiveMaxBatches} 批（每批 ${core.FILL_BATCH_SIZE} 条）`);
-
-      const r = await core.runFill({
-        provider: prov,
-        entries: sel.candidates,
-        cache,
-        batchSize: core.FILL_BATCH_SIZE,
-        maxBatches: effectiveMaxBatches,
-        shouldStop: () => !valid() || core.budgetLeft(s.simDailyCount, s.simDailyLimit) <= 0,
-        onBatch: p => {
-          if (!valid()) return;
-          for (const key of p.batchSucceededKeys || []) cache[key] = true;
-          const prevCustom = Array.isArray(s.wbDictCustom[bookName]) ? s.wbDictCustom[bookName] : [];
-          const dictStat = core.applyFillToDictionary
-            ? core.applyFillToDictionary(prevCustom, p.batchAccepted || [], sel.candidates)
-            : { list: prevCustom, added: 0, skipped: 0 };
-          s.wbDictCustom[bookName] = dictStat.list;
-          dictAdded += dictStat.added;
-          dictSkipped += dictStat.skipped;
-          totalAccepted += (p.batchAccepted || []).length;
-          wbDictCache = { key: '', dict: null, sources: [] };
-          persistSettings();
-          paintStatus(); paintProvider(); paintSim(); paintWbDict(true);
-          $fillOut.text(`补漏中…第 ${p.index + 1}/${p.total} 批已完成（已写入随身字典 +${dictAdded} 位真实人物｜未改动图谱，零僵尸）`);
-        },
-      });
-
-      if (r.failures.length) {
-        persistSettings();
-        paintStatus(); paintProvider(); paintSim();
-      }
-
-      const msg = [
-        r.stopped ? `补漏已停止（已完成批次已保存）：共调用 ${r.totalBatches} 次` : `字典补漏完成：共调用 ${r.callsUsed} 次（上限 ${effectiveMaxBatches} 批）`,
-        `  采纳 ${totalAccepted}｜收入随身字典 +${dictAdded} 位（非人物/已有跳过 ${dictSkipped}｜低把握 ${r.review.length}｜丢弃 ${r.dropped.length}｜失败批次 ${r.failures.length}）`,
-        r.remainingEntries > 0 ? `  剩余未扫：${r.remainingEntries} 条（如需继续可再点「补漏进随身字典」）` : '  ✅ 当前漏网条目已全部处理完毕',
-        r.failures.length ? `  失败原因：${r.failures.map(f => f.error).join('；').slice(0, 200)}` : '',
+        `  图谱总计：角色 ${r.actors}｜地点 ${r.places}｜事实 ${r.facts}｜认知边 ${r.grants}`,
       ].filter(Boolean).join('\n');
-      $fillOut.text(msg);
-      if (log) log.info('worldbook', 'LLM 字典补漏完成', { book: bookName, callsUsed: r.callsUsed, stopped: r.stopped, dictAdded, dictSkipped });
-    } catch (e) {
-      $fillOut.text('补漏失败：' + e.message);
-      if (log) log.error('worldbook', 'LLM 补漏失败', { error: e.message });
-    } finally {
-      fillRunning = false;
-      fillStopRequested = false;
-      $fillStopBtn.hide().prop('disabled', false).text('停止');
-      $fillBtn.text('补漏进随身字典').prop('disabled', false);
-      refreshFillEstimate();
-      paintWbDict(true);
-      paintLog();
+    });
+  });
+
+  const selectedBook=()=>String($book.val()||'');
+  $fillStopBtn.on('click',()=>{
+    if(!fillRunning)return;
+    commands.fill.cancel(fillRunning);
+    $fillStopBtn.prop('disabled',true).text('正在停止…');
+    $fillOut.text('正在停止补漏，保留已接收的条目。');
+  });
+  $root.find('#we-fill-reset-cache').on('click',async()=>{
+    const book=selectedBook(), owner=chatStore();
+    if(!book)return;
+    const generation=++fillEpoch;
+    let r;
+    try{ r=await commands.fill.start({book,reset:true,watch:()=>[selectedBook(),fillEpoch]}); }
+    catch{ r={status:'rejected'}; }
+    if(generation!==fillEpoch||owner!==chatStore())return;
+    display(()=>$fillOut.text(r.status==='reset'?'已清除字典和补漏记录，可重新预估。':'未能清除，已保留原有记录。'));
+    display(refreshFillEstimate);display(()=>paintWbDict(false));
+  });
+  $fillBtn.on('click',async()=>{
+    const book=selectedBook(),owner=chatStore(),generation=fillEpoch;
+    if(fillRunning)return;
+    if(!book){$fillOut.text('请先选择世界书。');return;}
+    if(!owner||previewFixture){$fillOut.text('请先打开聊天并退出预览。');return;}
+    const selected=Number($fillMaxBatches.val()), limit=[1,3,5].includes(selected)?selected:3;
+    fillRunning=book;
+    display(()=>$fillBtn.prop('disabled',true).text('补漏中…'));
+    display(()=>$fillStopBtn.prop('disabled',false).text('停止').show());
+    const here=()=>generation===fillEpoch&&selectedBook()===book&&chatStore()===owner;
+    try{
+      const r=await commands.fill.start({book,limit,slot:editing,watch:()=>[selectedBook(),editing,fillEpoch],
+        progress:({accepted,added})=>{if(here())$fillOut.text(`已接收 ${accepted} 批，字典新增 ${added} 位。图谱不变。`)}});
+      if(!here())return;
+      const label={done:'字典补漏完成',stopped:'补漏已停止',partial:'部分批次未接收',empty:'无需补漏，未发送请求'};
+      display(()=>$fillOut.text(r.reason||(r.calls==null?(label[r.status]||'来源已变化，已停止补漏'):
+        `${label[r.status]}。实际请求 ${r.calls} 次，接收 ${r.accepted} 批。新增 ${r.added}，跳过 ${r.skipped}，待核 ${r.review}，丢弃 ${r.dropped}，失败 ${r.failures} 批，剩余 ${r.remaining} 条。${r.failures&&r.diagnosis?r.diagnosis:''}`)));
+    }catch{if(here())display(()=>$fillOut.text('补漏中断，请核对记录。'));}
+    finally{
+      fillRunning=false;
+      display(()=>$fillStopBtn.hide().prop('disabled',true).text('停止'));
+      display(()=>$fillBtn.text('补漏进随身字典').prop('disabled',false));
+      for(const paint of [paintStatus,paintProvider,paintSim,refreshFillEstimate,()=>paintWbDict(false),paintLog])display(paint);
     }
   });
 
-  // ── 运行日志与手机诊断包按钮 ──
-  const buildDiagnosticBundle = () => {
-    const ctx2 = ctxInfo();
-    const st = activeState();
-    const redactFn = c.deepRedact || (x => x);
-    const activeChar = Array.isArray(ctx2?.characters) ? ctx2.characters[ctx2?.characterId] : null;
-    const simFacts = (st?.facts || []).filter(f => f?.origin === 'sim').slice(-15).map(f => ({
-      id: f.id, floor: f.floor, placeId: f.placeId, isSecret: !!f.isSecret,
-      entities: f.entities, content: String(f.content || '').slice(0, 120),
-    }));
-    const raw = {
-      exportedAt: new Date().toISOString(),
-      version: PLUGIN_VERSION,
-      runtimeMode: SCRIPT_MODE ? 'script' : 'extension',
-      isTauriTavern: Boolean(globalThis.__TAURITAVERN__),
-      chatLength: Array.isArray(ctx2?.chat) ? ctx2.chat.length : 0,
-      characterName: activeChar?.name || currentSpeakerName() || '',
-      userName: currentUserName() || '',
-      config: {
-        interceptorEnabled: s.interceptorEnabled,
-        apply: s.apply,
-        autoGraph: s.autoGraph,
-        simEnabled: s.simEnabled,
-        simDepth: s.simDepth,
-        simEveryTurns: s.simEveryTurns,
-        oocMode: s.oocMode,
-        perspectiveMode: s.perspectiveMode,
-        providerMode: s.provider?.mode || 'endpoint',
-        providerUrl: '(已隐藏)',
-        providerModel: s.provider?.model || '',
-        providerStream: s.provider?.stream !== false,
-      },
-      lastReport: s.lastReport || null,
-      lastGraph: s.lastGraph || null,
-      simLastResult: s.simLastResult || null,
-      simLastSkip: s.simLastSkip || null,
-      stateSummary: st ? {
-        actors: (st.actors || []).length,
-        places: (st.places || []).length,
-        facts: (st.facts || []).length,
-        simFactsCount: (st.facts || []).filter(f => f?.origin === 'sim').length,
-        grants: (st.grants || []).length,
-        arcs: st.arcs || [],
-        publicRipples: st.publicRipples || [],
-        backfillMeta: st.backfillMeta || null,
-        recentSimFacts: simFacts,
-      } : null,
-      logs: (core.logger ? log.exportPayload({ model: s.provider?.model || '' }).entries : (s.logs || [])).slice(-120),
-    };
-    return redactFn(raw);
+  // ── 运行日志与安全诊断分享按钮（D1 白名单投影 + 冻结预览）──
+  const openDiagPreview = async action => {
+    try {
+      const suite = await ensureDiagExport($root[0]);
+      if (!suite) return;
+      suite.app.openPreview(action);
+    } catch {
+      const box = $root[0]?.querySelector?.('#we-diag-status');
+      if (box) box.textContent = '未能打开安全预览，未执行导出或复制。';
+    }
   };
 
-  $root.find('#we-diag-export').on('click', () => {
-    try {
-      const bundle = buildDiagnosticBundle();
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `world-engine-diag-${Date.now()}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-      if (typeof toastr !== 'undefined') toastr.success('已导出脱敏完整诊断包（不含任何密钥）');
-    } catch (e) { $root.find('#we-log').html(`<div class="we-warn">诊断包导出失败：${escHtml(e.message)}</div>`); }
-  });
-
-  $root.find('#we-diag-copy').on('click', async () => {
-    try {
-      const b = buildDiagnosticBundle();
-      const errs = (b.logs || []).filter(x => x.level === 'error' || x.level === 'warn').slice(-6);
-      const summary = [
-        `【世界引擎诊断摘要 ${b.version} (${b.runtimeMode})】`,
-        `卡：${b.characterName || '?'}｜玩家：${b.userName || '?'}｜楼层：${b.chatLength}`,
-        `副API：${b.config.providerMode} ${b.config.providerModel || '未设'} stream=${b.config.providerStream} @ ${b.config.providerUrl || '-'}`,
-        `开关：拦截=${b.config.interceptorEnabled} 改写=${b.config.apply} 建图=${b.config.autoGraph} 推进=${b.config.simEnabled}(${b.config.simDepth}/${b.config.simEveryTurns}轮) 免打扰=${b.config.oocMode}`,
-        b.stateSummary ? `图谱：角色${b.stateSummary.actors} 地点${b.stateSummary.places} 事实${b.stateSummary.facts}(后台${b.stateSummary.simFactsCount}) 暗线${b.stateSummary.arcs.length}` : '图谱：空',
-        `最近拦截：${b.lastReport?.skipped || (b.lastReport ? `视角=${b.lastReport.speaker || '?'} 候选=${b.lastReport.candidateCount} 改写=${b.lastReport.applied}` : '无')}`,
-        `最近建图：${b.lastGraph ? (b.lastGraph.ok ? `#${b.lastGraph.floor} 事实+${b.lastGraph.facts ?? 0}` : `跳过/失败(${b.lastGraph.reason || ''})`) : '无'}`,
-        `最近推进：${b.simLastResult ? (b.simLastResult.ok ? `events=${b.simLastResult.events} ${b.simLastResult.model || ''}` : `失败(${b.simLastResult.error || ''})`) : '无'}`,
-        errs.length ? `近期告警：\n${errs.map(x => `  [${x.level}] ${x.tag}: ${x.message}`).join('\n')}` : '近期告警：无',
-      ].join('\n');
-      if (navigator?.clipboard?.writeText) {
-        await navigator.clipboard.writeText(summary);
-        if (typeof toastr !== 'undefined') toastr.success('已复制诊断摘要，可直接粘贴发群/发电脑');
-      } else {
-        $root.find('#we-log').prepend(`<pre class="we-box we-out-pre">${escHtml(summary)}</pre>`);
-      }
-    } catch (e) { $root.find('#we-log').html(`<div class="we-warn">复制失败：${escHtml(e.message)}</div>`); }
-  });
-
-  $root.find('#we-log-export').on('click', () => {
-    try {
-      const payload = (core.logger ? log.exportPayload({ model: s.provider?.model || '' }) : { entries: s.logs || [] });
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `world-engine-logs-${Date.now()}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    } catch (e) { $root.find('#we-log').html(`<div class="we-warn">导出失败：${escHtml(e.message)}</div>`); }
-  });
+  $root.find('#we-diag-export').on('click', () => { void openDiagPreview('export_diag'); });
+  $root.find('#we-diag-copy').on('click', () => { void openDiagPreview('copy'); });
+  $root.find('#we-log-export').on('click', () => { void openDiagPreview('export_log'); });
   $root.find('#we-log-clear').on('click', () => {
     s.logs = [];
     if (core.logger) log.clear();
+    diagLogScoped = true;
+    diagExportSuite?.app?.invalidate('clear');
+    latestStoryTrace = null;
+    diagTraceSuite?.store?.clear();
     persistSettings();
     paintLog();
   });
@@ -4206,7 +6066,7 @@ async function buildPanel() {
   $root.find('#we-macro-every').val(Math.max(1, Math.min(6, Number(s.macroEverySimRuns) || 2)));
   $root.find('#we-sim-deep-actors').val(Math.max(2, Math.min(6, Number(s.simDeepActors) || 3)));
   $root.find('#we-sim-deep-events').val(Math.max(1, Math.min(3, Number(s.simDeepEventsPerActor) || 1)));
-  $root.find('#we-sim-allow-warmup').prop('checked', c.preferences(chatStore()||{}).warm);
+  $root.find('#we-sim-allow-warmup').prop('checked', c.preferences({ ...peekChatStore() }).warm);
   $root.find('#we-feed').prop('checked', s.worldFeedInject);
   $root.find('#we-feed-omni').prop('checked', s.worldFeedOmniscient);
   $root.find('#we-sim-every').val(s.simEveryTurns);
@@ -4221,7 +6081,7 @@ async function buildPanel() {
       const used = (s.simDailyDate === today ? s.simDailyCount : 0);
       const left = c.budgetLeft(used, s.simDailyLimit);
       $root.find('#we-sim-deep-budget-note').text(
-        `预计单次消耗约 ${2 + nActors} 次副 API（1 总导演 + ${nActors} 独立视角 + 1 汇总）；今日剩余 ${left} 次（不足 3 次时自动优雅降级为标准档）。`,
+        `按上限预留 ${2+nActors} 次（选角、${nActors} 个独立视角和汇总）。今日剩余 ${left} 次，实际人数较少会释放未发预留。额度不足时只检查能独立完成的公开日常，不自动换档。`,
       );
     }
   };
@@ -4229,7 +6089,7 @@ async function buildPanel() {
 
   const paintArcs = () => {
     const st = activeState();
-    const list = st ? c.ensureArcs(st) : [];
+    const list = Array.isArray(st?.arcs) ? st.arcs : [];
     const activeCount = list.filter(a => a.status === 'active').length;
     $arcsCount.text(`${activeCount}/${c.MAX_ACTIVE_ARCS}`);
 
@@ -4334,17 +6194,25 @@ async function buildPanel() {
     paintArcs();
   });
 
+  refs.advanceProgress=text=>$simOut.text(text);
   const paintSim = () => {
     renderPolicy();
-    const q=chatStore()?.cadence;
-    const last=chatStore()?.lastCycle;
+    const current=peekChatStore();
+    const change=current?revisionMessage(current):'';
+    $root.find('#we-revision').prop('hidden',!change).text(change);
+    $root.find('#we-cadence-mode').val(current?.cadenceMode==='relaxed'?'relaxed':'standard');
+    const q=current?.cadence;
+    const last=current?.lastCycle;
     const usage=t=> '输入 '+(t?.input||0)+' · 输出 '+(t?.output||0)+' · 总计 '+(t?.total||0)+(t?.unknown?'（含估算）':'');
     $root.find('#we-cadence').text([
       s.simEnabled && q ? c.cadenceLabel(q) : s.simEnabled?'等待聊天加载':'自动推进已关闭',
-      receiptReports.get(chatStore()),
+      receiptReports.get(current),
       '今日 Token '+usage(s.tokenDay?.date===todayKey()?s.tokenDay:null),
+      s.budgetStatus?.date===todayKey()&&s.budgetStatus.reserved?.calls?'另预留 '+s.budgetStatus.reserved.calls+' 次':'',
       '累计 Token '+usage(s.providerStats),
-      last ? '周期 '+last.cycle+' · 选角 '+last.selected+' · 预计请求 '+last.estimate+' · 实发 '+last.calls+' '+(last.skip||(last.failed?'失败，已停止':'')) : '',
+      liveCycle(current),
+      commands.budgetUI.cycleLine(last),
+      commands.budgetUI.latest(s.simLastResult,s.simLastSkip),
     ].filter(Boolean).join('\n'));
     const r = s.simLastResult;
     const st = activeState();
@@ -4388,27 +6256,28 @@ async function buildPanel() {
       : '';
 
     const skipHtml = s.simLastSkip?.reason
-      ? `<div class="we-note" style="margin:6px 0">⏸ 最近未触发自动推演原因（${escHtml(s.simLastSkip.at || '')}${Number.isFinite(s.simLastSkip.floor) ? ` · #${s.simLastSkip.floor}` : ''}）：${escHtml(s.simLastSkip.reason)}</div>`
+      ? '<div class="we-note" style="margin:6px 0">'+escHtml(commands.budgetUI.latest(null,s.simLastSkip))+'</div>'
       : '';
 
     if (!r) {
-      $simOut.html(`${quotaBarHtml}<div class="we-report-head" style="margin-top:8px">${quotaChip}</div>${skipHtml}${rippleHtml}${timelineHtml || '<div class="we-empty">（还没有推演记录）</div>'}`);
+      $simOut.html(`${quotaBarHtml}<div class="we-report-head" style="margin-top:8px">${quotaChip}</div>${skipHtml}${rippleHtml}${timelineHtml || (skipHtml?'':'<div class="we-empty">（还没有推演记录）</div>')}`);
       return;
     }
     if (!r.ok) {
       $simOut.html(`${quotaBarHtml}<div class="we-report-head" style="margin-top:8px">${quotaChip}${r.callsUsed ? `<span class="we-chip">耗次 ${r.callsUsed}</span>` : ''}</div><div class="we-warn">上次推演失败：${escHtml(r.error || '未知')}</div>${skipHtml}${rippleHtml}${timelineHtml}`);
       return;
     }
-    const depthBadge = r.depth === 'deep'
+    const depthBadge = r.publicBatch?'独立日常 '+r.callsUsed+' 次':r.depth === 'deep'
       ? `深度剧场 ${r.callsUsed ?? 3} 次`
       : (r.depth === 'lite' ? `精简 ${r.callsUsed ?? 1} 次` : `标准 ${r.callsUsed ?? 2} 次`);
     const chips = [
       quotaChip,
+      '<span class="we-chip">已应用，等待酒馆保存</span>',
+      r.partial?'<span class="we-chip we-chip-warn">部分步骤未完成</span>':'',
       `<span class="we-chip">${depthBadge}</span>`,
-      r.downgradeReason ? `<span class="we-chip we-chip-warn" title="${escHtml(r.downgradeReason)}">额度自动降级</span>` : '',
       `<span class="we-chip we-chip-ok">事件 ${r.events}</span>`,
       r.moves ? `<span class="we-chip">移动 ${r.moves}</span>` : '',
-      r.spreads ? `<span class="we-chip">传谣 ${r.spreads}</span>` : '',
+      r.spreads ? `<span class="we-chip">传话 ${r.spreads}</span>` : '',
       r.interactions ? `<span class="we-chip">角色交锋 ${r.interactions}</span>` : '',
       r.entryCuesAdded ? `<span class="we-chip we-chip-accent">入场线索 +${r.entryCuesAdded}</span>` : '',
       r.macroRan ? `<span class="we-chip we-chip-accent">含宏观推进</span>` : '',
@@ -4421,7 +6290,9 @@ async function buildPanel() {
       ? `<div class="we-kv-row"><span class="we-kv-k">推演候选</span><span class="we-kv-v">${escHtml(r.candidates.join('、'))}</span></div>`
       : '';
     const sumLine = `<div class="we-kv-row"><span class="we-kv-k">${escHtml(r.at || '')}</span><span class="we-kv-v">${escHtml(r.summary || '（无摘要）')}</span></div>`;
-    $simOut.html(`${quotaBarHtml}<div class="we-report-head" style="margin-top:8px">${chips}</div>${candLine}${sumLine}${skipHtml}${rippleHtml}${timelineHtml}`);
+    const detail=commands.budgetUI.outcome(r);
+    const rows=detail?'<div class="we-note" style="white-space:pre-wrap">'+escHtml(detail)+'</div>':'';
+    $simOut.html(`${quotaBarHtml}<div class="we-report-head" style="margin-top:8px">${chips}</div>${candLine}${rows}${sumLine}${skipHtml}${rippleHtml}${timelineHtml}`);
   };
 
   $root.find('#we-sim').on('change', e => {
@@ -4432,6 +6303,7 @@ async function buildPanel() {
       if (typeof toastr !== 'undefined') toastr.warning('副 API 未配置：世界推进不会运行（不会改用主线）。');
     }
     paintStatus();
+    checkExpectEntry();
   });
   $root.find('#we-scene-echo').on('change', e => { s.sceneEchoInject = e.target.checked; persistSettings(); });
   $root.find('#we-sim-depth').on('change', e => {
@@ -4475,12 +6347,21 @@ async function buildPanel() {
 
   $root.find('#we-feed').on('change', e => { s.worldFeedInject = e.target.checked; persistSettings(); paintStatus(); });
   $root.find('#we-feed-omni').on('change', e => { s.worldFeedOmniscient = e.target.checked; persistSettings(); });
-  for (const [id,key] of [['#we-run-cap','simRequestLimit'],['#we-token-cap','simTokenLimit']]) {
-    $root.find(id).val(s[key]||0).on('change', e=>{
-      s[key]=Math.max(0,parseInt(e.target.value,10)||0);
-      e.target.value=s[key]; persistSettings(); paintSim();
+  for(const [id,key,scale] of [['#we-run-cap','simRequestLimit',1],['#we-token-cap','simTokenLimit',1],
+     ['#we-input-cap','simInputLimit',1],['#we-cost-cap','simCostLimit',1e6]]){
+    $root.find(id).val((s[key]||0)/scale).on('change',e=>{
+      const x=Number(e.target.value),value=Math.round(x*scale);
+      if(e.target.value!==''&&Number.isSafeInteger(value)&&value>=0&&
+         (x===0||x>0&&value>0&&value/scale===x))s[key]=value;
+      e.target.value=(s[key]||0)/scale;
+      recordLimits();persistSettings();paintSim();
     });
   }
+  $root.find('#we-cadence-mode').on('change',e=>{
+    const store=chatStore();
+    if(!store||previewFixture)return;
+    if(publishChanges([[store,'cadenceMode',e.target.value==='relaxed'?'relaxed':'standard']]))paintSim();
+  });
   $root.find('#we-sim-every').on('change', e => {
     const v = parseInt(e.target.value, 10);
     s.simEveryTurns = Number.isFinite(v) && v > 0 ? v : 3;
@@ -4493,88 +6374,50 @@ async function buildPanel() {
     s.simDailyLimit = Number.isFinite(v) && v > 0 ? v : 40;
     e.target.value = s.simDailyLimit;
     $root.find('#we-api-limit').val(s.simDailyLimit);
+    recordLimits();
     syncDeepOptsUi();
     persistSettings();
     paintProvider();
     paintSim();
   });
 
+  for(const id of ['#we-sim-stop','#we-macro-stop'])$root.find(id).on('click',()=>{
+    const owner=chatStore();
+    if(!owner||!commands.start.running(owner))return;
+    commands.start.cancel(owner);
+    $simOut.text('正在停止，已发请求仍计入用量。');
+  });
   $root.find('#we-sim-run').on('click', async () => {
-    if (simRunning) { $simOut.text('已有后台推演正在运行中，请稍候…'); return; }
-    const provider = buildProvider(c,true);
-    if (!provider.isConfigured()) { $simOut.text('副 API 未配置：世界推进需要副 API（不会改用主线）。'); return; }
-    const state = loadChatState();
-    const store = chatStore();
-    if (!state || !store) { $simOut.text('当前聊天还没有图谱。'); return; }
-    const today = todayKey();
-    if (s.simDailyDate !== today) { s.simDailyDate = today; s.simDailyCount = 0; }
-    const remaining = c.budgetLeft(s.simDailyCount, s.simDailyLimit);
-    if (remaining <= 0) { $simOut.text(`今日副 API 额度已用完（${s.simDailyCount}/${s.simDailyLimit}）。`); return; }
-
-    simRunning = true;
-    const $runBtn = $root.find('#we-sim-run').prop('disabled', true);
-    const ctx2 = ctxInfo();
-    const floor = (ctx2?.chat?.length || 1) - 1;
-    const scene = guessScenePlace(state);
-    const curPlaceName = state.places?.find(p => p.id === scene)?.name || '';
+    const store=chatStore(), btn=$root.find('#we-sim-run');
+    if(!store?.state){$simOut.text('当前聊天还没有图谱。');return;}
+    if(btn.prop('disabled'))return;
+    btn.prop('disabled',true);
+    display(()=>$simOut.text('正在推进…'));
     try {
-      const draft=cloneGraph(state);
-      const r = await executeWorldAdvance({
-        c, provider, state:draft, chat: ctx2?.chat || [], floor, remaining, curPlaceName,
-        onProgress: msg => { $simOut.text(String(msg || '推演中…')); },
-      });
-      if (!provider.valid() || chatStore()!==store) return;
-      if (r.skipped) {
-        $simOut.html(`<div class="we-warn">${escHtml(r.skipped)}</div>`);
-        return;
-      }
-      const callsUsed = provider.meter.run.calls;
-      if (r.ok) {
-        Object.assign(state,draft);
-        store.simLastTurn = floor;
-        store.simLastScene = scene || '';
-        setChatSummary(r.summary); saveChatState(state, chatLastGraph());
-        const usedDepth = r.downgradedFrom ? 'standard' : (r.depth || s.simDepth);
-        s.simLastResult = {
-          at: stamp(), ok: true, depth: usedDepth,
-          downgradeReason: r.downgradeReason || '',
-          warmupAdded: r.warmupAdded || [],
-          callsUsed,
-          events: (r.events || []).length, dropped: (r.dropped || []).length,
-          moves: (r.moves || []).length, spreads: (r.spreads || []).length,
-          interactions: (r.interactions || []).length,
-          entryCuesAdded: Number(r.entryCuesAdded) || 0,
-          macroRan: Boolean(r.macroCallsUsed),
-          arcsCreated: r.arcsChanged?.created || 0, arcsUpdated: r.arcsChanged?.updated || 0,
-          compacted: !!r.compacted,
-          summary: r.summary, elapsedMs: r.elapsedMs, model: r.model,
-          applied: r.applied, candidates: r.candidateNames || [], reasons: 'manual',
-        };
-        store.lastSimReport=s.simLastResult;
-      } else {
-        s.simLastResult = { at: stamp(), ok: false, error: r.error, callsUsed };
-      }
-    } catch (e) {
-      if (!provider.valid()) return;
-      if (chatStore()===store && store.state===state) saveChatState(state,store.lastGraph);
-      s.simLastResult = { at: stamp(), ok: false, callsUsed:provider.meter.run.calls, error: String(e?.message || e) };
-    } finally {
-      simRunning = false;
-      if(provider.valid() && store.state===state){store.lastSimReport=s.simLastResult;saveChatState(state,store.lastGraph)}
-      c.logger?.info('simulate','手动推进结束',{reason:'manual',cycle:store.cadence?.cycle||0,...provider.meter.run});
-      $runBtn.prop('disabled', false);
-    }
-    syncDeepOptsUi();
-    persistSettings();
-    paintSim(); paintArcs(); paintMacro(); paintStatus(); paintProvider(); paintLog(); paintBrowser(); paintWbDict(false);
+      const r=await advanceNow('manual',Math.max(0,(ctxInfo()?.chat?.length||1)-1),store);
+      if(chatStore()!==store)return;
+      for(const paint of [syncDeepOptsUi,paintSim,paintArcs,paintMacro,paintStatus,paintProvider,paintLog,paintBrowser])display(paint);
+      if(r.status==='skipped')display(()=>$simOut.text(commands.budgetUI.latest(null,s.simLastSkip)));
+      else if(r.status!=='accepted')display(()=>$simOut.text((r.reason||'原档或设置已变化，本次结果未写入。')+(r.audit&&!r.audit.diagnosis&&r.status!=='cancelled'?' · 已发 '+r.audit.calls+' 次，不自动重发':'')));
+    } catch { if(chatStore()===store)display(()=>$simOut.text('未能确认本次状态，请检查记录。')); }
+    finally { display(()=>btn.prop('disabled',false)); }
   });
 
+  function cleanSimulation(all){
+    const owner=chatStore(),base=owner?.state;
+    if(!base||previewFixture||!currentBoot()||commands.pages.waiting(owner,ctxInfo().chat))return;
+    const next=cloneGraph(base),stats=commands.prune(c,next,currentUserName(),all);
+    if(!stats.removedFacts&&!all)return stats;
+    const changes=Object.keys(next).map(k=>[base,k,next[k]]);
+    if(!publishChanges([...changes,[owner,'lastSimReport',null],[owner,'summary','']]))return;
+    s.simLastResult=null;simulationEpoch++;revisions.set(owner,(revisions.get(owner)||0)+1);
+    return stats;
+  }
   $root.find('#we-sim-purge-protag').on('click', () => {
     const state = loadChatState();
     if (!state) { $simOut.html('<div class="we-empty">当前聊天还没有图谱。</div>'); return; }
-    const stat = c.purgeProtagonistSimFacts?.(state, currentUserName(), { includeSameFloorPresent: true })
-      || { removedFacts: 0, removedGrants: 0, remainingSimFacts: 0, keptMainFacts: state.facts.length };
-    saveChatState(state, chatLastGraph());
+    const stat=cleanSimulation(false);
+    if(!stat){$simOut.text('当前状态不能安全清理。');return}
     paintSim(); paintArcs(); paintStatus(); paintBrowser();
     $simOut.html(`<div class="we-chip we-chip-ok">已清理误推主角/在场事件 ${stat.removedFacts} 条（关联边 -${stat.removedGrants}｜保留主线 ${stat.keptMainFacts} 条与合法暗线 ${stat.remainingSimFacts} 条）</div>`);
   });
@@ -4583,13 +6426,7 @@ async function buildPanel() {
     const state = loadChatState();
     if (!state) { $simOut.html('<div class="we-empty">当前聊天还没有图谱。</div>'); return; }
     const before = state.facts.length;
-    const simIds = new Set(state.facts.filter(f => f.origin === 'sim').map(f => f.id));
-    state.facts = state.facts.filter(f => f.origin !== 'sim');
-    state.grants = state.grants.filter(g => !simIds.has(g.factId));
-    state.publicRipples = [];
-    state.entryCues = [];
-    state.lastCompactedFactCount = 0;
-    saveChatState(state, chatLastGraph());
+    if(!cleanSimulation(true)){$simOut.text('当前状态不能安全清理。');return}
     paintSim(); paintArcs(); paintStatus(); paintBrowser();
     $simOut.html(`<div class="we-chip we-chip-ok">已清除推演事实 ${before - state.facts.length} 条</div>`);
   });
@@ -4609,7 +6446,7 @@ async function buildPanel() {
       $macroList.html('<div class="we-empty">（当前还没有图谱）</div>');
       return;
     }
-    const mw = c.ensureMacroWorld?.(st) || { events: [], chronicle: [], simRunsSinceMacro: 0 };
+    const mw = c.ensureMacroWorld?.({ macroWorld:{ ...st.macroWorld } }) || { events: [], chronicle: [], simRunsSinceMacro: 0 };
     const every = Math.max(1, Number(s.macroEverySimRuns) || 2);
     $macroCount.text(`${mw.events.length}/4`);
     $macroOut.text(s.macroEnabled === false
@@ -4621,7 +6458,7 @@ async function buildPanel() {
         ? '<span class="we-chip we-chip-secret">暗流·仅露征兆</span>'
         : '<span class="we-chip we-chip-ok">公开大势</span>';
       const omenHtml = ev.publicOmen ? `<div class="we-item-sub">外界征兆：${escHtml(ev.publicOmen)}</div>` : '';
-      const missHtml = ev.missedOutcome ? `<div class="we-item-sub">超期默认：${escHtml(ev.missedOutcome)}</div>` : '';
+      const missHtml = ev.missedOutcome ? `<div class="we-item-sub">可能影响（尚未发生）：${escHtml(ev.missedOutcome)}</div>` : '';
       return `<div class="we-arc-item">
         <div class="we-arc-head">
           <strong>${escHtml(ev.title)}</strong>
@@ -4665,63 +6502,39 @@ async function buildPanel() {
   });
 
   $root.find('#we-macro-run').on('click', async () => {
-    if (simRunning) { $macroOut.text('已有推进任务运行中，请稍候…'); return; }
-    const provider = buildProvider(c,true);
-    if (!provider.isConfigured()) { $macroOut.text('副 API 未配置：宏观事件引擎需要副 API。'); return; }
-    const st = cloneGraph(loadChatState());
-    if (!st) { $macroOut.text('当前聊天还没有图谱。'); return; }
-    const today = todayKey();
-    if (s.simDailyDate !== today) { s.simDailyDate = today; s.simDailyCount = 0; }
-    if (c.budgetLeft(s.simDailyCount, s.simDailyLimit) < 1) {
-      $macroOut.text('今日副 API 额度已用完。');
-      return;
-    }
-    simRunning = true;
-    const $btn = $root.find('#we-macro-run').prop('disabled', true);
-    $macroOut.text('正在抽取命运签并推演宏观世界局势…');
+    const store=chatStore(),btn=$root.find('#we-macro-run');
+    if(!store?.state){$macroOut.text('当前聊天还没有图谱。');return;}
+    if(btn.prop('disabled'))return;
+    btn.prop('disabled',true);
+    display(()=>$macroOut.text('正在更新世界事件…'));
     try {
-      const ctx2 = ctxInfo();
-      const floor = Math.max(0, (ctx2?.chat?.length || 1) - 1);
-      const books = await collectCurrentWorldbooks(c);
-      const customStoryTags = parseCustomStoryTags(s);
-      const customExcludeTags = parseCustomExcludeTags(s);
-      const promptOnlyRegexes = collectPromptOnlyRegexes(s);
-      const turnDigest = (c.recentTurns?.(ctx2?.chat || [], 2, { customStoryTags, customExcludeTags, promptOnlyRegexes }) || [])
-        .map(t => t.text || '').join('\n');
-      if(!provider.valid())return;
-      const pref=c.preferences(chatStore());
-      const env=c.environment(books,ctx2.chat,pref);
-      c.remember(st,floor);
-      c.wrapPolicy(provider,st,c.policyContext(st,pref,env,[],currentUserName()),floor,false);
-      const mr = await c.runMacroWorldAdvance({
-        state: st, books, chatText: turnDigest, floor, provider,
-        customPrompt: s.simCustomPrompt,
-        fateOmenEnabled: s.macroFateOmenEnabled !== false,
-      });
-      if (!provider.valid()) return;
-      if (mr.ok) {
-        saveChatState(st, chatLastGraph());
-        $macroOut.text(`完成！本轮命运签「${mr.omen?.title || '无'}」｜0调用设定摘要 ${mr.loreChars} 字｜新增${mr.applied.added} 更新${mr.applied.updated} 完结${mr.applied.resolved} 待确认事件保留`);
-      } else {
-        $macroOut.text(`宏观推演失败：${mr.error || '未知'}`);
-      }
-    } catch (e) {
-      $macroOut.text(`宏观推演异常：${String(e?.message || e)}`);
-    } finally {
-      simRunning = false;
-      $btn.prop('disabled', false);
-      persistSettings();
-      paintMacro(); paintSim(); paintProvider();
-    }
+      const r=await advanceNow('macro',Math.max(0,(ctxInfo()?.chat?.length||1)-1),store);
+      if(chatStore()!==store)return;
+      if(r.status==='accepted'){
+        const mr=r.info;
+        for(const paint of [paintMacro,paintSim,paintProvider])display(paint);
+        display(()=>$macroOut.text(`已更新，等待酒馆保存。新增 ${mr.applied.added}，更新 ${mr.applied.updated}，结束 ${mr.applied.resolved}。${mr.applied.held?'另有 '+mr.applied.held+' 项依据不足，暂不结算。':''}`));
+      }else display(()=>$macroOut.text(r.reason||'原档或设置已变化，本次结果未写入。'));
+    } catch { if(chatStore()===store)display(()=>$macroOut.text('未能确认世界事件状态，请检查记录。')); }
+    finally { display(()=>btn.prop('disabled',false)); }
   });
 
   $root.find('#we-macro-clear').on('click', () => {
     const st = loadChatState();
     if (!st) return;
-    c.clearMacroWorld?.(st);
-    saveChatState(st, chatLastGraph());
-    paintMacro();
-    $macroOut.text('已清空当前聊天的宏观大世界事件与纪要。');
+    const store=chatStore();
+    if(previewFixture||!currentBoot()||!store||commands.pages.waiting(store,ctxInfo().chat)){
+      $macroOut.text('请先确认当前档和最终选稿。');return;
+    }
+    const next=cloneGraph(st);
+    commands.actions.retract(next,()=>true,new Set());
+    c.clearMacroWorld(next);
+    if(!publishChanges([[st,'actors',next.actors],[st,'macroWorld',next.macroWorld]])){
+      $macroOut.text('存档无法安全更新，本次未清空。');return;
+    }
+    revisions.set(store,(revisions.get(store)||0)+1);simulationEpoch++;
+    paintMacro();paintBrowser();paintSim();
+    $macroOut.text('已清除本档的宏观记录和相关后台判定，正文与已用额度保留。');
   });
 
   // ── 推演提示词查看与补充要求 ──
@@ -4782,7 +6595,7 @@ async function buildPanel() {
     $root.find('#we-macro-every').val(Math.max(1, Math.min(6, Number(s.macroEverySimRuns) || 2)));
     $root.find('#we-sim-deep-actors').val(Math.max(2, Math.min(6, Number(s.simDeepActors) || 3)));
     $root.find('#we-sim-deep-events').val(Math.max(1, Math.min(3, Number(s.simDeepEventsPerActor) || 1)));
-    $root.find('#we-sim-allow-warmup').prop('checked', c.preferences(chatStore()||{}).warm);
+    $root.find('#we-sim-allow-warmup').prop('checked', c.preferences({ ...peekChatStore() }).warm);
     syncDeepOptsUi();
     $root.find('#we-feed').prop('checked', s.worldFeedInject);
     $root.find('#we-feed-omni').prop('checked', s.worldFeedOmniscient);
@@ -4830,10 +6643,10 @@ async function buildPanel() {
     const list = Array.isArray(es?.regex) ? es.regex : [];
     const ownDelta = list.find(r => r?.id === DELTA_REGEX_ID);
     const ownHaro = list.find(r => r?.id === HARO_REGEX_ID);
-    const otherHaro = list.find(r => r && r.id !== HARO_REGEX_ID && !r.disabled && typeof r.findRegex === 'string' && r.findRegex.includes('ta_graph_delta'));
+    const otherHaro = c.haroDisplayCovered(list);
     const dStr = ownDelta ? (ownDelta.disabled ? '已停用' : '已启用') : '未注册';
-    const hStr = otherHaro ? '由原版哈罗接管' : (ownHaro ? (ownHaro.disabled ? '已停用' : '世界引擎兜底中') : '未注册');
-    return `<ep_delta> ${dStr} ｜ <ta_graph_delta> ${hStr}`;
+    const hStr = otherHaro ? '外部显示规则接管' : (ownHaro ? (ownHaro.disabled ? '已停用' : '世界引擎兜底中') : '未注册');
+    return `<ep_delta> ${dStr} ｜ <ta_graph_delta> / <graph_op> ${hStr}`;
   };
 
   const paintBridge = () => {
@@ -4842,7 +6655,7 @@ async function buildPanel() {
       ? (env.enabled ? '已安装且当前启用' : '已安装（当前已关闭）')
       : (env.hasLegacySettings ? '未加载（仅检测到历史残留配置，已自动忽略）' : '未在当前酒馆检测到');
     const modeTxt = policy.coopActive
-      ? '协作运行中（让渡 <ep_delta> 与近楼改写，兼读 <ta_graph_delta>，并放行哈罗记忆块）'
+      ? '自动协作中（'+[policy.yieldDeltaRule?'让渡建图规则':'保留建图规则',policy.yieldFloorMask?'让渡近楼改写':'自行处理近楼',policy.parseHaroDelta?'兼读哈罗增量':'不兼读哈罗增量',policy.skipHaroPrompts?'放行哈罗记忆块':'检查哈罗记忆块'].join('，')+'）'
       : (policy.mode === 'off' ? '桥接已关闭' : '独立运行（支持手动同步与 .json 互导）');
     const snapTxt = env.hasBackup
       ? `角色 ${env.backupStats.npcs} / 事件 ${env.backupStats.events} / 事实 ${env.backupStats.facts} / 认知边 ${env.backupStats.edges}`
@@ -4876,38 +6689,14 @@ async function buildPanel() {
     $root.find('#we-baibai-sync').prop('disabled', !bbEnv.installed);
   };
 
-  $root.find('#we-baibai-sync').on('click', () => {
-    const $bbOut = $root.find('#we-baibai-out');
-    const ctx2 = ctxInfo();
-    if (!ctx2?.chatMetadata) {
-      $bbOut.text('没有打开的聊天：请先进入具体聊天再同步。');
-      return;
-    }
-    let snap = null;
-    try { snap = globalThis.STBaiBaiBook?.getSnapshot?.() || null; } catch { snap = null; }
-    if (!snap) {
-      $bbOut.text('未获取到柏宝书（ST-BaiBai-Book）快照，请确认柏宝书已启用且当前聊天已初始化。');
-      return;
-    }
-    const st = loadChatState() || c.emptyState();
-    const floor = Math.max(0, (Array.isArray(ctx2.chat) ? ctx2.chat.length : 1) - 1);
-    const res = c.syncBaiBaiSnapshotToState(st, snap, { floor });
-    if (!res.ok) {
-      $bbOut.text('同步失败：' + (res.error || '未知原因'));
-      return;
-    }
-    saveChatState(st, chatLastGraph());
-    fillSpeakers(st);
-    paintBrowser();
-    paintStatus();
-    paintArcs();
-    paintBridge();
-    try { renderBackfillPlanSummary(); } catch { /* ignore */ }
-    $bbOut.text(`✅ 已 0 调用同步柏宝书当前快照：\n  新增角色 +${res.actorsAdded}（补全已有角色 ${res.actorsUpdated}）｜ 新增地点 +${res.placesAdded}｜ 跳过 ${res.skipped}`);
-    if (log) log.info('bridge', '从柏宝书快照同步人物与场景', res);
+  $root.find('#we-baibai-sync').on('click',async()=>{
+    const read=()=>globalThis.STBaiBaiBook?.getSnapshot?.()||null;
+    const floor=Math.max(0,(ctxInfo()?.chat?.length||1)-1);
+    await importSource($root.find('#we-baibai-out'),{kind:'baibai',read,watch:read,options:{floor}},
+      r=>`已同步柏宝书。新增角色 ${r.actorsAdded}，更新 ${r.actorsUpdated}，新增地点 ${r.placesAdded}。`);
   });
 
-  $root.find('#we-bridge-refresh').on('click', () => { paintBridge(); paintStatus(); updateChrome(); });
+  $root.find('#we-bridge-refresh').on('click', () => { ensureDeltaRegex(); paintBridge(); paintStatus(); updateChrome(); });
   $root.find('#we-bridge-mode').on('change', e => {
     const v = String(e.target.value || 'auto');
     s.bridgeMode = (v === 'manual' || v === 'off') ? v : 'auto';
@@ -4925,33 +6714,13 @@ async function buildPanel() {
     $bridgeOut.text(`隐藏正则检查完成：\n  <ep_delta>: ${r.delta}\n  <ta_graph_delta>/<graph_op>: ${r.haro}`);
   });
 
-  $root.find('#we-bridge-sync-now').on('click', async () => {
-    const ctx2 = ctxInfo();
-    if (!ctx2?.chatMetadata) { $bridgeOut.text('没有打开的聊天：请先进入具体聊天再同步。'); return; }
-    $bridgeOut.text('正在探测并同步哈罗图谱…');
-    try {
-      let snap = ctx2.chatMetadata[c.HARO_BACKUP_KEY] || null;
-      let srcName = 'chatMetadata 后端快照';
-      if (!snap && ctx2.chatId && c.readHaroIndexedDbSnapshot) {
-        const current=bindAdvance();
-      snap = await c.readHaroIndexedDbSnapshot(ctx2.chatId, { uid: ctx2.chatMetadata.epistemic_graph_uid || null });
-      if (!current()) return;
-        srcName = '浏览器本地 IndexedDB';
-      }
-      if (!snap) {
-        $bridgeOut.text('当前聊天里没有找到哈罗记忆库快照（可以先在哈罗里建一轮图或保存一次，或直接用下方「导入哈罗 .json 备份」）。');
-        return;
-      }
-      const st = loadChatState() || c.emptyState();
-      const res = c.mergeHaroSnapshotIntoState(st, snap);
-      if (!res.ok) { $bridgeOut.text('同步失败：' + (res.error || '未知格式')); return; }
-      saveChatState(st, chatLastGraph());
-      fillSpeakers(st); paintBrowser(); paintStatus(); paintArcs(); paintBridge();
-      $bridgeOut.text(`✅ 已从 ${srcName} 同步：\n  新增角色 +${res.actorsAdded}｜地点 +${res.placesAdded}｜事实 +${res.factsAdded}｜认知边 +${res.grantsAdded}（跳过重复 ${res.skipped}）`);
-      if (log) log.info('bridge', '从哈罗快照同步图谱', res);
-    } catch (e) {
-      $bridgeOut.text('❌ 同步异常：' + (e?.message || e));
-    }
+  const haroResult=r=>`哈罗快照已导入。新增角色 ${r.actorsAdded}，地点 ${r.placesAdded}，事实 ${r.factsAdded}，认知记录 ${r.grantsAdded}，跳过 ${r.skipped}。`;
+  $root.find('#we-bridge-sync-now').on('click',async()=>{
+    const ctx=ctxInfo(),md=ctx?.chatMetadata;
+    if(!md){$bridgeOut.text('请先打开聊天。');return;}
+    const watch=()=>[md[c.HARO_BACKUP_KEY],md.epistemic_graph_uid];
+    const read=()=>md[c.HARO_BACKUP_KEY]||c.readHaroIndexedDbSnapshot?.(ctx.chatId,{uid:md.epistemic_graph_uid||null});
+    await importSource($bridgeOut,{kind:'haro',watch,read},haroResult);
   });
 
   $root.find('#we-bridge-import-btn').on('click', () => {
@@ -4963,19 +6732,7 @@ async function buildPanel() {
     if (!file) return;
     const ctx2 = ctxInfo();
     if (!ctx2?.chatMetadata) { $bridgeOut.text('没有打开的聊天：请先进入具体聊天再导入。'); return; }
-    try {
-      const current=bindAdvance();
-      const text = await file.text();
-      if (!current()) return;
-      const st = loadChatState() || c.emptyState();
-      const res = c.mergeHaroSnapshotIntoState(st, text);
-      if (!res.ok) { $bridgeOut.text('导入失败：' + (res.error || '文件格式不匹配')); return; }
-      saveChatState(st, chatLastGraph());
-      fillSpeakers(st); paintBrowser(); paintStatus(); paintArcs(); paintBridge();
-      $bridgeOut.text(`✅ 已导入「${file.name}」（${res.format}）：\n  新增角色 +${res.actorsAdded}｜地点 +${res.placesAdded}｜事实 +${res.factsAdded}｜认知边 +${res.grantsAdded}（跳过重复 ${res.skipped}）`);
-    } catch (err) {
-      $bridgeOut.text('❌ 读取或解析失败：' + (err?.message || err));
-    }
+    await importSource($bridgeOut,{kind:'haro',read:()=>file.text()},haroResult);
   });
 
   const downloadHaroExport = (onlySim) => {
@@ -5068,39 +6825,160 @@ function installHooks() {
   const et = ctx?.eventTypes;
   if (!es?.on || !et?.MESSAGE_RECEIVED) return;
 
-  initCadence();
+  // Never reuse another chat's settings-level report, even at startup.
+  const syncAdvanceReport=()=>{
+    const current=settings();
+    current.simLastResult=peekChatStore()?.lastSimReport||null;
+    current.simLastSkip=null;
+  };
+  syncAdvanceReport();
+  void ensureDiagTrace();
+  void watchSelectedRows();
   es.on(et.MESSAGE_RECEIVED, onStoryReceived);
+  // PROMPT_READY normally only carries chat and dryRun. Never keep the quiet
+  // prompt itself, and never reuse the type after a stop, new run or chat switch.
+  if (et.GENERATION_STARTED) {
+    es.on(et.GENERATION_STARTED, (type, _options, dryRun) => {
+      const ctx=ctxInfo();
+      if(!dryRun){pendingGenReport=null;bookTurn=null;offstageTurn=null;expectGenerating=true;expectEntry?.invalidate('generating');}
+      if (!dryRun) {
+        const opKind = type === 'swipe' ? 'swipe' : (type === 'regenerate' ? 'regenerate' : (type === 'quiet' ? 'tool' : 'story'));
+        const reattempt = type === 'swipe' || type === 'regenerate';
+        const isolated = type === 'quiet';
+        const floorHint = Array.isArray(ctx?.chat) ? ctx.chat.length : null;
+        const groupKey = reattempt && floorHint !== null ? `floor:${Math.max(0, floorHint - 1)}` : '';
+        const traceTicket = diagTraceSuite?.store?.beginOperation({
+          kind: opKind,
+          groupKey,
+          floorHint,
+          reattempt,
+          isolated,
+          config: diagTraceSuite?.host?.readSafeConfig?.(),
+        }) || null;
+        promptRun={type,matches:commands?.captureVisit(ctx) ?? (()=>false),owner:ctx?.chatMetadata,chatId:ctx?.chatId,epoch:simulationEpoch,traceTicket};
+        if (!isolated && traceTicket) {
+          latestStoryTrace = { matches: promptRun.matches, epoch: simulationEpoch, ticket: traceTicket };
+        }
+      }
+    });
+    es.makeFirst?.(et.WORLDINFO_ENTRIES_LOADED||'worldinfo_entries_loaded',data=>{
+      const run=promptRun,ctx=ctxInfo();
+      if(!commands||run?.type!=='normal'||!run.matches(ctx)||run.epoch!==simulationEpoch)return;
+      if(run.observed){run.observe=null;run.receiptBook=null;return}
+      run.observed=true;
+      const {bound,keyAtPrefix}=bookContext();
+      run.observe=commands.sources.observe(data,bound);
+      if(!run.observe)return;
+      run.bookKey=keyAtPrefix;
+      run.variables=variableKey(ctx);
+      run.before=JSON.stringify(scopeInput(core,ctx));
+      run.prefix=ctx.chat.map(m=>[m,msgText(m),m?.swipe_id]);
+    });
+    es.on(et.WORLD_INFO_ACTIVATED||'world_info_activated', entries=>{
+      const run=promptRun;
+      if(!run || run.used || !commands || !run.matches(ctxInfo()) || run.epoch!==simulationEpoch)return;
+      run.tables=commands.memory.captureTables(entries,bindAdvance);
+      run.receiptBook=run.observe?.(entries);
+      run.observe=null;
+    });
+    es.on(et.CHAT_COMPLETION_SETTINGS_READY||'chat_completion_settings_ready',stopBeforeSend);
+    const clear=()=>{promptRun=null;pendingGenReport=null;offstageTurn=null;};
+    const clearAndExpect=()=>{clear();expectGenerating=false;checkExpectEntry();};
+    const onGenStopped=()=>{
+      if(promptRun?.traceTicket)diagTraceSuite?.store?.finishStoryPhase(promptRun.traceTicket,{outcome:'skipped',reason:'stop_requested',stopRequested:true});
+      clearAndExpect();
+    };
+    const onGenEnded=()=>{
+      if(promptRun?.traceTicket)diagTraceSuite?.store?.finishStoryPhase(promptRun.traceTicket,{outcome:'completed',reason:'none',stopRequested:false});
+      clearAndExpect();
+    };
+    if(et.GENERATION_STOPPED)es.on(et.GENERATION_STOPPED,onGenStopped);
+    if(et.GENERATION_ENDED)es.on(et.GENERATION_ENDED,onGenEnded);
+  }
   if (et.CHAT_COMPLETION_PROMPT_READY) es.on(et.CHAT_COMPLETION_PROMPT_READY, onChatCompletionPromptReady);
+  es.on(et.SETTINGS_UPDATED||'settings_updated',()=>{
+    if(!currentBoot()||previewFixture)return;
+    const list=extensionSettings()?.regex;
+    if(!Array.isArray(list))return;
+    const entry=list.find(r=>r?.id===HARO_REGEX_ID);
+    const external=core?.haroDisplayCovered(list);
+    if(external ? entry&&!entry.disabled : entry?._autoDisabledByBridge||!entry){
+      ensureDeltaRegex();
+      display(()=>refs?.refresh?.());
+    }
+  });
   if (et.MESSAGE_DELETED) es.on(et.MESSAGE_DELETED, onMessagesDeleted);
-  if (et.MESSAGE_SWIPED) es.on(et.MESSAGE_SWIPED, onMessageSwipedOrEdited);
-  if (et.MESSAGE_EDITED) es.on(et.MESSAGE_EDITED, onMessageSwipedOrEdited);
+  es.on(et.MESSAGE_SENT||'message_sent',onNextUser);
+  if (et.MESSAGE_SWIPED) es.on(et.MESSAGE_SWIPED, id=>onRevision(id,'swipe'));
+  if (et.MESSAGE_EDITED) es.on(et.MESSAGE_EDITED, onMessageEdited);
+  es.on(et.MESSAGE_UPDATED||'message_updated',onChangedRow);
+  es.on(et.CHARACTER_MESSAGE_RENDERED||'character_message_rendered',onChangedRow);
+  for(const name of ['WORLDINFO_UPDATED','WORLDINFO_SETTINGS_UPDATED','CHARACTER_EDITED']){
+    es.on(et[name]||name.toLowerCase(),book=>{
+      if(name==='WORLDINFO_UPDATED'&&typeof book==='string'){
+        const current=ctxInfo();
+        const bound=current?.characters?.[current.characterId]?.data?.extensions?.world;
+        if(![bound,settings().importBook].includes(book))return;
+      }
+      retainedHistory.delete(ctxInfo()?.chatMetadata?.[CHAT_KEY]);
+      bookEpoch++;bookTurn=null;invalidateBooks(true);
+    });
+  }
   if (et.CHAT_CHANGED) {
     es.on(et.CHAT_CHANGED, async () => {
       simulationEpoch++;
-      lastTurnWasNonStory=false;
+      const visit=++expectVisit;
+      expectGenerating=false;
+      expectEntry?.invalidate('chat-changed');
+      expectSuite?.edit?.invalidate('chat-changed');
+      expectSuite?.progress?.invalidate();
+      const prevS = peekSettings();
+      const prevRep = peekOwn(prevS, 'lastReport');
+      if (prevRep && typeof prevRep === 'object') staleLastReportRefs.add(prevRep);
+      diagLogScoped = true;
+      core?.logger?.beginScope?.();
+      diagExportSuite?.app?.invalidate('chat-changed');
+      latestStoryTrace = null;
+      diagTraceSuite?.store?.invalidateScope('chat_switched');
+      display(()=>{refs?.reflections?.clear();refs?.analysis?.clear();refs?.copyTools?.clear();refs?.graphTools?.clear()});
+      backfillApp?.invalidate();
+      promptRun = null;pendingGenReport=null;bookTurn=null;retainedHistory=new WeakMap();
+      offstageTurn=null;
       const current=settings();
       previewFixture=null;
-      current.simLastResult=chatStore()?.lastSimReport||null;current.simLastSkip=null;
-      current.lastGraph=chatStore()?.lastGraph||null;
-      initCadence();
-      wbDictCache = { key: '', dict: null, sources: [] };
+      syncAdvanceReport();
+      current.lastGraph=peekChatStore()?.lastGraph||null;
+      invalidateBooks();
+      await watchSelectedRows();
       try {
-        const currentChat=bindAdvance();
-        const c = await loadCore();
-        if (!currentChat()) return;
-        const ctx2 = ctxInfo();
-        const { env, policy } = currentBridgeContext(c);
-        if (policy.coopActive && ctx2?.chatMetadata && !loadChatState() && env.hasBackup) {
-          const snap = ctx2.chatMetadata[c.HARO_BACKUP_KEY];
-          const st = c.emptyState();
-          const res = c.mergeHaroSnapshotIntoState(st, snap);
-          if (res.ok && res.factsAdded > 0) {
-            saveChatState(st, null);
-            c.logger?.info('bridge', '切换聊天时自动同步哈罗快照', res);
+        // Empty, uninitialized hosts can still have an explicitly enabled bridge backup.
+        const bridge=peekChatStore()?null:currentBridgeContext(core);
+        if (!bridge || (bridge.policy.coopActive && bridge.env.hasBackup)) {
+          const currentChat=bindAdvance();
+          const c = await loadCore();
+          if (!currentChat()) return;
+          const ctx2 = ctxInfo();
+          const { env, policy } = currentBridgeContext(c);
+          if (policy.coopActive && ctx2?.chatMetadata && !loadChatState() && env.hasBackup &&
+              ctx2.chatMetadata[CHAT_KEY]?.continuation?.version!==1) {
+            const read=()=>ctx2.chatMetadata[c.HARO_BACKUP_KEY];
+            const result=await commands.importData({kind:'haro',automatic:true,read,
+              watch:()=>[read(),settings().bridgeMode,currentBridgeContext(c).policy.coopActive]});
+            if(result.status==='accepted' && currentChat())display(()=>c.logger?.info('bridge','切换聊天时自动同步哈罗快照',result.info));
           }
         }
       } catch { /* ignore */ }
       try { refs?.refresh?.(); refs?.refreshBooks?.(); updateChrome(); } catch { /* ignore */ }
+      checkExpectEntry(visit);
+    });
+  }
+  if (et.APP_READY) {
+    es.on(et.APP_READY, () => { checkExpectEntry(); });
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!currentBoot() || document.visibilityState === 'hidden') return;
+      checkExpectEntry();
     });
   }
   hooksInstalled = true;
@@ -5118,7 +6996,7 @@ let building = false;
 function updateChrome() {
   const s = settings();
   const c = core;
-  const log = s.logs || [];
+  const log = scopedLegacyLogs(s.logs);
   const errCount = log.filter(x => x.level === 'error').length;
   const providerReady = (() => {
     try { return c ? c.createProvider({ config: s.provider || {} }).isConfigured() : false; } catch { return false; }
@@ -5166,11 +7044,11 @@ function updateChrome() {
 }
 
 let mountPromise = null;
-async function openPanel() {
+async function openPanel(stillCurrent = currentBoot) {
   if (!uiPanel) {
     try { await (mountPromise || mountUi()); } catch { /* ignore */ }
   }
-  if (!uiPanel) return false;
+  if (!uiPanel || !stillCurrent()) return false;
   if (!contentBuilt && !building) {
     building = true;
     try {
@@ -5186,9 +7064,19 @@ async function openPanel() {
       building = false;
     }
   }
-  if (!contentBuilt) return false;
+  if (!contentBuilt || !stillCurrent()) return false;
+  // Reading another tab's totals must never keep the panel hidden. The
+  // actual send still waits for a successful read/write transaction.
   uiPanel.open();
   try { updateChrome(); } catch { /* ignore */ }
+  try {
+    await checkDelayedVariables(peekChatStore());
+    if (!stillCurrent()) return false;
+    await commands.budget.sync();
+    if(currentBoot()){
+      display(()=>refs?.paintProvider?.());display(()=>refs?.paintSim?.());
+    }
+  }catch { /* The next admission will fail closed. */ }
 }
 
 function registerWandMenuItem() {
@@ -5223,8 +7111,11 @@ async function mountUi() {
   if (!currentBoot()) throw new Error('stale boot');
   let $entry = null;
   const syncEntry = () => {
-    if (!$entry) return;
+    if (!$entry?.length) return;
     const hidden = uiBall?.isHidden?.() ?? false;
+    const missing = !document.getElementById('we_wand_open') && (hidden || !uiBall?.el?.isConnected);
+    $entry[0].hidden = !missing;
+    $entry[0].style.display = missing ? '' : 'none';
     $entry.find('.we-entry-show').toggle(hidden);
     $entry.find('.we-entry-open').toggle(!hidden);
   };
@@ -5234,16 +7125,22 @@ async function mountUi() {
     settings: s,
     onOpen: () => openPanel(),
     onHide: () => { syncEntry(); },
-    onSettingsChange: () => { try { ctxInfo()?.saveSettingsDebounced?.(); } catch { /* ignore */ } },
+    onSettingsChange: () => { syncEntry(); try { ctxInfo()?.saveSettingsDebounced?.(); } catch { /* ignore */ } },
   });
   uiBall.mount();
 
   // 扩展设置里的紧凑入口
-  const $mount = jQuery('#extensions_settings');
-  if ($mount.length && !$mount.find('.we-entry').length) {
+  const ensureEntry = () => {
+    const $mount = jQuery('#extensions_settings');
+    if (!$mount.length) return;
+    if ($entry?.length) {
+      if (!$entry[0].isConnected) $mount.append($entry);
+      return;
+    }
+    if ($mount.find('.we-entry').length) return;
     $entry = jQuery(`
       <div class="we-entry we-root">
-        <span class="we-seal" aria-hidden="true"><span class="we-seal-char">境</span><svg class="we-seal-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg></span>
+        <span class="we-seal" aria-hidden="true"><span class="we-seal-char">伪</span><svg class="we-seal-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg></span>
         <span class="we-entry-title">世界引擎</span>
         <span class="we-entry-badges"></span>
         <span class="we-spacer"></span>
@@ -5257,28 +7154,50 @@ async function mountUi() {
     $entry.find('.we-entry-show').on('click', () => { uiBall?.show(); syncEntry(); updateChrome(); });
     syncEntry();
     $entry.data('sync', syncEntry);
-  }
+  };
+  ensureEntry();
 
   // 注册左下角魔棒扩展菜单入口（脚本版与原生扩展版均可见）
   if (!registerWandMenuItem()) {
     let wandTries = 0;
     const wandTimer = setInterval(() => {
       wandTries++;
-      if (!currentBoot() || registerWandMenuItem() || wandTries >= 24) clearInterval(wandTimer);
+      if (!currentBoot() || registerWandMenuItem() || wandTries >= 24) {
+        clearInterval(wandTimer);
+        if (currentBoot()) syncEntry();
+      }
     }, 500);
     wandTimer.unref?.();
   }
 
   uiPanel = createPanel({
-    settings: s,
-    onTab: () => { try { updateChrome(); } catch { /* ignore */ } },
+    settings: s, ball: uiBall,
+    onOpen: () => refs?.backfill?.open(),
+    onClose: () => { display(()=>{refs?.reflections?.clear();refs?.copyTools?.clear()});refs?.backfill?.close();checkExpectEntry(); },
+    onTab: id => { try { if(id!=='overview')refs?.reflections?.clear();updateChrome(); } catch { /* ignore */ } },
     onSettingsChange: persistSettings,
     onThemeChange: id => {
       try { uiBall?.setTheme?.(id); } catch { /* ignore */ }
       try { $entry?.attr('data-we-theme', id); } catch { /* ignore */ }
+      try { expectEntry?.setTheme?.(id); } catch { /* ignore */ }
     },
   });
 
+  syncEntry();
+  // Watch only host mount points. A button moved into a dock is still connected.
+  if (typeof MutationObserver === 'function' && document.body) {
+    const relevant = '#extensionsMenu,#we_wand_open,#we-world-ball,#extensions_settings,.we-entry';
+    const observer = new MutationObserver(records => {
+      if (!currentBoot()) { observer.disconnect(); return; }
+      if (!records.some(record => [...record.addedNodes,...record.removedNodes]
+        .some(n => n.nodeType === 1 && (n.matches?.(relevant) || n.querySelector?.(relevant))))) return;
+      ensureEntry();
+      if (!document.getElementById('we_wand_open')) registerWandMenuItem();
+      if (uiBall?.el?.parentNode === document.body && records.some(r => [...r.addedNodes].includes(uiBall.el))) uiBall.reflow();
+      syncEntry();
+    });
+    observer.observe(document.body,{subtree:true,childList:true});
+  }
   try { css(); } catch { /* ignore */ }
 }
 
@@ -5292,7 +7211,7 @@ jQuery(async () => {
   globalThis.__WORLD_ENGINE_API__ = { version: PLUGIN_VERSION, mode: SCRIPT_MODE ? 'script' : 'extension', ready: false, mounting:true, restorePanel() {
     if (!uiPanel) return;
     for (const el of [uiPanel.overlay, uiPanel.shell]) if (el && !el.isConnected) document.body.appendChild(el);
-  }, openPanel: () => openPanel() };
+  }, openPanel: () => openPanel(), getSafeTrace: () => diagTraceSuite?.store?.exportSafeTrace?.() || null };
   try {
     mountPromise = mountUi();
     await mountPromise;
@@ -5311,6 +7230,9 @@ jQuery(async () => {
       if (!hooksInstalled) await new Promise(r => setTimeout(r, 500));
     }
     try { updateChrome(); } catch { /* ignore */ }
+    checkExpectEntry();
+    void ensureExpectSuite();
+    void ensureDiagTrace();
   } catch (e) {
     if(!currentBoot()) return;
     globalThis.__WORLD_ENGINE_API__.mounting=false;

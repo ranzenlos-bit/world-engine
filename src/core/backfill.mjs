@@ -1,11 +1,11 @@
 // src/core/backfill.mjs
 // 旧存档增量回填引擎：针对中途开启插件的老聊天（200~2000+ 楼），
 // 使用副 API 按「智能推荐（记忆总结 + 最近 60 楼） / 最近 N 楼 / 全量逐楼」分批建图。
-// 约束：必须走副 API（绝不回落主线），自动跳过已建图楼层并支持逐批落盘断点续传。
+// 约束：必须走副 API（绝不回落主线），自动跳过已建图楼层并支持逐批确认断点，宿主落盘另计。
 
 import { emptyState } from './facts.mjs';
 import { buildCanonical } from './normalize.mjs';
-import { parseDelta, applyDelta, stripDeltaBlocks } from './delta.mjs';
+import { normalizeDelta, applyDelta, stripDeltaBlocks } from './delta.mjs';
 import { extractBaiBaiHistoryChunks } from './baibaiBridge.mjs';
 
 export const BACKFILL_BATCH_FLOORS = 10;
@@ -24,9 +24,39 @@ function clip(s, n) {
   return t.length > n ? t.slice(0, n) + '…' : t;
 }
 
-function cleanFloorBody(text) {
-  let s = stripDeltaBlocks(text);
+// A long private draft can consume the entire excerpt before the published
+// text. Strip it before the existing cap, including summaries inside drafts.
+// An unmatched draft is ambiguous, so leave that floor pending for inspection.
+function withoutDraft(text) {
+  const raw = String(text ?? '');
+  const tags = /<(\/?)(draft|erii_draft|think|thinking|thought|acg_think|recorder_thinking|gm_chain|analysis|chain_of_thought)\b[^>]*>/gi;
+  let clean = '', from = 0;
+  const stack = [];
+  for (const m of raw.matchAll(tags)) {
+    const name = m[2].toLowerCase();
+    if (m[1]) {
+      if (stack.pop() !== name) return null;
+      if (stack.length === 0) from = m.index + m[0].length;
+    } else {
+      if (!stack.length) clean += raw.slice(from, m.index);
+      stack.push(name);
+    }
+  }
+  return stack.length ? null : clean + raw.slice(from);
+}
+
+function cleanFloorBody(text, selectStory) {
+  // A host may restore this exact display-only marker when re-selecting an
+  // archived candidate. It is never an event, directive or memory.
+  const suffix = '\n\n<StatusPlaceHolderImpl/>';
+  let s = stripDeltaBlocks(typeof text==='string' && text.endsWith(suffix) ? text.slice(0,-suffix.length) : text);
   s = s.replace(HARO_TAG_RE, '').trim();
+  const visible = withoutDraft(s);
+  if (visible === null) return null;
+  if (visible !== s) {
+    s = selectStory ? selectStory(visible) : visible.trim();
+    if (!s) return null;
+  }
   // 压紧多余空行但保留基本段落分隔
   s = s.replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
   if (s.length > SINGLE_MSG_CAP) {
@@ -34,6 +64,12 @@ function cleanFloorBody(text) {
   }
   return s;
 }
+
+// Keep the same tool/hidden-row boundary on initial intake, edit, and import.
+export const isServiceRow = m => ['tool','function','developer'].includes(m?.role) ||
+  !!(m?.tool_call_id || m?.tool_calls?.length || m?.extra?.tool_invocations?.length ||
+     m?.extra?.isSmallSys || m?.extra?.is_hidden) || String(m?.name || '').startsWith('world-engine:');
+const auxiliary = m => isServiceRow(m) || m?.extra?.world_engine_non_story === true;
 
 function simpleHash(str) {
   let h = 2166136261;
@@ -70,8 +106,9 @@ export function extractMemorySummaryBlocks(chat = [], tagPatterns = ['<记忆回
 
   for (const msg of chat || []) {
     if (!msg || typeof msg.mes !== 'string') continue;
-    if (msg.name && String(msg.name).startsWith('world-engine:')) continue;
-    const raw = msg.mes;
+    if (auxiliary(msg)) continue;
+    const raw = withoutDraft(msg.mes);
+    if (!raw) continue;
     for (const tag of tagNames) {
       const esc = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const re = new RegExp(`<${esc}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${esc}\\s*>`, 'gi');
@@ -109,7 +146,7 @@ export function extractMemorySummaryBlocks(chat = [], tagPatterns = ['<记忆回
 function builtFloorSet(state) {
   const built = new Set();
   for (const f of state?.facts || []) {
-    if (Number.isFinite(f?.floor)) built.add(f.floor);
+    if (Number.isFinite(f?.floor) && f.backfillSource !== 'summary') built.add(f.floor);
   }
   for (const fl of state?.backfillMeta?.doneFloors || []) {
     if (Number.isFinite(fl)) built.add(fl);
@@ -125,7 +162,7 @@ export function planBackfill(chat = [], state = null, options = {}) {
   const mode = ['smart', 'recent', 'full'].includes(options.mode) ? options.mode : 'smart';
   const batchFloors = Math.max(1, Math.min(30, Number(options.batchFloors) || BACKFILL_BATCH_FLOORS));
   const maxBatchChars = Math.max(800, Number(options.maxBatchChars) || BACKFILL_MAX_BATCH_CHARS);
-  const maxBatches = Math.max(1, Number(options.maxBatches) || BACKFILL_DEFAULT_MAX_BATCHES);
+  const maxBatches = Math.min(50, Math.max(1, Math.trunc(Number(options.maxBatches)) || BACKFILL_DEFAULT_MAX_BATCHES));
   const recentN = mode === 'smart'
     ? BACKFILL_SMART_RECENT
     : Math.max(10, Math.min(500, Number(options.recentFloors) || BACKFILL_RECENT_DEFAULT));
@@ -137,13 +174,15 @@ export function planBackfill(chat = [], state = null, options = {}) {
 
   let skippedBuiltFloors = 0;
   let skippedSystemOrEmpty = 0;
+  let unresolvedFloors = 0;
   const pending = [];
 
   for (let i = startIdx; i < totalChatFloors; i++) {
     const m = list[i];
-    if (!m || m.is_system) { skippedSystemOrEmpty++; continue; }
+    if (!m || m.is_system || m.role === 'system' || auxiliary(m)) { skippedSystemOrEmpty++; continue; }
     if (built.has(i)) { skippedBuiltFloors++; continue; }
-    const cleaned = cleanFloorBody(m.mes);
+    const cleaned = cleanFloorBody(m.mes, options.selectStory);
+    if (cleaned === null) { unresolvedFloors++; continue; }
     if (cleaned.length < 4) { skippedSystemOrEmpty++; continue; }
     const speaker = m.is_user ? (String(m.name || '玩家')) : (String(m.name || 'AI剧情'));
     pending.push({
@@ -159,6 +198,7 @@ export function planBackfill(chat = [], state = null, options = {}) {
   const preferBaiBaiDigest = options.preferBaiBaiDigest !== false;
   const baibaiHistory = options.baibaiHistory || null;
   let baibaiDigestBatches = 0;
+  let hasBaiBaiSource = false;
   let baibaiDigestNodes = 0;
   let effectivePending = pending;
 
@@ -176,6 +216,12 @@ export function planBackfill(chat = [], state = null, options = {}) {
         maxBatchChars: maxBatchChars,
         doneNodeIds,
       });
+      // Finishing the last node must not switch smart mode to an overlapping
+      // summary on the next click when the same digest is still available.
+      hasBaiBaiSource = bbRes.hasAny || (doneNodeIds.size > 0 &&
+        extractBaiBaiHistoryChunks(baibaiHistory, {
+          startFloor:digestStart, endFloor:digestEnd, maxBatchChars,
+        }).hasAny);
       if (bbRes.hasAny) {
         batches.push(...bbRes.batches);
         baibaiDigestBatches = bbRes.batches.length;
@@ -188,7 +234,7 @@ export function planBackfill(chat = [], state = null, options = {}) {
   }
 
   // 智能推荐模式：优先提取记忆总结块作为第 0 批（若已使用柏宝书摘录，则不再重复扫描传统总结块）
-  const sumRes = (mode === 'smart' && baibaiDigestBatches === 0)
+  const sumRes = (mode === 'smart' && !hasBaiBaiSource)
     ? extractMemorySummaryBlocks(list, options.tagPatterns, maxBatchChars)
     : { hasAny: false, count: 0, text: '', hash: null };
 
@@ -212,8 +258,17 @@ export function planBackfill(chat = [], state = null, options = {}) {
     if (!curItems.length) return;
     const floors = curItems.map(x => x.floor);
     const joined = curItems.map(x => x.line).join('\n');
+    let offset=0;
+    const evidenceRows=curItems.map(({floor,isUser,line,text})=>{
+      const start=offset+line.length-text.length;
+      offset+=line.length+1;
+      return {floor,user:isUser,start,length:text.length};
+    });
     batches.push({
       kind: 'floors',
+      // Offsets into this selected, bounded prompt only. Nothing is persisted
+      // in the checkpoint other than the existing floor indices.
+      evidenceRows,
       floors,
       anchorFloor: floors[floors.length - 1],
       text: joined,
@@ -240,15 +295,21 @@ export function planBackfill(chat = [], state = null, options = {}) {
   return {
     mode,
     totalChatFloors,
+    // Exclusive boundary. An old enabled chat without a known starting point
+    // keeps its established records but cannot promote guesses by re-import.
+    historyBefore: Number.isSafeInteger(state?.historyBefore) ? Math.min(state.historyBefore, totalChatFloors)
+      : ((state?.facts?.length || state?.grants?.length || state?.backfillMeta) ? 0 : totalChatFloors),
     rangeStartFloor: startIdx,
     pendingFloors: effectivePending.length,
     skippedBuiltFloors,
     skippedSystemOrEmpty,
+    unresolvedFloors,
     hasSummaryBlocks: sumRes.hasAny,
     summaryBlockCount: sumRes.count,
     summaryBatchCount,
     baibaiDigestBatches,
     baibaiDigestNodes,
+    hasBaiBaiSource,
     totalBatches,
     plannedBatches,
     warnFullTooLarge,
@@ -256,28 +317,78 @@ export function planBackfill(chat = [], state = null, options = {}) {
   };
 }
 
-function parseBackfillReply(rawText) {
-  // 先尝试标准 <ep_delta> 解析；若模型忘了写标签外框，再包一层 <ep_delta> 重试
-  let delta = parseDelta(rawText);
-  if (delta) return delta;
-  const s = String(rawText || '').trim();
-  if (s.includes('{')) {
-    delta = parseDelta(`<ep_delta>${s}</ep_delta>`);
+// Backfill is a checkpointing operation. Unlike an inline display hint, a
+// partial object must not be "repaired" into evidence that a floor was read.
+function parseBackfillReply(result) {
+  const finish = result?.finishReason || result?.finish_reason || result?.stop_reason;
+  if (result?.ok === false || result?.truncated || result?.incomplete ||
+      (finish && !/^(stop|end_turn|stop_sequence|completed|complete|eos|eos_token|end)$/i.test(finish))) return null;
+  const unfence = s => s.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1').trim();
+  let body = unfence(String(result?.text || ''));
+  const wrap = body.match(/^<ep_delta\s*>([\s\S]*)<\/ep_delta\s*>$/i);
+  if (wrap) body = unfence(wrap[1]);
+  let obj;
+  try { obj = JSON.parse(body); } catch { return null; }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const text = v => typeof v === 'string' && !!v.trim();
+  const list = (rows, test) => rows === undefined || (Array.isArray(rows) && rows.every(test));
+  const bit = x => x === undefined || [0,1,true,false].includes(x);
+  const fact = f => text(f.c) && bit(f.s) && bit(f.x) &&
+    list(f.e, e => text(e) || (e && text(e.n || e.name))) &&
+    list(f.w, text) && list(f.k, text) && list(f.a, text) &&
+    list(f.g, g => g && text(g.a) && list(g.b, text));
+  const shapes = {
+    f: fact,
+    m: m => text(m.n || m.a) && text(m.p),
+    r: r => text(r.a) && text(r.b) && text(r.chg || r.c),
+    i: i => text(i.n) && text(i.act || i.a),
+    alias: a => text(a.from || a.a) && text(a.to || a.b) && bit(a.s) && list(a.k, text) && list(a.knownBy, text),
+  };
+  if (obj.t !== undefined && !text(obj.t)) return null;
+  if (!Object.keys(shapes).some(k => Array.isArray(obj[k]))) return null;
+  for (const [k, test] of Object.entries(shapes)) {
+    if (!list(obj[k], row => row && typeof row === 'object' && !Array.isArray(row) && test(row))) return null;
   }
-  return delta;
+  // The original archive prompt used "a" for a move, delta uses "n".
+  if (obj.m) obj.m = obj.m.map(m => ({ ...m, n: m.n || m.a }));
+  const delta = normalizeDelta(obj);
+  if (obj.alias && obj.alias.length !== delta.aliases.length) return null;
+  return { delta };
+}
+
+// History inheritance is deliberately narrower than reading an observation.
+// A model-supplied attribution alone is not evidence. Require the same actor,
+// assertion and content in one unambiguous selected non-player sentence.
+function historicalFloor(batch, grant, fact) {
+  const quote=grant.evidence, actor=grant.actorName;
+  const content=fact.content.replace(/[。！？.!?]+$/u,'');
+  if(!batch.canInherit || !quote || !actor || !content || !quote.includes(actor) || !quote.includes(content))return null;
+  const source=batch.text.slice(0,BACKFILL_MAX_BATCH_CHARS);
+  const first=source.indexOf(quote);
+  if(first<0 || first!==source.lastIndexOf(quote))return null;
+  const row=batch.evidenceRows?.find(r=>!r.user && first>=r.start && first+quote.length<=r.start+r.length);
+  if(!row||!batch.floors.includes(row.floor))return null;
+  const line=source.slice(row.start,row.start+row.length);
+  const sentence=line.split(/(?<=[。！？!?\n])/u).find(s=>s.includes(quote));
+  if(!sentence || /听说|怀疑|据说|不知|不知道|不清楚|未曾|并未|或许|可能|以为|猜测|传言|如果|假如|假设|要是|是否|难道|但愿|似乎|[？?]/u.test(sentence))return null;
+  const start=sentence.trimStart();
+  if(!start.startsWith(actor))return null;
+  const claim=start.slice(actor.length).trimStart().replace(/^(?:(?:早已|已经|此前|当时|原本|一直|早就|也|曾经|很|十分|明确|已|终于|才))*?(?:知道|得知|清楚|知晓|确认|明白)(?:了)?[，,:：\s]*/u,'');
+  if(claim===start.slice(actor.length).trimStart() || claim.replace(/[。！.!]+$/u,'').trim()!==content)return null;
+  return row.floor;
 }
 
 export function buildBackfillPrompt(batch, state) {
   const actors = (state?.actors || []).slice(0, 40).map(a => a.name).join('、') || '（暂无）';
   const places = (state?.places || []).slice(0, 30).map(p => p.name).join('、') || '（暂无）';
   const kindDesc = batch.kind === 'baibai_digest'
-    ? `以下是柏宝书（ST-BaiBai-Book）压缩生成的历史剧情摘录（覆盖 ${batch.label || '前情'}），请从中提取核心事件、仅部分角色知晓的秘密（s=1 且只写亲历知情者）、角色位置变动与人物关系变化。`
+    ? `以下是柏宝书（ST-BaiBai-Book）压缩生成的历史剧情摘录（覆盖 ${batch.label || '前情'}），请从中提取核心事件、只有部分角色知道的秘密（s=1 且只写亲历知情者）、角色位置变动与人物关系变化。`
     : (batch.kind === 'summary'
-      ? '以下是前情长期记忆总结块，请重点提取核心人物关系、关键长期秘密、角色当前地点/归属以及重要历史事件。'
+      ? '以下是历史摘要，请重点提取核心人物关系、关键长期秘密、角色当前地点/归属以及重要历史事件。'
       : `以下是历史剧情片段（第 #${batch.floors[0]} ~ #${batch.floors[batch.floors.length - 1]} 楼），请按客观事实抽取出这几楼里发生的关键事件、秘密获取、地点移动与人物关系变化。`);
 
   return [
-    '你是剧情记忆与知情边界归档助手。请阅读以下历史剧情，并严格输出一个 <ep_delta> JSON 块，不要写多余解释。',
+    '你是剧情记忆与知情边界归档助手。用简洁的现代中文记录已发生的事，保留原有称呼，只输出一个 <ep_delta> JSON 块，不要写多余解释。',
     '',
     `已知角色：${actors}`,
     `已知地点：${places}`,
@@ -285,18 +396,21 @@ export function buildBackfillPrompt(batch, state) {
     kindDesc,
     '',
     '输出硬性要求：',
-    '1. 用 <ep_delta>...</ep_delta> 包裹合法 JSON：{"f":[{"c":"一句客观事实(含关键人名与细节)","e":["实体1","实体2"],"k":["核心锚词2字以上","副词"],"s":0或1,"w":["真正在场或亲历角色"]}],"m":[{"a":"角色","p":"到达地点"}],"r":[{"a":"角色甲","b":"角色乙","c":"当前关系变化(如:结盟/猜忌/敌对)"}]}。',
-    '2. 每批只提炼 2~8 条真正有记忆价值的事件，忽略无关紧要的寒暄水词。',
-    '3. 若某件事实仅部分角色知晓或暗中发生，必须设 "s":1，且 w 只能列真正在场知情的角色名，绝不写不知情者。',
+    '1. 用 <ep_delta>...</ep_delta> 包裹合法 JSON：{"f":[{"c":"一句客观事实(含关键人名与细节)","e":["实体1","实体2"],"k":["核心锚词2字以上","副词"],"s":0或1,"w":["真正在场或亲历角色"]}],"m":[{"n":"角色","p":"到达地点"}],"r":[{"a":"角色A","b":"角色B","c":"当前关系变化(如:信任增加或减少)"}]}。',
+    '2. 每批最多提取 8 条确有依据的事件，忽略无关紧要的日常客套话。',
+    '3. 同句话中知情范围不同的动作要分开记录。部分人知道的事设 "s":1。w 只列确实知情的人，行动者在前，目击者在后。',
+    '不同镜头分别记。单向或延后观察在实际获知时单列事实，observer 写接收者，c 仅写其实际所见所闻，不填 w、g。没有证据不要补造接收或反向知情。',
     '4. 严禁把“审查性视角 / 旁白 / 系统 / 规则 / DM / GM / 读者”当作角色名写入 w/m/r。',
-    '5. 若本段无任何有效事件，输出 <ep_delta>{"f":[]}</ep_delta>。',
+    '5. 不凭同场、读者视角或语义召回判定知情。每人另写 g 数组项。只知道部分或误信时用 a 表示人名、t 填 HEARSAY 或 RUMOR_FALSE、d 填本人收到的说法。缺失的说法留空，不能补写原文。',
+    batch.canInherit ? '6. 仅当本批旧正文明确写出某人已知某个完整事实，但未交代获取方式时，允许在该事实的 g 中使用 {"a":"人名","t":"HISTORY","evidence":"含人名的旧正文原句"}。不补造亲历和时间。' : '',
+    '7. 没有有效事件时，输出 <ep_delta>{"f":[]}</ep_delta>。',
     '',
     '=== 待归档剧情正文 ===',
     clip(batch.text, BACKFILL_MAX_BATCH_CHARS),
   ].join('\n');
 }
 
-function recordBatchDone(state, batch) {
+function recordBatchDone(state, batch, applied) {
   if (!state.backfillMeta || typeof state.backfillMeta !== 'object') {
     state.backfillMeta = { doneFloors: [], doneSummaryHash: null, doneBaiBaiNodeIds: [], lastRunAt: null };
   }
@@ -315,107 +429,128 @@ function recordBatchDone(state, batch) {
     for (const fl of batch.floors) s.add(fl);
     state.backfillMeta.doneFloors = [...s].sort((a, b) => a - b);
   }
-  state.backfillMeta.lastRunAt = Date.now();
+  // Compact source ranges, not story copies. Earlier versions may only have
+  // doneFloors. Never infer a missing relationship between a node and a row.
+  const meta = state.backfillMeta;
+  const effects = ['factsAdded','moves','flagsAdded','aliasesMerged'].some(k => applied[k]);
+  if (!meta.sources) meta.sources = [];
+  meta.sourceVersion = 1;
+  meta.sources.push({
+    kind: batch.kind || 'floors', anchor:batch.anchorFloor,
+    floors:[...(batch.floors || [])], ...(batch.nodeIds ? { nodes:[...batch.nodeIds] } : {}),
+    ...(batch.hash ? { hash:batch.hash } : {}), effects,
+  });
+  meta.lastRunAt = Date.now();
 }
 
-/**
- * 串行执行旧存档回填（单批失败不阻断，支持单次批次上限、随时停止、每批提交到当前会话）。
- */
+const copy = value => JSON.parse(JSON.stringify(value));
+
+/** Sequential requests. Only acknowledged drafts become the next batch's input. */
 export async function runBackfill(options = {}) {
   const {
-    provider,
-    chat = [],
-    state = emptyState(),
-    plan = null,
-    maxBatches = BACKFILL_DEFAULT_MAX_BATCHES,
-    shouldStop = null,
-    onBatch = null,
+    provider, chat = [], state = emptyState(), plan, shouldStop, signal,
+    maxBatches = BACKFILL_DEFAULT_MAX_BATCHES, commitBatch, onBatch, onProgress, onSend,
   } = options;
-
-  if (!provider) throw new Error('缺少 provider：旧存档回填必须走副 API');
-  if (!provider.isConfigured?.()) throw new Error('副 API 未配置：请先配置副 API 后再回填');
-
-  const usedPlan = plan || planBackfill(chat, state, options);
-  const cap = Number(maxBatches);
-  const limit = Number.isFinite(cap) && cap > 0
-    ? Math.min(usedPlan.batches.length, Math.floor(cap))
-    : usedPlan.batches.length;
-
-  let executedBatches = 0;
-  let callsUsed = 0;
-  let stopped = false;
-  let factsAdded = 0;
-  let actorsAdded = 0;
-  let placesAdded = 0;
-  let moves = 0;
-  let flagsAdded = 0;
+  if (!provider?.isConfigured?.()) throw new Error('回填需要已配置的副 API');
+  const used = plan || planBackfill(chat, state, options);
+  const limit = Math.min(used.batches.length, 50,
+    Math.max(1, Math.trunc(Number(maxBatches)) || BACKFILL_DEFAULT_MAX_BATCHES));
+  const batches = copy(used.batches.slice(0, limit));
+  let accepted = copy(state), attempted = 0, count = 0, stopped = false;
   const failures = [];
+  const added = { factsAdded:0, actorsAdded:0, placesAdded:0, moves:0, flagsAdded:0 };
+  const meter = provider.meter?.run, startCalls = meter?.calls ?? 0;
+  const calls = () => meter ? meter.calls - startCalls : attempted;
+  const expired = () => signal?.aborted || shouldStop?.();
+  const fail = (batch, error) => failures.push({ batch, error });
 
-  for (let bi = 0; bi < limit; bi++) {
-    if (typeof shouldStop === 'function' && shouldStop()) {
+  for (const [index, batch] of batches.entries()) {
+    if (expired()) { stopped = true; break; }
+    const boundary = Number.isSafeInteger(used.historyBefore) ? used.historyBefore : 0;
+    batch.canInherit = batch.kind === 'floors' && !!batch.floors?.length &&
+      batch.floors.every(n => Number.isSafeInteger(n) && n>=0 && n < boundary);
+    const prompt = buildBackfillPrompt(batch, accepted);
+    let result;
+    attempted++;
+    try {
+      result = await provider.complete({
+        prompt, maxTokens: BACKFILL_MAX_TOKENS, purpose: 'history-backfill', signal,
+        onSent:onSend ? () => onSend(calls()) : undefined,
+      });
+    } catch {
+      if (expired()) { stopped = true; break; }
+      fail(index, meter?.stopped ? 'limit' : 'request');
+      if (meter?.stopped) { stopped = true; break; }
+      continue; // No retry. A different, independently planned floor can still be checked.
+    }
+    if (expired()) { stopped = true; break; }
+    let draft, applied;
+    try {
+      const parsed = parseBackfillReply(result);
+      if (!parsed) { fail(index, 'invalid'); continue; }
+      draft = copy(accepted);
+      // Evidence is checked on the actual selected input. Do not store the quote.
+      if (!Number.isSafeInteger(draft.historyBefore)) draft.historyBefore = boundary;
+      for (const f of parsed.delta.facts) for (const g of f.grants) {
+        if (g.sourceType !== 'HISTORY') continue;
+        const at=historicalFloor(batch,g,f);
+        if (at===null) {
+          g.sourceType=null;
+          f.pendingHistory=true;
+          f.isSecret=true;
+        } else g.evidenceFloor=at;
+      }
+      applied = applyDelta(draft, parsed.delta, {
+        planRetention:options.planRetention,
+        history:batch.canInherit, archive:true,
+        floor: Number.isFinite(batch.anchorFloor) ? batch.anchorFloor : null,
+        day: draft.clock?.day ?? 0,
+      });
+      if (batch.kind === 'summary') {
+        for (let i = accepted.facts.length; i < draft.facts.length; i++) draft.facts[i].backfillSource = 'summary';
+      }
+      recordBatchDone(draft, batch, applied);
+      buildCanonical(draft);
+    } catch {
+      fail(index, 'invalid');
+      continue;
+    }
+
+    if (expired()) { stopped = true; break; }
+    try {
+      // onBatch is the old embedding contract, now an explicit veto point.
+      // The production application requires an affirmative commit receipt.
+      if (commitBatch) {
+        const receipt = await commitBatch({ index, batch, state: draft });
+        if (receipt?.accepted !== true) {
+          fail(index, receipt?.reason || 'rejected');
+          stopped = true;
+          break;
+        }
+      } else if (onBatch) {
+        const ok = await onBatch(copy({ index, total:limit, batch, state:draft, applied }));
+        if (ok === false || ok?.accepted === false) throw Error('rejected');
+      }
+    } catch {
+      fail(index, 'rejected');
       stopped = true;
       break;
     }
-    const batch = usedPlan.batches[bi];
-    executedBatches++;
-    callsUsed++;
-
-    try {
-      const prompt = buildBackfillPrompt(batch, state);
-      const res = await provider.complete({
-        prompt,
-        maxTokens: BACKFILL_MAX_TOKENS,
-        purpose: 'history-backfill',
-      });
-      if (shouldStop?.()) { stopped=true; break; }
-      const parsed = parseBackfillReply(res?.text);
-      if (!parsed?.delta) {
-        failures.push({ batch: bi, error: '未解析到有效 <ep_delta> JSON' });
-        continue;
-      }
-
-      const applied = applyDelta(state, parsed.delta, {
-        floor: Number.isFinite(batch.anchorFloor) ? batch.anchorFloor : null,
-        day: state.clock?.day ?? 0,
-      });
-      recordBatchDone(state, batch);
-      buildCanonical(state);
-
-      factsAdded += applied.factsAdded || 0;
-      actorsAdded += applied.actorsAdded || 0;
-      placesAdded += applied.placesAdded || 0;
-      moves += applied.moves || 0;
-      flagsAdded += applied.flagsAdded || 0;
-
-      if (typeof onBatch === 'function') {
-        await onBatch({
-          index: bi,
-          total: limit,
-          batch,
-          applied,
-          state,
-        });
-      }
-    } catch (err) {
-      failures.push({ batch: bi, error: err?.message || String(err) });
+    accepted = draft;
+    count++;
+    for (const key of Object.keys(added)) added[key] += applied[key] || 0;
+    if (onProgress) {
+      try {
+        const progress = Object.freeze({ acceptedBatches:count, attempted, limit, callsUsed:calls(),
+          remainingBatches:used.batches.length - count, ...added });
+        Promise.resolve(onProgress(progress)).catch(() => {});
+      } catch { /* no observer may veto an accepted batch */ }
     }
   }
-
-  const remainBatches = Math.max(0, usedPlan.batches.length - executedBatches);
   return {
-    ok: failures.length === 0 || factsAdded > 0 || executedBatches > failures.length,
-    stopped,
-    mode: usedPlan.mode,
-    executedBatches,
-    totalPlannedBatches: limit,
-    remainingBatches: remainBatches,
-    callsUsed,
-    factsAdded,
-    actorsAdded,
-    placesAdded,
-    moves,
-    flagsAdded,
-    failures,
-    state,
+    ok: count > 0, stopped, mode:used.mode, executedBatches:attempted, acceptedBatches:count,
+    totalPlannedBatches:limit, remainingBatches:used.batches.length-count,
+    callsUsed:calls(), ...added, failures, state:accepted,
   };
 }
+

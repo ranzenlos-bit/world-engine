@@ -207,7 +207,11 @@ export function applyDirectorUpdates(state, directorOut = {}, meta = {}) {
     if (!actor) continue;
     const rawGoal = typeof g.goal === 'string' ? clip(g.goal, 40) : '';
     const isClear = !rawGoal || /^(?:无|暂无|已完成|已达成|清空|none)$/i.test(rawGoal);
-    actor.goal = isClear ? null : rawGoal;
+    const nextGoal = isClear ? null : rawGoal;
+    if (Number.isFinite(floor) && actor.goalUpdatedFloor !== floor) {
+      actor.goalHistory = [...(actor.goalHistory || []), { floor, goal: nextGoal, prior: actor.goal ?? null, priorFloor: actor.goalUpdatedFloor ?? null, ...(Array.isArray(g.causeGroups) && g.causeGroups.length ? { causeGroups: g.causeGroups } : {}) }].slice(-8);
+    }
+    actor.goal = nextGoal;
     if (Number.isFinite(floor)) actor.goalUpdatedFloor = floor;
     result.goalsUpdated++;
   }

@@ -1,0 +1,195 @@
+import {twilight} from './twilight.mjs';
+const drawings={
+  star:'M12 2l2.9 7.1L22 12l-7.1 2.9L12 22l-2.9-7.1L2 12l7.1-2.9Z',
+  orbit:'M12 3a9 9 0 1 0 .01 0M2 13q10 8 20-2M9 4q8 8 4 17M4 8q12 2 14 9',
+  palette:'M12 2a10 10 0 1 0 0 20c4 0 0-6 4-7q7 1 6-6T12 2ZM7 10h.5M10 6.5h.5M15 7h.5M18 11h.5',
+  more:'M4 5h16M4 12h16M4 19h16',
+  find:'M10 3a7 7 0 1 0 .01 0M15 15l6 6',
+  constellation:'M4 9l6-5 9 4 1 10-9 1-7-10m6-5 1 15 8-11M3 9a1 1 0 1 0 2 0 1 1 0 1 0-2 0M18 8a1 1 0 1 0 2 0 1 1 0 1 0-2 0M10 19a1 1 0 1 0 2 0 1 1 0 1 0-2 0',
+  wind:'M2 8h10a3 3 0 1 0-3-3M3 12h16a2.5 2.5 0 1 0-2.5-2.5M5 16h8a2.5 2.5 0 1 1-2.5 2.5',
+  advance:'M3 5l10 7-10 7ZM14 5l7 7-7 7',
+  mark:'M5 20V4q3-2 7 0t7 0v11q-3 2-7 0t-7 0',
+  guide:'M2 5q5-2 10 1 5-3 10-1v14q-5-2-10 1-5-3-10-1V5m10 1v14',
+  trace:'M2 12h5l3-8 4 16 3-8h5',
+  globe:'M12 2a10 10 0 1 0 .01 0M2 12h20M12 2q-10 10 0 20 10-10 0-20',
+  reset:'M4 4v6h6M4 10a8 8 0 1 1 1 7', x:'M6 6l12 12m0-12L6 18'
+};
+export function glyph(id) {
+ return '<svg class="ww-icon" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.65" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="'+drawings[id]+'"/></svg>';
+}
+const destinations=[
+ ['overview','世界期望','we-expect-open','整理目标，偏好和底线','mark'],
+ ['overview','世界余响','we-reflections-open','重访人物、因果与世界的变化','wind'],
+ ['log','社区与兼容诊断','we-diagnose','重新检测、更新公告','trace'],
+ ['graph','关系星图与知情星轨','canvas','查看角色、传话与知情依据','constellation'],
+ ['graph','换头像与角色管理','actors','姓名星徽、图片和身份','guide'],
+ ['graph','自动建图','we-autograph','每轮建图和备份','guide'],
+ ['bridge','安全配置与撤销','we-quick-safe','推荐设置与恢复','trace'],
+ ['log','运行状态','we-status','日志、连接和最近建图','trace'],
+ ['graph','旧档安全副本','we-copy-details','新建或核对副本','guide'],
+ ['graph','旧档增量回填','we-backfill-details','先预览范围，只补图谱','guide'],
+ ['graph','单楼建图','we-graph-floor','撤销、恢复与稿件确认','reset'],
+ ['graph','剧情纠正','we-fix-count','核对本档待确认的修正','mark'],
+ ['know','知情与场外模式','we-ooc-mode','视角、标签与拦截','globe'],
+ ['know','离线视角预览','we-preview-out','试读指定视角','find'],
+ ['book','世界资料分析 · 推进框架','we-wa-panel','检索世界书、预览来源或管理三档共用的世界推进框架','guide'],
+ ['book','随身字典','we-wb-dict-refresh','查找原卡资料与人物','guide'],
+ ['book','名册导入','we-book-legacy-details','预览批量导入','guide'],
+ ['book','字典补漏','we-fill-details','查看估算与范围','guide'],
+ ['sim','本档保护','we-policy','角色、感情、世界规则','star'],
+ ['sim','宏观事件','we-macro-card','推进条件和事件记录','orbit'],
+ ['sim','暗线','we-arcs-card','查看伏笔和线索','wind'],
+ ['sim','推演提示词','we-prompt-details','内置规则与自定义补充','guide'],
+ ['api','副 API 与预算','we-api-summary','调用上限、测试槽和生效槽','trace'],
+ ['bridge','记忆插件桥接','we-bridge-mode','哈罗、柏宝书与千千结','constellation'],
+ ['log','按轮诊断','we-diag-ops-box','操作详情、复制摘要和导出日志','trace']
+];
+const captions={api:['副 API','先确认正在使用的槽位，再测试连接和设置预算。'],graph:['人物与剧情','从人物和地点找到事件，核对每条记录的来源。'],know:['知情边界','检查当前视角，以及哪些记忆会被遮住。'],book:['世界书','免费查阅资料。选择分析时先预览材料和费用。'],sim:['世界推进','管理后台行动、人物保护和事件节奏。'],bridge:['设置与桥接','查看记忆插件的接入状态和分工。'],log:['运行与诊断','按一次操作追查流程，分享前先预览脱敏内容。']};
+export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball,close}){
+ const q=s=>shell.querySelector(s);
+ const add=(root,cls,html,tag='div')=>{const d=document.createElement(tag);d.className=cls;d.innerHTML=html;root.appendChild(d);return d};
+ const b=(key,html,cls='',label='')=>'<button type="button" data-ww="'+key+'" class="'+cls+'"'+(label?' aria-label="'+label+'" title="'+label+'"':'')+'>'+html+'</button>';
+ if(!q('.we-head')?.appendChild || !q('.we-mobile-tabs')?.appendChild) return {activate(){},decorate(){},dismiss(){},showing:()=>false,dispose(){}};
+ const plate=add(shell,'ww-sheet','<div class="ww-dialog" role="dialog" aria-label="面板目录"><div class="ww-dialog-header"><h3>面板目录</h3>'+b('dismiss',glyph('x'),'ww-simple','关闭目录')+'</div><div class="ww-dialog-content"></div></div>');
+ plate.hidden=true;
+ const head=q('.we-head'), inner=q('.ww-dialog-content'), title=q('.ww-dialog-header h3');add(head,'ww-tools',b('find',glyph('find'),'ww-simple','查找功能')+b('style',glyph('palette'),'ww-simple','外观与入口'));
+ const nav=q('.we-mobile-tabs');
+ add(nav,'ww-extra',b('all',glyph('more')+'<span>全部</span>','ww-more'));
+ for(const bar of [q('.we-nav'),nav]){
+   if(!bar)continue;
+   const item=add(bar,'ww-star-slot',b('sky',glyph('constellation')+'<span>星图</span>','ww-map'));
+   bar.querySelector('[data-tab=graph]')?.after?.(item);
+   const name=bar.querySelector('[data-tab=graph] .we-tab-txt');
+   if(name && bar===nav)name.textContent='人物';
+ }
+ const scrolls=new Map();
+ let restore=null, last=null;
+ const tabName=id=>tabs.find(t=>t.id===id)?.label||'';
+ const destButton=([tab,name,id,sub,icon])=>b('dest:'+id,glyph(icon)+'<span><b>'+name+'</b><small>'+tabName(tab)+' · '+sub+'</small></span>','ww-result');
+ function dismiss(){
+   if(plate.hidden)return;
+   plate.hidden=true;
+   const layout=q('.we-layout');layout.inert=false;
+   if(restore?.isConnected)restore.focus?.({preventScroll:true});
+ }
+ function draw(kind){
+   if(plate.hidden) restore=document.activeElement;
+   plate.hidden=false;q('.we-layout').inert=true;
+   title.textContent=kind==='style'?'外观与入口':kind==='find'?'查找功能':'全部功能';
+   const active=current();
+   if(kind==='style'){
+     const hidden=!!ball?.isHidden?.();
+     inner.innerHTML='<p>悬浮入口</p><div class="ww-ball-preview"><span class="ww-medal">伪</span><span>'+(hidden?'已隐藏':'显示中 · '+(ball?.side?.()==='left'?'左侧':'右侧'))+'<small>从魔法棒打开面板，可随时找回。</small></span></div>'+
+     '<div class="ww-pair">'+b('toggle',hidden?'重新显示':'隐藏悬浮泡','ww-act')+b('reset','恢复默认位置','ww-act')+'</div><p>界面主题</p><div class="ww-chips">'+
+     themes.map(t=>b('theme:'+t.id,'<i style="background:'+t.swatchBg+';color:'+t.swatchAccent+'"></i>'+t.label,'ww-act '+(active.theme===t.id?'is-this':''))).join('')+'</div>';
+   }else{
+     inner.innerHTML='<label class="ww-finder">'+glyph('find')+'<input class="ww-query" placeholder="查找功能，如头像、暗线、费用" aria-label="搜索面板功能" autocomplete="off"></label>'+
+      (kind==='all'?'<div class="ww-tabs">'+tabs.map(t=>b('tab:'+t.id,t.icon+t.label,'ww-dest '+(active.tab===t.id?'is-this':''))).join('')+'</div>'+b('style',glyph('palette')+'外观与悬浮入口','ww-result'):'')+
+      '<div class="ww-results">'+destinations.map(destButton).join('')+'</div>';
+     q('.ww-query').addEventListener('input',e=>{
+       const term=e.target.value.trim().toLowerCase().replace('费用','预算');
+       const matches=destinations.filter(([tab,name,id,sub])=>(name+sub+tabName(tab)).toLowerCase().includes(term));
+       q('.ww-results').innerHTML=matches.map(destButton).join('')||'<p>未找到对应功能，试试「资料」或「导入」。</p>';
+     });
+   }
+   inner.scrollTop=0;
+   (kind==='find'?q('.ww-query'):q('.ww-dialog-header button'))?.focus?.({preventScroll:true});
+ }
+ function reveal(el){
+   if(!el)return;
+   const details=el.closest('details');
+   if(details)details.open=true;
+   const target=details||el.closest('.we-card')||el;
+   target.scrollIntoView?.({block:'start',behavior:'instant'});
+ }
+ function jump(id){
+   const item=destinations.find(d=>d[2]===id);if(!item)return;
+   if(id==='canvas'||id==='actors'){
+     if(id==='canvas')q('.we-goto-canvas')?.click();
+     else{setTab('graph');q('[data-sub=actors]')?.click()}
+     reveal(q('#we-browser-tabs'));return
+   }
+   setTab(item[0]);
+   const el=q('#'+id);
+   if(id==='we-expect-open'||id==='we-reflections-open'){
+     if(el?.getAttribute('aria-expanded')!=='true')el?.click();
+     return;
+   }
+   reveal(el);
+ }
+ const click=e=>{
+   if(e.target===plate){dismiss();return}
+   const key=e.target?.closest?.('[data-ww]')?.dataset?.ww;
+   if(!key){
+     if(e.target?.closest?.('[data-edit-avatar],[data-delete-actor]')){
+        const box=q(e.target.closest('[data-edit-avatar]')?'#we-avatar-editor':'#we-del-actor-box');
+        box?.scrollIntoView?.({block:'nearest'});
+     }
+     if(e.target?.closest?.('[data-sub],.we-tab,.we-goto-canvas,.we-metric'))syncMap();
+     if(e.target?.closest?.('.we-goto-canvas,.we-metric'))reveal(q('#we-browser-tabs'));
+     const target=e.target?.closest?.('#we-expect-open,#we-reflections-open');
+     if(target){
+      const section=target.id==='we-expect-open'?'#we-expect-panel':'#we-reflections-box';
+      setTimeout(()=>{const item=q(section);if(item&&!item.hidden&&shell.classList.contains('we-show'))reveal(item)},20)
+     }
+     return;
+   }
+   const [cmd,value]=key.split(':');
+   if(cmd==='toggle'||cmd==='reset'||cmd==='theme'){
+     if(cmd==='toggle'){if(ball?.isHidden?.())ball.show();else ball?.hide?.()}
+     if(cmd==='reset')ball?.resetPosition?.();
+     if(cmd==='theme')setTheme(value,true);
+     draw('style');return;
+   }
+   if(['all','style','find'].includes(cmd)){draw(cmd);return}
+   dismiss();
+   if(cmd==='sky')jump('canvas');
+   if(cmd==='tab')setTab(value);
+   if(cmd==='dest')jump(value);
+   if(cmd==='close')close();
+ };
+ shell.addEventListener('click',click);
+ function syncMap(){
+    const chart=current().tab==='graph' && !!q('.we-atlas-browser.we-sky-open');
+    shell.classList.toggle('ww-on-map',chart);
+    const page=q('.we-page-title');if(page&&current().tab==='graph')page.textContent=chart?'星图':'人物与剧情';
+    for(const button of shell.querySelectorAll('.ww-map'))button.setAttribute('aria-current',chart?'page':'false');
+    for(const button of shell.querySelectorAll('.we-tab[data-tab=graph]'))button.setAttribute('aria-current',!chart&&current().tab==='graph'?'page':'false');
+ }
+ const activated=id=>{
+    const other=q('.ww-more');
+    if(other)other.classList.toggle('is-this',!['overview','graph','sim'].includes(id));
+    for(const el of shell.querySelectorAll('.we-tab'))el.setAttribute('aria-current',el.dataset.tab===id?'page':'false');
+    syncMap();
+    shell.dataset.page=id;
+    if(last!==id){if(last)scrolls.set(last,body.scrollTop);body.scrollTop=scrolls.get(id)||0;last=id}
+ };
+ function decorate(){
+   const hero=q('#we-hero');if(!hero||hero.dataset.wwReady==='yes')return;
+   hero.dataset.wwReady='yes';
+   add(hero,'ww-art',twilight()+'<div class="ww-art-text"><span class="ww-eyebrow">世 界 引 擎</span><strong>伪世界</strong><span class="ww-divider"><i></i>✦<i></i></span></div>');
+   const labels=[['.we-goto-canvas','constellation','关系星图'],['.we-goto-sim','advance','后台推进'],['#we-reflections-open','wind','世界余响'],['#we-expect-open','mark','世界期望']];
+   for(const [sel,k,n] of labels){
+     const el=hero.querySelector(sel);
+     if(el)el.innerHTML=glyph(k)+'<span>'+n+'</span>';
+   }
+   for(const pane of body.querySelectorAll('.we-pane')){
+    const tab=pane.dataset.tab,meta=captions[tab];if(!meta)continue;
+    const section=add(pane,'ww-heading','<div class="ww-heading-icon">'+(tabs.find(t=>t.id===tab)?.icon||'')+'</div><div><h3>'+meta[0]+'</h3><p>'+meta[1]+'</p></div>');
+    pane.prepend(section);
+    const cards=Array.from(pane.children).filter(n=>n.classList.contains('we-card')&&!n.hidden&&!n.style?.display);
+    const named=cards.map(n=>[n,n.querySelector('summary,h4')?.textContent?.trim()]).filter(p=>p[1]);
+    if(named.length>2&&tab!=='graph'){
+     const shelf=add(pane,'ww-shelf','');
+     for(const [target,n] of named){
+       const item=document.createElement('button');item.type='button';item.textContent=n.replace(/（.*| · .*|[:：].*/,'').replace('可选进阶','字典补漏').replace('高级/兼容','导入名册');
+       item.addEventListener('click',()=>reveal(target));shelf.appendChild(item);
+     }
+     section.appendChild(shelf);
+    }
+   }
+   const wa=q('#we-wa-panel');
+   if(wa)wa.classList.add('ww-book-section');
+ }
+ return {activate:activated,decorate,dismiss,showing:()=>!plate.hidden,dispose:()=>shell.removeEventListener('click',click)};
+}
