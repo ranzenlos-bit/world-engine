@@ -130,13 +130,21 @@ export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJourn
    const details=el.closest('details');
    if(details)details.open=true;
    const target=details||el.closest('.we-card')||el;
+   // Keep graph navigation inside the panel. Scrolling all ancestors
+   // can lift the entire overlay when the host body has a transform.
+   if(el.id==='we-browser-tabs'){
+     if(body.contains(target)&&target.getClientRects().length){
+       body.scrollTop+=target.getBoundingClientRect().top-body.getBoundingClientRect().top-body.clientTop;
+     }
+     return;
+   }
    target.scrollIntoView?.({block:'start',behavior:'instant'});
  }
  function jump(id){
    const item=destinations.find(d=>d[2]===id);if(!item)return;
    if(id==='canvas'||id==='actors'){
-     if(id==='canvas')q('.we-goto-canvas')?.click();
-     else{setTab('graph');q('[data-sub=actors]')?.click()}
+     if(id==='canvas'){q('.we-goto-canvas')?.click();return}
+     setTab('graph');q('[data-sub=actors]')?.click();
      reveal(q('#we-browser-tabs'));return
    }
    setTab(item[0]);
