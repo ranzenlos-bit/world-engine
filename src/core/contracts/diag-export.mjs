@@ -36,9 +36,17 @@ export const PROVIDER_MODES = Object.freeze(['endpoint', 'profile', 'unknown']);
 export const BRIDGE_MODES = Object.freeze(['off', 'auto', 'coop', 'unknown']);
 
 export const GRAPH_STATES = Object.freeze(['ok', 'skipped', 'failed', 'unavailable']);
+export const GRAPH_HOLDS = Object.freeze({
+  held_duplicate: '同一条回复内建图块重复，本楼未采用',
+  held_carried: '同楼正文发生变化，建图块与旧稿重合，未沿用旧建图块',
+  held_mixed: '本楼建图块重复，且与同楼旧稿重合，未沿用旧建图块',
+  held_embedded: '显示标签内含建图标记，未采用',
+  held_muted: '本楼建图已撤销，未沿用旧建图块',
+});
 export const GRAPH_REASONS = Object.freeze([
   'none',
   'held_revision',
+  ...Object.keys(GRAPH_HOLDS),
   'json_error',
   'no_delta',
   'ooc_skipped',

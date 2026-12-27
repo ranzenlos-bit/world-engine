@@ -3,15 +3,14 @@
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
 const clean = s => String(s ?? '').trim();
 const shorten = (s,n) => Array.from(clean(s)).length>n ? Array.from(clean(s)).slice(0,n-1).join('')+'…' : clean(s);
+// Keep one visible character, including a combining mark or joined emoji.
+const graphemes = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, {granularity:'grapheme'}) : null;
 export function nameMark(s) {
   const text = clean(s);
   if (!text) return '?';
-  const a = Array.from(text);
-  if (/^[a-z0-9]/i.test(text)) {
-    const words = text.split(/[\s·•-]+/u).filter(Boolean);
-    return (words.length>1 ? words.slice(0,2).map(w=>Array.from(w)[0]).join('') : a.slice(0,2).join('')).toUpperCase();
-  }
-  return a.length<=4 ? text : a.slice(0,2).join('');
+  if (graphemes) return graphemes.segment(text)[Symbol.iterator]().next().value.segment;
+  return text[Symbol.iterator]().next().value;
 }
 function tone(node) {
   let h=0;
@@ -20,7 +19,7 @@ function tone(node) {
 }
 function portrait(node){
   const name=node.name||node.label, stamp=nameMark(name);
-  return `<span class="we-sk-disc" style="--sk-h:${tone(node)}"><span class="we-sk-letters" data-len="${Math.min(4,Array.from(stamp).length)}">${esc(stamp)}</span>${node.avatarUrl?`<img referrerpolicy="no-referrer" decoding="async" draggable="false" alt="" src="${esc(node.avatarUrl)}">`:''}</span>`;
+  return `<span class="we-sk-disc" style="--sk-h:${tone(node)}"><span class="we-sk-letters" data-len="1">${esc(stamp)}</span>${node.avatarUrl?`<img referrerpolicy="no-referrer" decoding="async" draggable="false" alt="" src="${esc(node.avatarUrl)}">`:''}</span>`;
 }
 const evidenceNames = new Map([['ACTOR','当事人'],['WITNESS','亲历'],['INFERRED','推测'],['RUMOR_FALSE','误传'],['HEARSAY','听说'],['HISTORY','过往记录']]);
 function describe(view){

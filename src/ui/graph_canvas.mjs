@@ -1087,6 +1087,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     if (typeof options.onlySecret === 'boolean') vs.onlySecret = options.onlySecret;
     if (options.selectedId !== undefined) vs.selectedId = options.selectedId;
   }
+  if(options.fromJournal){vs.leaf=0;vs.wide=false;vs.onlySecret=false;}
   const queryKey=normalizeQuery(options.query);
   if(vs.queryKey!==queryKey) {
     vs.queryKey=queryKey;vs.leaf=0;vs.event=null;vs.selectedId=options.selectedId||null;
@@ -1432,6 +1433,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       cur.filtersOpen=!!containerEl.querySelector?.('.we-sk-filters')?.open;
       renderGraphCanvas(containerEl, ctx.state, {
         ...ctx.options,
+        fromJournal:false,
         mode: cur.mode,
         focusActorId: cur.focusActorId,
         showUnlinked: cur.showUnlinked,

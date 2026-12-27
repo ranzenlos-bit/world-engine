@@ -3,7 +3,7 @@
 // Consumes strictly whitelisted D2/D3 operation trace objects; zero PII, deeply frozen.
 
 import { DIAG_TRACE_SCHEMA } from '../contracts/diag-trace.mjs';
-import { ADVANCE_DETAILS } from '../contracts/diag-export.mjs';
+import { ADVANCE_DETAILS, GRAPH_HOLDS } from '../contracts/diag-export.mjs';
 
 const KIND_LABELS = Object.freeze({
   story: '正文生成',
@@ -67,6 +67,7 @@ const REASON_LABELS = Object.freeze({
   no_graph: '当前未载入图谱',
   no_delta: '本轮未含建图块',
   held_revision: '选稿与建图依据不一致，未沿用旧块',
+  ...GRAPH_HOLDS,
   json_error: '建图块 JSON 解析失败',
   memory_aborted: '私密记忆位置冲突，已取消生成',
   memory_stop_requested: '私密记忆冲突，已请求酒馆停止',

@@ -11,6 +11,18 @@ export function createExpectEntry({ host, ui }) {
   let gen = 0;
   const unavailable = new WeakSet();
   const writing = new WeakMap();
+  // A settings refresh may roll the in-memory receipt store back while the
+  // page remains open. Keep only verified opaque ids, scoped to this account.
+  const observed = new WeakMap();
+  function sessionReceipts(token) {
+    const {accountStorage,accountId,userId}=token;
+    let state=observed.get(accountStorage);
+    if (!state || state.accountId!==accountId || state.userId!==userId) {
+      state={accountId,userId,ids:new Set()};
+      observed.set(accountStorage,state);
+    }
+    return state.ids;
+  }
   let activeToken = null;
   let inFlight = null;
   let panelExpanded = false;
@@ -131,15 +143,17 @@ export function createExpectEntry({ host, ui }) {
         return { status: 'corrupt' };
       }
 
-      // Never evict an old receipt and silently re-prompt that branch.
-      if (parsed.ids.length >= MAX_RECEIPTS && !parsed.ids.includes(token.identity)) {
-        lastMode='panel-only';lastReason='capacity';ui.hideNotice();updatePanel();
-        return {status:'panel-only', reason:'capacity'};
-      }
-      if (parsed.ids.includes(token.identity)) {
+      const seen=sessionReceipts(token);
+      if (parsed.ids.includes(token.identity) || seen.has(token.identity)) {
+        if (seen.size < MAX_RECEIPTS) seen.add(token.identity);
         activeToken = null;
         ui.hideNotice();
         return { status: 'already-shown' };
+      }
+      // Never evict an old receipt and silently re-prompt that branch.
+      if (parsed.ids.length >= MAX_RECEIPTS || seen.size >= MAX_RECEIPTS) {
+        lastMode='panel-only';lastReason='capacity';ui.hideNotice();updatePanel();
+        return {status:'panel-only', reason:'capacity'};
       }
 
       if (!isTokenCurrent(token) || !host.isVisible()) {
@@ -171,6 +185,9 @@ export function createExpectEntry({ host, ui }) {
         ui.hideNotice();
         return { status: 'mount-failed' };
       }
+      // Remember only a notice that was actually mounted. Even if the
+      // write races a chat change, this branch has had its one invitation.
+      seen.add(token.identity);
 
       if (!isTokenCurrent(token)) {
         if (token.gen === gen) ui.hideNotice();

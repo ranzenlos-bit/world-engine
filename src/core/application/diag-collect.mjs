@@ -4,7 +4,7 @@
 
 import { PERSPECTIVE_KINDS, PERSISTENCE_STATES, ENTRY_MODES } from '../contracts/diag-trace.mjs';
 import { safeNonNegInt, safeEnum } from '../domain/diag-trace.mjs';
-import { classifyAdvanceReason } from '../domain/diag-export.mjs';
+import { classifyAdvanceReason, classifyGraphReason } from '../domain/diag-export.mjs';
 
 const PERSP_SET = new Set(PERSPECTIVE_KINDS);
 const PERSIST_SET = new Set(PERSISTENCE_STATES);
@@ -21,6 +21,8 @@ const normPersp = raw => {
 
 const mapGraphReason = raw => {
   if (typeof raw !== 'string' || !raw.trim()) return 'unknown';
+  const code=classifyGraphReason(raw);
+  if(code.startsWith('held_'))return code;
   if (/场外|讨论|休眠|ooc/i.test(raw)) return 'ooc_discussion';
   if (/停用|关闭|disabled/i.test(raw)) return 'disabled';
   if (/没有 <ep_delta>|未含建图|no.?delta/i.test(raw)) return 'no_delta';

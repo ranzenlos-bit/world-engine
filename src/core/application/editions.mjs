@@ -1,5 +1,5 @@
 import { otherDisplayForm } from '../domain/legacy-selection.mjs';
-import { displayText, embeddedGraph } from '../domain/display.mjs';
+import { displayText, embeddedGraph, hasStatusTail, statusTailText } from '../domain/display.mjs';
 import { edition, decideEdition, stamp } from '../domain/edition.mjs';
 
 // Preserve a body-only comparison for compact rows with selected variables.
@@ -28,10 +28,30 @@ export function createEditions(compat,readText,parse) {
     if(!i||!page||page.ignore||page.blocked||!page.blocks.length||page.muted||
        store.storyEditions?.[i]!==page||!Object.isExtensible(page))return;
     const value=owner(m,page);
-    if(value)page.confirmed=value;
+    if(value){
+      page.confirmed=value;
+      const key=tailKey(m,page,readText(m));
+      if(key)page.displayKey=key;
+    }
   }
   function displayStamp(m,page,projected,backup,variable=page.variable){
     return stamp(JSON.stringify([page.slot,variable,m.role,m.name,stamp(projected),backup||null,!!m.extra?.world_engine_non_story]));
+  }
+  // A metadata copy is never the authority. Require the actual, complete
+  // selected block. Bind its original bytes and position via displayStamp.
+  function tailKey(m,page,text){
+    if(!hasStatusTail(text)||page.blocks?.length!==1||page.embeddedGraph)return null;
+    const projected=statusTailText(text);
+    if(!projected)return null;
+    const block=/<ep_delta>([\s\S]*?)<\/ep_delta>/u.exec(projected);
+    if(!block||!block[1].trim())return null;
+    const i=m.swipe_id??0,copy=m.extra?.world_engine_copies?.[i],raw=m.extra?.world_engine_deltas?.[i];
+    if(copy!=null||raw!=null){
+      if(copy!==true||typeof raw!=='string')return null;
+      const original=block[1].trim();
+      if(raw!==original&&(!parse||parse(block[0])?.raw!==raw))return null;
+    }
+    return displayStamp(m,page,projected,null);
   }
   // Some hosts finish writing variables at the same time as the status
   // panel or inline artwork. Verify the accepted owner and display against
@@ -45,6 +65,7 @@ export function createEditions(compat,readText,parse) {
        last.confirmed!==owner(m,{...now,variable:last.variable}))return false;
     const text=readText(m);
     if(!/<ep_delta>/i.test(text))return false;
+    if(hasStatusTail(text))return false;
     const projected=displayText(text),slot=m.swipe_id??0;
     const backup=m.extra?.world_engine_copies?.[slot]?null:m.extra?.world_engine_deltas?.[slot];
     return !!projected && last.displayKey===displayStamp(m,now,projected,backup,last.variable);
@@ -62,7 +83,7 @@ export function createEditions(compat,readText,parse) {
     if(!m.is_user&&!m.is_system&&m.role!=='user'&&m.role!=='system'&&m.role!=='tool'&&
         !rev?.stopped&&!rev?.mvuPending&&!compat.temporary(m)&&compat.selected(m)&&
         !extra?.is_hidden&&!extra?.isSmallSys&&!extra?.tool_invocations?.length){
-      const projected=displayText(text);
+      const projected=hasStatusTail(text)?null:displayText(text);
       if(projected)now.displayKey=displayStamp(m,now,projected,backup);
     }
     return now;
@@ -111,7 +132,10 @@ export function createEditions(compat,readText,parse) {
       last.blocks.every((b,j)=>b===now.blocks[j]);
     // An editor event has different provenance from a swipe or a late renderer.
     // A different object reusing a row number must take the strict revision path.
-    const manual=kind==='edit'&&matching&&local(store).positions?.get(m)===i&&
+    const sameRow=local(store).positions?.get(m)===i;
+    const tail=matching&&sameRow&&!now.embeddedGraph&&!transaction&&!inconsistent&&!rev?.stopped&&!rev?.mvuPending&&
+      !last.blocked&&!last.ignore&&!last.muted&&last.displayKey&&tailKey(m,now,readText(m));
+    const manual=kind==='edit'&&matching&&sameRow&&!hasStatusTail(readText(m))&&
       !last.blocked&&!last.ignore&&!now.embeddedGraph&&
       (now.displayKey||last.mvuReady&&rev?.mvuPending&&compat.mvuReady(m));
     const samePage=manual||last?.slot===now.slot&&last?.page===now.page;
@@ -120,8 +144,9 @@ export function createEditions(compat,readText,parse) {
     const stopped=!!rev?.stopped;
     const blocked=transaction||inconsistent||stopped||pendingMvu;
     const changed=last?.key!==page.key||!!last?.blocked!==blocked;
+    if(tail&&tail===last.displayKey)page.displayKey=tail;
     const displayOnly=!!(changed&&last?.key&&(!last.confirmed||matching)&&!now.embeddedGraph&&!blocked&&!last?.blocked&&!last?.ignore&&
-      now.displayKey&&now.displayKey===last?.displayKey&&
+      page.displayKey&&page.displayKey===last?.displayKey&&
       last.blocks?.length===now.blocks.length&&now.blocks.every((b,j)=>b===last.blocks[j]));
     if(changed && page.ignore && !blocked && !now.embeddedGraph && recheckDisplay(m,now,last))page.ignore=false;
     const keepEdit=changed&&manual&&!blocked;

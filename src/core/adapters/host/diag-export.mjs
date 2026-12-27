@@ -19,6 +19,7 @@ export function createDiagExportHost({
   readSettings,
   readState,
   readChatStore,
+  readLastGraph,
   readLastReport,
   readLoggerPayload,
   readSafeTrace,
@@ -84,7 +85,9 @@ export function createDiagExportHost({
     const lastReport = typeof readLastReport === 'function'
       ? safeCall(readLastReport, null)
       : (safeOwn(s, 'lastReport') ?? null);
-    const lastGraph = safeOwn(store, 'lastGraph') ?? safeOwn(s, 'lastGraph') ?? null;
+    const lastGraph = typeof readLastGraph === 'function'
+      ? safeCall(readLastGraph, null)
+      : safeOwn(store, 'lastGraph') ?? safeOwn(s, 'lastGraph') ?? null;
     const simLastResult = safeOwn(s, 'simLastResult') ?? safeOwn(store, 'lastSimReport') ?? null;
     const simLastSkip = safeOwn(s, 'simLastSkip') ?? null;
     const chatArr = safeOwn(ctx, 'chat');

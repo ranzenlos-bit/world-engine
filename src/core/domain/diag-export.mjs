@@ -16,6 +16,7 @@ import {
   PROVIDER_MODES,
   BRIDGE_MODES,
   GRAPH_REASONS,
+  GRAPH_HOLDS,
   ADVANCE_KINDS,
   ADVANCE_REASONS, ADVANCE_DETAILS,
   LOG_LEVELS,
@@ -171,13 +172,14 @@ function classifyPerspectiveKind(raw) {
   return 'unknown';
 }
 
-function classifyGraphReason(raw) {
+export function classifyGraphReason(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return 'unknown';
   const s = safeString(raw, 120);
   if (GRAPH_REASON_SET.has(s)) return s;
+  for(const [code,label] of Object.entries(GRAPH_HOLDS))if(s===label)return code;
   if (/选稿|依据不一致|撤销|保留旧/.test(s)) return 'held_revision';
   if (/JSON/i.test(s)) return 'json_error';
-  if (/无建图|没有建图|no.?delta/i.test(s)) return 'no_delta';
+  if (/无建图|没有建图|未含建图|没有 <ep_delta>|no.?delta/i.test(s)) return 'no_delta';
   if (/场外|讨论|休眠|ooc/i.test(s)) return 'ooc_skipped';
   if (/失败|异常|错误|fail|error/i.test(s)) return 'failed';
   return 'unknown';
@@ -416,10 +418,13 @@ function projectGraph(rawGraph, health) {
   const reasonCode = ok === true ? 'none' : classifyGraphReason(rawReason);
   const status = ok === true
     ? 'ok'
-    : (reasonCode === 'held_revision' || reasonCode === 'ooc_skipped' || reasonCode === 'no_delta' ? 'skipped' : 'failed');
+    : (reasonCode.startsWith('held_') || reasonCode === 'ooc_skipped' || reasonCode === 'no_delta' ? 'skipped' : 'failed');
+  const floor=safeCount(safeOwn(rawGraph,'floor',health));
+  const from=safeCount(safeOwn(rawGraph,'recoveredFromFloor',health));
   return {
     status,
-    floor: safeCount(safeOwn(rawGraph, 'floor', health)),
+    floor,
+    ...(ok===true&&from!==null&&floor!==null&&from<=floor?{recoveredFromFloor:from}:{}),
     factsAdded: safeCount(safeOwn(rawGraph, 'facts', health)),
     grantsAdded: safeCount(safeOwn(rawGraph, 'grants', health)),
     actorsAdded: safeCount(safeOwn(rawGraph, 'actors', health)),
@@ -599,6 +604,7 @@ const INTERCEPTOR_REASON_LABELS = {
 };
 
 const GRAPH_REASON_LABELS = {
+  ...GRAPH_HOLDS,
   held_revision: '选稿与建图依据不一致，未沿用旧建图块',
   json_error: '建图解析失败',
   no_delta: '未含建图块',
@@ -657,7 +663,11 @@ export function formatDiagnosticSummary(snapshot, operationSummaryLines = null, 
   let graphLine;
   if (g.status === 'unavailable') graphLine = '最近建图：暂无记录';
   else if (g.status === 'ok') graphLine = `最近建图：#${numOrUnknown(g.floor)} 事实+${numOrUnknown(g.factsAdded)} 认知边+${numOrUnknown(g.grantsAdded)}`;
-  else graphLine = `最近建图：未建图（${GRAPH_REASON_LABELS[g.reasonCode] || '原因未登记'}）`;
+  else graphLine = `最近建图：#${numOrUnknown(g.floor)} 未建图（${GRAPH_REASON_LABELS[g.reasonCode] || '原因未登记'}）`;
+  if(g.status==='ok'&&Number.isSafeInteger(g.recoveredFromFloor)){
+    graphLine+=g.recoveredFromFloor===g.floor?' · 本楼已重新建图':
+      ` · 已恢复建图，#${g.recoveredFromFloor} 未自动补回`;
+  }
 
   const a = s.advance;
   let advLine;

@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.0';
+const PLUGIN_VERSION = 'v0.12.1';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -172,6 +172,7 @@ async function ensureExpectEntry() {
           try { return ctxInfo()?.extensionSettings?.[MODULE]?.theme || 'classical-ink'; } catch { return 'classical-ink'; }
         },
         readEngineEnabled: ctx => {
+          if (nativeDisabled(ctx)) return false;
           const es = ctx?.extensionSettings?.[MODULE];
           if (!es || typeof es !== 'object') return true;
           return es.autoGraph !== false || es.interceptorEnabled !== false || es.simEnabled !== false;
@@ -190,6 +191,7 @@ async function ensureExpectEntry() {
           uiPanel?.setTab?.('sim');
           const pol = document.getElementById('we-policy');
           if (pol) {
+            uiPanel?.reveal?.(pol);
             pol.open = true;
             try { pol.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
           }
@@ -372,6 +374,7 @@ async function ensureDiagExport(rootEl) {
         },
         readState: peekChatState,
         readChatStore: peekChatStore,
+        readLastGraph: graphReportForDisplay,
         readLastReport: () => {
           const rep = peekOwn(peekSettings(), 'lastReport');
           return rep && typeof rep === 'object' && !staleLastReportRefs.has(rep) ? rep : null;
@@ -549,6 +552,23 @@ async function loadFixture() {
 }
 
 /* ───────── 上下文工具 ───────── */
+
+// Extension managers may mark a copy disabled before actually unloading it.
+// Honor only this installed native directory, never a separately installed helper.
+function nativeDisabled(ctx=ctxInfo()) {
+  if (SCRIPT_MODE) return false;
+  try {
+    const list=ctx?.extensionSettings?.disabledExtensions;
+    if (!Array.isArray(list)||!list.length) return false;
+    const dir=decodeURIComponent(new URL(import.meta.url).pathname.split('/').at(-2) || '');
+    return !!dir && (list.includes(dir)||list.includes('third-party/'+dir));
+  } catch { return false; }
+}
+// A turn which has already collected private material must still finish its
+// checks. Never reuse its pending stop on the next, disabled turn.
+function skipPromptHook() {
+  return !currentBoot() || (!promptRun && nativeDisabled());
+}
 
 function ctxInfo() {
   try { return globalThis.SillyTavern?.getContext?.() || null; } catch { return null; }
@@ -1962,6 +1982,7 @@ function isolatePrompt(list) {
   return true;
 }
 async function weGenerateInterceptor(chat, contextSize, abort, type) {
+  if (skipPromptHook()) return;
   if (!isolatePrompt(chat)) return;
   const s = settings();
   // Even with every prompt feature off, simulation still consumes replies.
@@ -2623,6 +2644,7 @@ async function runScriptModePromptStage(messages, eventData = null) {
  * 请求发出前，对最终发送消息数组执行逐句遮罩。
  */
 async function onChatCompletionPromptReady(eventData) {
+  if (skipPromptHook()) return;
   if (eventData?.dryRun === true) return;
   const messages = eventData?.chat;
   if (!isolatePrompt(messages)) return;
@@ -2776,6 +2798,7 @@ function noteReceipt(store,idx,reason){
   try { refs?.paintSim?.(); } catch {}
 }
 async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=false}={}) {
+  if (!currentBoot() || nativeDisabled()) return;
   display(()=>refs?.reflections?.clear());
   const ctx=ctxInfo();
   // A reply can arrive after an in-place host switch and before CHAT_CHANGED.
@@ -2876,6 +2899,16 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   if(due)rec.live={cycle,floor:idx,step:unusable?'本稿依据不足，未发送':'正在检查',calls:0};
   noteReceipt(store,idx,skip ? '未计轮：'+skip : unusable?'已计轮，正文或建图依据未确认，未发送':due?'已计轮，达到周期':'已计轮');
   saveChatState(store.state,store.lastGraph);
+  // Some rejected replies return before onMessageReceived. Report the rejection
+  // without publishing an edition, modifying the graph or dispatching a request.
+  if(unusable&&readable&&view.page.ignore&&s.autoGraph&&!formatted&&text&&!offstage){
+    display(()=>{
+      const reason=heldDetail(view.page);
+      observeGraph(store,{at:stamp(),floor:idx,ok:false,reason},true);
+      paintGraphReport();
+      diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(),{hasReply:true,ok:false,skippedReason:reason});
+    });
+  }
   if(!text||formatted||/^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text)||unusable)return;
   // Keep local receipt work separate from paid dispatch. An edit can arrive
   // between the host's receipt, graph publication and clock publication.
@@ -3043,8 +3076,9 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
           };
           await autoActivateMentionedForChat(c, state, effectiveFloor);
           if (!current()) return;
-          commitGraph(state, graph,true);
+          const saved=commitGraph(state, graph,true);
           s.lastGraph = graph;
+          if(saved)display(()=>observeGraph(peekChatStore(),graph));
           paintGraphReport();
           refs?.refresh?.();
           updateChrome();
@@ -3063,12 +3097,25 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
         }
       }
       if (wantOwn) {
+        const coop=policy.coopActive && policy.yieldDeltaRule;
+        // Raw markup is a diagnostic signal only. Never recover stripped,
+        // hidden or superseded data from other tools' storage.
+        const haroTag=/<(?:ta_graph_delta|graph_op)\b/i.test(msgText(msg));
         const reason = edition?.embeddedGraph ? '显示标签内含建图标记，未采用' :
           edition?.ignore ? heldGraphReason :
-          text.includes('<ep_delta>') ? 'JSON 解析失败' : '本轮没有 <ep_delta> 块';
+          text.includes('<ep_delta>') ? 'JSON 解析失败' :
+          coop && !policy.parseHaroDelta ? '已让渡建图规则，兼读哈罗建图块已关闭' :
+          policy.parseHaroDelta && haroTag ? (hasHaroMarkup
+            ? '哈罗建图块 JSON 或操作格式无效，未采用'
+            : '检测到哈罗标记，当前有效正文未含建图所需的完整数据') :
+          coop ? '哈罗协作中，本轮有效正文未含建图块' : '本轮没有 <ep_delta> 块';
         s.lastGraph = { at: stamp(), ok: false, reason, floor: effectiveFloor };
-        diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: false, acceptedCount: 0, skippedReason: reason });
         commitGraph(loadChatState(), s.lastGraph);
+        display(()=>{
+          const detail=reason===heldGraphReason?heldDetail(edition):reason;
+          observeGraph(peekChatStore(),{...s.lastGraph,reason:detail},!!edition?.ignore);
+          diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: false, acceptedCount: 0, skippedReason: detail });
+        });
         paintGraphReport();
         refs?.refresh?.();
       }
@@ -3106,6 +3153,7 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
     };
     const saved = commitGraph(state, graph,true);
     s.lastGraph = graph;
+    if(saved)display(()=>observeGraph(peekChatStore(),graph));
     diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: true, acceptedCount: stat.factsAdded, persistence: saved ? 'memory_only' : 'failed' });
     if (!saved) graph.errors = [...(graph.errors || []), '会话元数据不可写，图谱只留在内存'];
     paintGraphReport();
@@ -3161,6 +3209,7 @@ function prepareGraphChange(i,action){
       if(!valid()||!publishChanges([[store,'state',rebuilt.state],[store,'lastGraph',rebuilt.report],
         [store.storyEditions,i,rebuilt.page]]))return '记录未能写入，保持撤销。';
       settings().lastGraph=rebuilt.report;
+      display(()=>observeGraph(store,rebuilt.report));
       revisions.set(store,(revisions.get(store)||0)+1);
     }else{
       const held={slot:page.slot,clock:clock.previous(store,i)};
@@ -3279,6 +3328,7 @@ function refreshTime(store,chat,i,view){
 }
 
 async function onRevision(messageId,kind='edit',moved=null) {
+  if (!currentBoot() || nativeDisabled()) return;
   display(()=>refs?.reflections?.clear());
   const ctx=ctxInfo(),store=chatStore(),index=Number(messageId),chat=ctx?.chat;
   if(!store||!Array.isArray(chat)||!Number.isInteger(index)||index<0||!chat[index]||!currentBoot())return;
@@ -3370,6 +3420,8 @@ async function onRevision(messageId,kind='edit',moved=null) {
 }
 
 async function onMessagesDeleted() {
+  if (!currentBoot() || nativeDisabled()) return;
+  graphNotices.delete(peekChatStore());
   display(()=>refs?.reflections?.clear());
   const ctx=ctxInfo(),store=chatStore(),chat=ctx?.chat;
   if(!store||!Array.isArray(chat))return;
@@ -3397,6 +3449,7 @@ async function onMessagesDeleted() {
 // Only a later real user turn confirms the original in this case. Do not
 // turn a delayed confirmation into a retroactive model request.
 async function onNextUser(id){
+  if (!currentBoot() || nativeDisabled()) return;
   display(()=>refs?.reflections?.clear());
   const store=chatStore(),chat=ctxInfo()?.chat;
   if(!store||!chat?.[id]?.is_user||serviceRow(chat[id])||commands.compat.temporary(chat[id]))return;
@@ -3498,6 +3551,7 @@ const TEMPLATE = `
     <div class="we-pane" data-tab="overview">
 
       <div class="we-hero" id="we-hero">
+        <div class="jr-banner"></div>
         <div class="we-hero-top">
           <span class="we-pulse-dot" id="we-hero-dot"></span>
           <div class="we-hero-text">
@@ -3584,6 +3638,7 @@ const TEMPLATE = `
         </div>
         <div id="we-reflections-body"></div>
       </section>
+      <div class="jr-pages"><div class="jr-stream"></div><aside class="jr-side"></aside></div>
       <div class="we-metrics">
         <button type="button" class="we-metric" data-jump-sub="actors"><b id="we-m-actors">0</b><span>在图角色</span></button>
         <button type="button" class="we-metric" data-jump-sub="places"><b id="we-m-places">0</b><span>地点锚点</span></button>
@@ -3595,7 +3650,9 @@ const TEMPLATE = `
           <h4>世界脉搏</h4>
           <button type="button" class="menu_button menu_button_small we-goto-sim">查看详情 →</button>
         </div>
-        <div class="we-warn">存档保护已开启。图谱随酒馆下一次正常保存写入，手动操作后立即刷新或切档可能丢失未保存的图谱进度。请勿多端同时编辑同一聊天。</div>\n        <div id="we-overview-pulse" class="we-pulse-grid"><div class="we-empty">（加载中）</div></div>
+        <div id="we-graph-hint" class="we-note" hidden></div>
+        <div class="we-note">图谱随酒馆正常保存。手动操作后请等保存完成再刷新或切档，避免多端同时编辑。</div>
+        <div id="we-overview-pulse" class="we-pulse-grid"><div class="we-empty">（加载中）</div></div>
       </div>
 
     </div>
@@ -4293,7 +4350,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.0</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.1</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -4378,18 +4435,62 @@ function renderReportHtml(rep) {
 }
 
 const heldGraphReason='选稿与建图依据不一致，未沿用旧建图块';
+// Session-only diagnostic annotations. Never add a guessed reason or a recovery
+// marker to chat metadata. A duplicate is local to ONE response, not two floors.
+let graphNotices=new WeakMap();
+function heldDetail(page){
+  if(peekOwn(page,'embeddedGraph'))return '显示标签内含建图标记，未采用';
+  if(peekOwn(page,'muted'))return '本楼建图已撤销，未沿用旧建图块';
+  const blocks=peekOwn(page,'blocks'),history=peekOwn(page,'history');
+  if(!Array.isArray(blocks)||!blocks.length||blocks.length>128)return heldGraphReason;
+  const keys=new Set();
+  for(let i=0;i<blocks.length;i++){
+    const key=peekOwn(blocks,i);
+    if(!key||typeof key!=='string')return heldGraphReason;
+    keys.add(key);
+  }
+  const now=peekOwn(page,'page');
+  let carried=false;
+  if(now&&Array.isArray(history))for(let i=0;i<Math.min(history.length,8)&&!carried;i++){
+    const old=peekOwn(history,i),body=peekOwn(old,'page'),list=peekOwn(old,'blocks');
+    if(!body||body===now||!Array.isArray(list))continue;
+    for(let j=0;j<Math.min(list.length,128);j++)if(keys.has(peekOwn(list,j))){carried=true;break}
+  }
+  if(blocks.length>keys.size)return carried?'本楼建图块重复，且与同楼旧稿重合，未沿用旧建图块':'同一条回复内建图块重复，本楼未采用';
+  return carried?'同楼正文发生变化，建图块与旧稿重合，未沿用旧建图块':heldGraphReason;
+}
+function observeGraph(store,g,held=false){
+  if(!store||!Number.isSafeInteger(g?.floor)||g.floor<0)return;
+  const previous=graphNotices.get(store);
+  const pending=held?g.floor:previous?.pending;
+  const accepted=g.ok===true&&!g.errors?.length&&
+    [g.facts,g.grants,g.moves,g.actors,g.places,g.flags].some(n=>Number.isSafeInteger(n)&&n>0);
+  const recovered=accepted&&Number.isSafeInteger(pending)&&g.floor>=pending;
+  const report=recovered?{...g,recoveredFromFloor:pending}:g;
+  graphNotices.set(store,{anchor:peekOwn(store,'lastGraph'),report,pending:recovered?undefined:pending});
+}
 function graphReportForDisplay() {
-  const store=peekChatStore(),graph=store?.lastGraph;
+  const store=peekChatStore(),graph=peekOwn(store,'lastGraph');
+  const live=graphNotices.get(store);
+  if(live&&live.anchor===graph)return live.report;
   // Older builds used a JSON error for ignored revisions. Correct only
   // the readout when the same chat still records the reason for withholding.
-  if(graph?.reason==='JSON 解析失败'&&store.storyEditions?.[graph.floor]?.ignore===true)
-    return {...graph,reason:heldGraphReason};
-  return graph||settings().lastGraph||null;
+  const floor=peekOwn(graph,'floor'),reason=peekOwn(graph,'reason');
+  if((reason==='JSON 解析失败'||reason===heldGraphReason)&&Number.isSafeInteger(floor)&&floor>=0){
+    const page=peekOwn(peekOwn(store,'storyEditions'),floor);
+    if(peekOwn(page,'ignore')===true)
+      return {floor,ok:false,at:peekOwn(graph,'at'),reason:heldDetail(page)};
+  }
+  return graph||null;
 }
 
 function renderGraphHtml(g) {
   if (!g) return '<div class="we-empty">（还没有建图记录）</div>';
-  if (!g.ok) return `<div class="we-warn">${escHtml(g.at || '')} · ${escHtml(g.reason || '失败')}</div>`;
+  const floor=Number.isSafeInteger(g.floor)&&g.floor>=0?'楼层 #'+g.floor:'楼层未记录';
+  if (!g.ok) return `<div class="we-warn">${floor} · ${escHtml(g.at || '')}<br>${escHtml(g.reason || '失败')}</div>`;
+  const from=g.recoveredFromFloor;
+  const recovery=Number.isSafeInteger(from)&&from>=0&&from<=g.floor
+    ? `<div class="we-note">${from===g.floor?'本楼已重新建图。':'第 '+g.floor+' 楼已恢复建图。第 '+from+' 楼此前未采用的内容未自动补回。'}</div>`:'';
   const chips = [
     `<span class="we-chip we-chip-ok">楼层 #${escHtml(g.floor)}</span>`,
     `<span class="we-chip">新增事实 ${g.facts}</span>`,
@@ -4400,7 +4501,7 @@ function renderGraphHtml(g) {
   ].join(' ');
   const errHtml = g.errors?.length ? `<div class="we-warn">异常：${escHtml(g.errors.join('；'))}</div>` : '';
   return [
-    `<div class="we-report-head">${chips}</div>`,
+    `<div class="we-report-head">${chips}</div>`,recovery,
     `<div class="we-kv-row"><span class="we-kv-k">${escHtml(g.at || '')}</span><span class="we-kv-v">累计事实 ${g.totalFacts} 条 / 认知边 ${g.totalGrants} 条</span></div>`,
     errHtml,
   ].join('');
@@ -4716,6 +4817,7 @@ async function buildPanel() {
     $speaker.val(aid);
     persistSettings();
     uiPanel?.setTab?.('know');
+    uiPanel?.reveal?.($root.find('#we-preview-out')[0]);
     $root.find('#we-preview').trigger('click');
   };
 
@@ -4754,7 +4856,7 @@ async function buildPanel() {
   };
   syncOocUi();
 
-  const paintBrowser = () => {
+  const paintBrowser = (focusActorId) => {
     const st = activeState();
     const q = String($root.find('#we-browser-search').val() || '').trim().toLowerCase();
     $browserList.toggleClass('we-browser-list-canvas', browserSub === 'canvas');
@@ -4766,6 +4868,7 @@ async function buildPanel() {
         try { if (browserSub === 'canvas') paintBrowser(); } catch { /* ignore */ }
       });
       graphUi.renderGraphCanvas($browserList[0], st, {
+        ...(typeof focusActorId==='string'?{focusActorId,mode:'relations',selectedId:null,fromJournal:true}:{}),
         owner: peekChatStore() || st,
         query: q,
         personaName: previewFixture ? '' : currentUserName(),
@@ -4806,15 +4909,15 @@ async function buildPanel() {
         const aliasHtml = (a.aliases || []).length ? `<span class="we-chip">别名：${escHtml(a.aliases.join('、'))}</span>` : '';
         const goalHtml = a.goal ? `<span class="we-chip we-chip-accent">目标：${escHtml(a.goal)}</span>` : '';
         const dynHtml = a.dynamicProfile ? `<span class="we-chip" title="${escHtml(a.dynamicProfile)}">📝 演进人设 ${a.dynamicProfile.length}字</span>` : '';
-        const placeHtml = pName ? `<span class="we-chip we-chip-accent">${escHtml(pName)}</span>` : '<span class="we-chip">位置未知</span>';
         const subMeta = [goalHtml, dynHtml, idChip, aliasHtml].filter(Boolean).join('');
         const vis = avResolver?.resolve?.(a) || { url: null };
-        return `<div class="we-item">
-          <div class="we-item-top">
-            <div class="we-item-who">${renderThumbHtml(a.name, vis.url)}<span class="we-item-title">${escHtml(a.name)}</span></div>
+        return `<details class="we-item jr-actor">
+          <summary class="jr-actor-line">
+            <span class="we-item-who">${renderThumbHtml(a.name, vis.url)}<span class="we-item-title">${escHtml(a.name)}</span></span>
+            <span class="jr-loc">${escHtml(pName || '位置未知')}</span>
+            <small>已知 ${knownCount} 条</small>
+          </summary><div class="we-item-top">
             <div class="we-item-meta">
-              ${placeHtml}
-              <span class="we-chip we-chip-ok">已知 ${knownCount} 条</span>
               <span class="we-chip">${src}</span>
               <button type="button" class="menu_button menu_button_small we-avatar-btn" data-actor-id="${escHtml(a.id)}">换头像</button>
               <button type="button" class="menu_button menu_button_small we-id-btn" data-actor-id="${escHtml(a.id)}">马甲/合并</button>
@@ -4823,7 +4926,7 @@ async function buildPanel() {
             </div>
           </div>
           ${subMeta ? `<div class="we-item-meta">${subMeta}</div>` : ''}
-        </div>`;
+        </details>`;
       }).join('');
       const extra = list.length > 80 ? `<div class="we-empty">已显示前 80 位（共 ${list.length} 位），请用上方搜索筛选。</div>` : '';
       $browserList.html(html + extra);
@@ -4912,16 +5015,47 @@ async function buildPanel() {
     $browserList.html(html + extra);
   };
 
-  refs = {
-    $report, $graph,
-    reflections:recapUi.bindReflections($root,()=>{
+  function readPublicRecord(){
       const ctx=ctxInfo(),store=ctx?.chatMetadata?.[CHAT_KEY];
       if(!currentBoot()||previewFixture||ctx?.groupId!=null)return {blocked:true};
       if(!store?.state)return {empty:true};
       const cfg=timeContext(store,s).cfg;
       return recap.readReflections({store,chat:ctx.chat,user:currentUserName(),core:c,
         pages:commands.pages,compat:commands.compat,story:t=>c.extractStoryDigest(t,cfg)});
-    },escHtml),
+  }
+  refs = {
+    $report, $graph,
+    journal:()=>{
+      const data=readPublicRecord();
+      if(data.blocked||data.empty)return data;
+      const {day,phase}=peekChatStore()?.state?.clock||{};
+      return {...data,clock:{day,phase}};
+    },
+    followJournal:(person,destination)=>{
+      // Revalidate against this visit before leaving the public view. No
+      // fuzzy matches, alias guessing, or writes to the speaking character.
+      const view=readPublicRecord();
+      if(!person||view.blocked||view.empty)return false;
+      const head=person.history[0];
+      const matches=[...view.people,...view.others].filter(r=>r.title===person.title&&
+        r.text===head.text&&r.floor===head.floor);
+      if(matches.length!==1)return false;
+      const actors=(activeState()?.actors||[]).filter(a=>a.name&&
+        (a.name===person.title||person.title.startsWith(a.name+' · ')));
+      if(actors.length!==1||!actors[0].id)return false;
+      const a=actors[0];
+      $root.find('#we-browser-search').val(destination==='sky'?'':a.name);
+      browserSub=destination==='sky'?'canvas':'actors';
+      $root.find('#we-browser-tabs .we-subtab').each((_,el)=>jQuery(el).toggleClass('we-active',el.dataset.sub===browserSub));
+      uiPanel?.setTab?.('graph');
+      paintBrowser(destination==='sky'?a.id:undefined);
+      if(browserSub==='actors'){
+        const record=Array.from($browserList[0].querySelectorAll('.we-jump-btn')).find(b=>b.dataset.actorId===a.id);
+        const box=record?.closest('.jr-actor');if(box)box.open=true;
+      }
+      return true;
+    },
+    reflections:recapUi.bindReflections($root,readPublicRecord,escHtml),
     corrections:bindCorrections($root),
     graphTools:graphTools.bindGraphTools($root,{latest:latestGraphFloor,prepare:prepareGraphChange}),
     // 惰性包装：paintStatus / paintSim / paintArcs / paintProvider / paintBridge 是下面的 const
@@ -5280,6 +5414,7 @@ async function buildPanel() {
   $root.find('#we-clear').on('click', () => {
     previewFixture=null;
     s.state = null; s.speaker = ''; s.lastReport = null; s.lastGraph = null;
+    graphNotices.delete(peekChatStore());
     simulationEpoch++;
     const cleared=chatStore();
     refs?.graphTools?.clear();refs?.corrections?.clear();
@@ -5351,6 +5486,7 @@ async function buildPanel() {
   const paintStatus = () => {
     const ctx2 = ctxInfo();
     const cur = activeState();
+    uiPanel?.refreshJournal?.();
     try {
       $root.find('#we-m-actors').text(cur?.actors?.length ?? 0);
       $root.find('#we-m-places').text(cur?.places?.length ?? 0);
@@ -5370,6 +5506,21 @@ async function buildPanel() {
       : (prov.model ? `${prov.model}${prov.url ? ' @ ' + prov.url.replace(/^https?:\/\//, '') : ''}` : '未配置');
     const st = activeState();
     const bridge = currentBridgeContext(c);
+    const latest=peekChatStore()?.lastGraph;
+    const emptyMap=!st?.actors?.length&&!st?.places?.length&&!st?.facts?.length&&!st?.grants?.length;
+    let hint='';
+    if (emptyMap && !previewFixture && ctx2?.chatId) {
+      if (bridge.policy.yieldDeltaRule && !bridge.policy.parseHaroDelta)
+        hint='当前已让渡建图规则，但兼读已关闭。请核对「设置与桥接」中的两项开关。';
+      else if (latest?.reason?.includes?.('哈罗') && bridge.policy.coopActive)
+        hint='本档尚未取得可用的哈罗建图数据。请查看「运行与诊断」里的「最近一次建图」。';
+      else if (!s.autoGraph && !bridge.policy.parseHaroDelta)
+        hint='当前没有开启自动建图或兼读。可在「图谱管理」查看建图设置。';
+      else if (latest)
+        hint='本档暂无图谱内容。可在「运行与诊断」查看最近一次建图的结果。';
+      else hint='本档暂无图谱内容。收到有效建图数据后会显示在这里。';
+    }
+    $root.find('#we-graph-hint').text(hint).prop('hidden',!hint);
     const bridgeDesc = bridge.policy.coopActive
       ? '协作中（主线防全知由哈罗接管 · 本插件兼读并跑后台推进）'
       : (bridge.env.installed ? '已检测到哈罗（当前独立运行）' : '未检测到原版哈罗（独立运行）');
@@ -6197,6 +6348,7 @@ async function buildPanel() {
   refs.advanceProgress=text=>$simOut.text(text);
   const paintSim = () => {
     renderPolicy();
+    $root.find('.jr-tier-text').text($root.find('#we-sim-depth')[0]?.selectedOptions?.[0]?.textContent||'');
     const current=peekChatStore();
     const change=current?revisionMessage(current):'';
     $root.find('#we-revision').prop('hidden',!change).text(change);
@@ -6840,6 +6992,14 @@ function installHooks() {
   if (et.GENERATION_STARTED) {
     es.on(et.GENERATION_STARTED, (type, _options, dryRun) => {
       const ctx=ctxInfo();
+      if (!currentBoot() || nativeDisabled(ctx)) {
+        if (!dryRun) {
+          promptRun=null;pendingGenReport=null;bookTurn=null;offstageTurn=null;
+          expectGenerating=false;
+          expectEntry?.invalidate('disabled');
+        }
+        return;
+      }
       if(!dryRun){pendingGenReport=null;bookTurn=null;offstageTurn=null;expectGenerating=true;expectEntry?.invalidate('generating');}
       if (!dryRun) {
         const opKind = type === 'swipe' ? 'swipe' : (type === 'regenerate' ? 'regenerate' : (type === 'quiet' ? 'tool' : 'story'));
@@ -6898,6 +7058,7 @@ function installHooks() {
   if (et.CHAT_COMPLETION_PROMPT_READY) es.on(et.CHAT_COMPLETION_PROMPT_READY, onChatCompletionPromptReady);
   es.on(et.SETTINGS_UPDATED||'settings_updated',()=>{
     if(!currentBoot()||previewFixture)return;
+    if (nativeDisabled()) { expectEntry?.invalidate('disabled'); return; }
     const list=extensionSettings()?.regex;
     if(!Array.isArray(list))return;
     const entry=list.find(r=>r?.id===HARO_REGEX_ID);
@@ -6926,6 +7087,7 @@ function installHooks() {
   }
   if (et.CHAT_CHANGED) {
     es.on(et.CHAT_CHANGED, async () => {
+      uiPanel?.clearJournal?.();
       simulationEpoch++;
       const visit=++expectVisit;
       expectGenerating=false;
@@ -6938,17 +7100,24 @@ function installHooks() {
       diagLogScoped = true;
       core?.logger?.beginScope?.();
       diagExportSuite?.app?.invalidate('chat-changed');
+      graphNotices=new WeakMap();
       latestStoryTrace = null;
       diagTraceSuite?.store?.invalidateScope('chat_switched');
       display(()=>{refs?.reflections?.clear();refs?.analysis?.clear();refs?.copyTools?.clear();refs?.graphTools?.clear()});
       backfillApp?.invalidate();
       promptRun = null;pendingGenReport=null;bookTurn=null;retainedHistory=new WeakMap();
       offstageTurn=null;
+      // Release the previous chat even when the new chat must remain untouched.
+      invalidateBooks();
+      if (!currentBoot() || nativeDisabled()) return;
       const current=settings();
       previewFixture=null;
       syncAdvanceReport();
       current.lastGraph=peekChatStore()?.lastGraph||null;
-      invalidateBooks();
+      display(()=>{
+        const g=graphReportForDisplay();
+        if(g?.ok===false&&/未沿用旧建图块|显示标签内含建图标记/.test(g.reason||''))observeGraph(peekChatStore(),g,true);
+      });
       await watchSelectedRows();
       try {
         // Empty, uninitialized hosts can still have an explicitly enabled bridge backup.
@@ -6990,7 +7159,7 @@ function installHooks() {
 let uiBall = null;
 let uiPanel = null;
 let contentBuilt = false;
-let building = false;
+let building = null;
 
 /** 依据当前设置刷新悬浮球状态环与面板徽章 */
 function updateChrome() {
@@ -7044,30 +7213,60 @@ function updateChrome() {
 }
 
 let mountPromise = null;
+function panelProblem(stage) {
+  if (!currentBoot()) return;
+  // The helper already owns its recovery UI. The native extension needs one too.
+  if (bootOwner?.fail) { bootOwner.fail(stage); return; }
+  if (!document.body || document.getElementById('we-panel-error')) return;
+  const box=document.createElement('div');
+  box.id='we-panel-error';
+  box.setAttribute('role','alert');
+  box.style.cssText='position:fixed;top:12vh;left:5vw;width:min(90vw,390px);box-sizing:border-box;z-index:2147483647;background:#192631;color:#fff;border:1px solid #b0c6da;border-radius:14px;padding:16px;font-size:15px;line-height:1.6';
+  box.textContent='伪世界 '+PLUGIN_VERSION+' · '+stage+'。请重试。若持续失败，等酒馆保存完成后刷新，再检查扩展文件是否完整。';
+  const actions=document.createElement('div');
+  actions.style.cssText='display:flex;gap:12px;margin-top:10px';
+  function action(text,fn) {
+    const btn=document.createElement('button');
+    btn.type='button';btn.textContent=text;
+    btn.style.cssText='background:#f4f6fa;color:#192631;border:0;border-radius:9px;min-height:44px;padding:6px 12px';
+    btn.addEventListener('click',fn);
+    actions.appendChild(btn);
+  }
+  action('重试打开',()=>{box.remove();if(currentBoot())void openPanel();});
+  action('关闭',()=>box.remove());
+  box.appendChild(actions);
+  document.body.appendChild(box);
+}
 async function openPanel(stillCurrent = currentBoot) {
-  if (!uiPanel) {
-    try { await (mountPromise || mountUi()); } catch { /* ignore */ }
-  }
-  if (!uiPanel || !stillCurrent()) return false;
-  if (!contentBuilt && !building) {
-    building = true;
-    try {
-      const $content = await buildPanel();
-      // 兼容 jQuery 对象
-      const node = $content && $content.jquery ? $content[0] : $content;
-      uiPanel.setContent(node);
-      contentBuilt = true;
-    } catch (e) {
-      console.error('[世界引擎] 面板内容构建失败', e);
-      bootOwner?.fail('面板构建失败'); return false;
-    } finally {
-      building = false;
+  try {
+    if (!uiPanel) await (mountPromise || mountUi());
+    if (!stillCurrent() || !currentBoot()) return false;
+    if (!uiPanel) throw Error('panel missing');
+    if (!contentBuilt) {
+      if (!building) {
+        building=buildPanel().then(content=>{
+          if (!currentBoot()) return;
+          uiPanel.setContent(content?.jquery ? content[0] : content);
+          contentBuilt=true;
+        }).finally(()=>{building=null;});
+      }
+      await building;
     }
+    if (!contentBuilt || !stillCurrent() || !currentBoot()) return false;
+    uiPanel.open();
+    if (!uiPanel.shell.isConnected || !uiPanel.isOpen()) throw Error('panel detached');
+    document.getElementById('we-panel-error')?.remove();
+    if (bootOwner) document.getElementById('we-boot-error')?.remove();
+  } catch (e) {
+    if (currentBoot() && stillCurrent()) {
+      console.error('[世界引擎] 面板内容构建失败', e);
+      try { uiPanel?.close(); } catch { /* partially mounted */ }
+      panelProblem('面板构建失败');
+    }
+    return false;
   }
-  if (!contentBuilt || !stillCurrent()) return false;
   // Reading another tab's totals must never keep the panel hidden. The
   // actual send still waits for a successful read/write transaction.
-  uiPanel.open();
   try { updateChrome(); } catch { /* ignore */ }
   try {
     await checkDelayedVariables(peekChatStore());
@@ -7172,6 +7371,8 @@ async function mountUi() {
 
   uiPanel = createPanel({
     settings: s, ball: uiBall,
+    readJournal: () => refs?.journal?.(),
+    followJournal: (p,where) => refs?.followJournal?.(p,where),
     onOpen: () => refs?.backfill?.open(),
     onClose: () => { display(()=>{refs?.reflections?.clear();refs?.copyTools?.clear()});refs?.backfill?.close();checkExpectEntry(); },
     onTab: id => { try { if(id!=='overview')refs?.reflections?.clear();updateChrome(); } catch { /* ignore */ } },
@@ -7209,8 +7410,7 @@ jQuery(async () => {
     return;
   }
   globalThis.__WORLD_ENGINE_API__ = { version: PLUGIN_VERSION, mode: SCRIPT_MODE ? 'script' : 'extension', ready: false, mounting:true, restorePanel() {
-    if (!uiPanel) return;
-    for (const el of [uiPanel.overlay, uiPanel.shell]) if (el && !el.isConnected) document.body.appendChild(el);
+    uiPanel?.restore?.();
   }, openPanel: () => openPanel(), getSafeTrace: () => diagTraceSuite?.store?.exportSafeTrace?.() || null };
   try {
     mountPromise = mountUi();

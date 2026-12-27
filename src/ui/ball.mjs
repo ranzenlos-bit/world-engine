@@ -4,11 +4,12 @@
 import { normalizeThemeId, getThemeMeta } from './themes.mjs';
 
 const DRAG_THRESHOLD = 5;
+const TOUCH_SLOP = 10;
 const LONG_PRESS_MS = 600;
 const EDGE_MARGIN = 8;
 
 function isMobile() {
-  return typeof window !== 'undefined' && window.innerWidth < 720;
+  return typeof window !== 'undefined' && (window.visualViewport?.width || window.innerWidth) < 720;
 }
 
 /** 圆形入口的实际触控范围 */
@@ -47,12 +48,15 @@ export function createBall(options = {}) {
   let y = Number.isFinite(settings?.ballY) ? settings.ballY : null;
   let dragging = false, moved = false;
   let startX = 0, startY = 0, originY = 0;
-  let pressTimer = null;
+  let pressTimer = null, activePointer = null, threshold = DRAG_THRESHOLD;
 
   function apply(yy, s = side) {
     const m = metrics();
-    const maxY = window.innerHeight - m.h - 8;
-    const clamped = Math.min(Math.max(8, yy), Math.max(8, maxY));
+    const vv = window.visualViewport;
+    const visibleTop = vv?.offsetTop || 0;
+    const visibleLeft = vv?.offsetLeft || 0;
+    const maxY = visibleTop + (vv?.height || window.innerHeight) - m.h - 8;
+    const clamped = Math.min(Math.max(visibleTop+8, yy), Math.max(visibleTop+8, maxY));
     side = s;
     el.dataset.side = side;
     el.classList.toggle('we-edge-left', side === 'left');
@@ -60,8 +64,13 @@ export function createBall(options = {}) {
     // A third-party dock owns positioning while it hosts our original button.
     if (el.isConnected && el.parentNode && el.parentNode !== document.body) return clamped;
     el.style.top = `${Math.round(clamped)}px`;
-    el.style[side === 'left' ? 'right' : 'left'] = 'auto';
-    el.style[side === 'left' ? 'left' : 'right'] = `${EDGE_MARGIN}px`;
+    if (vv?.width && (visibleLeft || vv.width < window.innerWidth - 1)) {
+      el.style.right = 'auto';
+      el.style.left = Math.round(visibleLeft + (side === 'left' ? EDGE_MARGIN : Math.max(EDGE_MARGIN, vv.width - m.w - EDGE_MARGIN)))+'px';
+    } else {
+      el.style[side === 'left' ? 'right' : 'left'] = 'auto';
+      el.style[side === 'left' ? 'left' : 'right'] = `${EDGE_MARGIN}px`;
+    }
     return clamped;
   }
 
@@ -79,9 +88,12 @@ export function createBall(options = {}) {
 
   // ── 拖拽（只改纵向，横向自动吸附边缘）──
   el.addEventListener('pointerdown', e => {
+    if (dragging || e.isPrimary === false) return;
     if (el.parentNode && el.parentNode !== document.body) { moved = false; return; }
     if (e.button !== undefined && e.button !== 0) return;
     dragging = true; moved = false;
+    activePointer = e.pointerId;
+    threshold = e.pointerType === 'touch' ? TOUCH_SLOP : DRAG_THRESHOLD;
     startX = e.clientX; startY = e.clientY;
     const r = el.getBoundingClientRect();
     originY = r.top;
@@ -92,30 +104,34 @@ export function createBall(options = {}) {
   });
 
   el.addEventListener('pointermove', e => {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== activePointer) return;
     const dy = e.clientY - startY;
     const dx = e.clientX - startX;
-    if (!moved && Math.hypot(dx, dy) > DRAG_THRESHOLD) {
+    if (!moved && Math.hypot(dx, dy) > threshold) {
       moved = true;
       if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
     }
     if (moved) {
       // 拖到屏幕另一侧就翻边
-      const nextSide = e.clientX < window.innerWidth / 2 ? 'left' : 'right';
+      const vv = window.visualViewport;
+      const nextSide = e.clientX < (vv?.offsetLeft || 0) + (vv?.width || window.innerWidth) / 2 ? 'left' : 'right';
       y = apply(originY + dy, nextSide);
     }
   });
 
   function endDrag(e) {
-    if (!dragging) return;
+    if (!dragging || e.pointerId !== activePointer) return;
     dragging = false;
+    activePointer = null;
     el.classList.remove('we-dragging');
     if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+    if (e.type === 'pointercancel' || e.type === 'lostpointercapture') moved = false;
     if (moved && el.parentNode === document.body) save();
     try { el.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
   }
   el.addEventListener('pointerup', endDrag);
   el.addEventListener('pointercancel', endDrag);
+  el.addEventListener('lostpointercapture', endDrag);
 
   el.addEventListener('click', e => {
     if (moved && el.parentNode === document.body) { moved = false; return; }
@@ -207,9 +223,12 @@ export function createBall(options = {}) {
     if (dot) dot.classList.toggle('we-dot-show', badgeCount > 0);
   }
 
-  function reflow() { y = apply(y ?? defaultY(), side); }
+  // A temporary keyboard or zoom must not overwrite the saved docking height.
+  function reflow() { if (!dragging) apply(y ?? defaultY(), side); }
 
   window.addEventListener('resize', () => { try { reflow(); } catch { /* ignore */ } });
+  window.visualViewport?.addEventListener?.('resize', reflow);
+  window.visualViewport?.addEventListener?.('scroll', reflow);
   setTheme(settings?.theme);
 
   return {

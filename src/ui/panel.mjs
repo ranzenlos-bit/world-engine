@@ -18,7 +18,7 @@ export const TABS = [
   },
   {
     id: 'graph',
-    label: '人物与剧情',
+    label: '人物簿',
     icon: `<svg ${ICON_COMMON}><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.3 10.9l7.4-3.8M8.3 13.1l7.4 3.8"/></svg>`,
   },
   {
@@ -38,8 +38,13 @@ export const TABS = [
   },
   {
     id: 'bridge',
-    label: '设置与桥接',
+    label: '桥接',
     icon: `<svg ${ICON_COMMON}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+  },
+  {
+    id: 'care',
+    label: '图谱管理',
+    icon: `<svg ${ICON_COMMON}><path d="M3 7l9-4 9 4-9 4-9-4ZM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>`,
   },
   {
     id: 'log',
@@ -68,6 +73,66 @@ function renderThemeButtons() {
 /**
  * options: { settings, onClose, onTab, onOpen, onSettingsChange, onThemeChange }
  */
+// A webview may lay out the page at 980px while showing only a phone-sized
+// rectangle. Keep the original nodes and focus when that rectangle moves.
+function trackViewport(shell, overlay) {
+  let active = false, frame = null, viewport = null;
+  function fit() {
+    frame = null;
+    if (!active) return;
+    const visible = window.visualViewport;
+    // A previously wider panel must not inflate the viewport on rotation.
+    const pageWidth = document.documentElement?.clientWidth || window.innerWidth;
+    const pageHeight = document.documentElement?.clientHeight || window.innerHeight;
+    const width = Math.floor(Math.min(visible?.width || pageWidth, pageWidth));
+    const height = Math.floor(Math.min(visible?.height || pageHeight, pageHeight));
+    if (!(width > 0 && height > 0)) return;
+    const compact = width < 720 || window.innerWidth < 720;
+    // A transformed root can make the lower edge of a fixed element follow
+    // the document rather than the viewport. Anchor to its measured origin.
+    const bounds = overlay.getBoundingClientRect?.();
+    const x = (visible?.offsetLeft || 0) - (bounds?.left || 0);
+    const y = (visible?.offsetTop || 0) - (bounds?.top || 0);
+    const shifted = compact || x || y || width + 1 < window.innerWidth || height + 1 < window.innerHeight;
+    shell.classList.toggle('ww-compact', compact);
+    shell.classList.toggle('ww-tiny', width < 332);
+    shell.classList.toggle('ww-short', height <= 520);
+    shell.classList.toggle('ww-fit', Boolean(shifted));
+    if (!shifted) return;
+    for (const [key, value] of Object.entries({x, y, width, height})) {
+      shell.style.setProperty?.('--ww-view-' + key, value + 'px');
+    }
+  }
+  function schedule() {
+    if (frame != null || !active) return;
+    if (typeof window.requestAnimationFrame === 'function') frame = window.requestAnimationFrame(fit);
+    else fit();
+  }
+  function start() {
+    if (!active) {
+      active = true;
+      viewport = window.visualViewport;
+      window.addEventListener('resize', schedule);
+      window.addEventListener('orientationchange', schedule);
+      viewport?.addEventListener?.('resize', schedule);
+      viewport?.addEventListener?.('scroll', schedule);
+    }
+    if (frame != null) window.cancelAnimationFrame?.(frame);
+    fit();
+  }
+  function stop() {
+    if (!active) return;
+    active = false;
+    window.removeEventListener?.('resize', schedule);
+    window.removeEventListener?.('orientationchange', schedule);
+    viewport?.removeEventListener?.('resize', schedule);
+    viewport?.removeEventListener?.('scroll', schedule);
+    if (frame != null) window.cancelAnimationFrame?.(frame);
+    frame = viewport = null;
+  }
+  return {start, stop};
+}
+
 export function createPanel(options = {}) {
   const { settings = {}, onClose, onSettingsChange, onThemeChange } = options;
 
@@ -75,7 +140,7 @@ export function createPanel(options = {}) {
   overlay.className = 'we-overlay we-root';
 
   const shell = document.createElement('div');
-  shell.className = 'we-shell we-root ww-atlas';
+  shell.className = 'we-shell we-root ww-atlas jr-shell';
   shell.setAttribute('role', 'dialog');
   shell.setAttribute('aria-label', '世界引擎面板');
 
@@ -142,7 +207,7 @@ export function createPanel(options = {}) {
   let activeTab = settings?.lastTab && TABS.some(t => t.id === settings.lastTab) ? settings.lastTab : 'overview';
   let activeTheme = normalizeThemeId(settings?.theme);
   let opened = false;
-  const atlas = attachAtlas({shell,body,tabs:TABS,themes:THEMES,setTab,setTheme,close,
+  const atlas = attachAtlas({shell,body,tabs:TABS,themes:THEMES,setTab,setTheme,close,readJournal:options.readJournal,followJournal:options.followJournal,
     current:()=>({tab:activeTab,theme:activeTheme}),ball:options.ball});
 
   function setTheme(themeId, persist = true) {
@@ -201,9 +266,19 @@ export function createPanel(options = {}) {
     if (version !== undefined) shell.querySelector('.we-foot-ver').textContent = version;
   }
 
+  const viewport = trackViewport(shell, overlay);
+  function restore() {
+    for (const el of [overlay, shell]) {
+      if (!el.isConnected) document.body.appendChild(el);
+    }
+    if (shell.classList.contains('we-show')) viewport.start();
+  }
   function open() {
+    restore();
     overlay.classList.add('we-show');
     shell.classList.add('we-show');
+    viewport.start();
+    atlas.refreshJournal?.();
     if (!opened) {
       opened = true;
       setTimeout(() => setTab(activeTab), 0);
@@ -214,6 +289,8 @@ export function createPanel(options = {}) {
   }
 
   function close() {
+    viewport.stop();
+    atlas.clearJournal?.();
     atlas.dismiss();
     shell.querySelector('.we-sky-lights')?.replaceChildren?.();
     overlay.classList.remove('we-show');
@@ -241,7 +318,7 @@ export function createPanel(options = {}) {
   const onTabClick = e => {
     const btn = e.target?.closest?.('.we-tab');
     const id = btn?.dataset?.tab;
-    if (id) { setTab(id); if(id==='graph') body.querySelector('[data-sub="actors"]')?.click?.(); }
+    if (id) { const again=id===activeTab;setTab(id); if(id==='graph') body.querySelector('[data-sub="actors"]')?.click?.(); if(id==='overview'&&again)atlas.home?.(); }
   };
   shell.querySelector('.we-nav').addEventListener('click', onTabClick);
   shell.querySelector('.we-mobile-tabs').addEventListener('click', onTabClick);
@@ -277,11 +354,13 @@ export function createPanel(options = {}) {
 
   return {
     shell, overlay, body,
-    open, close, toggle, setTab, setContent, setBadges, setFoot, setTheme,
+    open, close, restore, toggle, setTab, setContent, setBadges, setFoot, setTheme,
+    refreshJournal:atlas.refreshJournal,clearJournal:atlas.clearJournal,reveal:atlas.reveal,
     get activeTab() { return activeTab; },
     get activeTheme() { return activeTheme; },
     isOpen: () => shell.classList.contains('we-show'),
     destroy() {
+      viewport.stop();
       atlas.dispose();
       document.removeEventListener('keydown', onKey);
       overlay.remove();

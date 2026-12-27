@@ -1,5 +1,10 @@
+import {nightfall} from './nightfall.mjs';
 import {twilight} from './twilight.mjs';
+import {bindJournal} from './journal.mjs';
+import {dividePages} from './sections.mjs';
 const drawings={
+  chevron:'M9 5l7 7-7 7',
+  back:'M20 12H4M11 5l-7 7 7 7',
   star:'M12 2l2.9 7.1L22 12l-7.1 2.9L12 22l-2.9-7.1L2 12l7.1-2.9Z',
   orbit:'M12 3a9 9 0 1 0 .01 0M2 13q10 8 20-2M9 4q8 8 4 17M4 8q12 2 14 9',
   palette:'M12 2a10 10 0 1 0 0 20c4 0 0-6 4-7q7 1 6-6T12 2ZM7 10h.5M10 6.5h.5M15 7h.5M18 11h.5',
@@ -23,13 +28,17 @@ const destinations=[
  ['log','社区与兼容诊断','we-diagnose','重新检测、更新公告','trace'],
  ['graph','关系星图与知情星轨','canvas','查看角色、传话与知情依据','constellation'],
  ['graph','换头像与角色管理','actors','姓名星徽、图片和身份','guide'],
- ['graph','自动建图','we-autograph','每轮建图和备份','guide'],
+ ['care','自动建图','we-autograph','每轮建图和备份','guide'],
+ ['care','图谱维护','we-clear','统计、清理与屏蔽名单','reset'],
  ['bridge','安全配置与撤销','we-quick-safe','推荐设置与恢复','trace'],
  ['log','运行状态','we-status','日志、连接和最近建图','trace'],
- ['graph','旧档安全副本','we-copy-details','新建或核对副本','guide'],
- ['graph','旧档增量回填','we-backfill-details','先预览范围，只补图谱','guide'],
- ['graph','单楼建图','we-graph-floor','撤销、恢复与稿件确认','reset'],
- ['graph','剧情纠正','we-fix-count','核对本档待确认的修正','mark'],
+ ['care','旧档安全副本','we-copy-details','新建或核对副本','guide'],
+ ['care','旧档增量回填','we-backfill-details','先预览范围，只补图谱','guide'],
+ ['care','单楼建图','we-graph-floor','撤销、恢复与稿件确认','reset'],
+ ['care','剧情纠正','we-fix-count','核对本档待确认的修正','mark'],
+ ['sim','推进节奏和深度','we-sim','更换档位、设置间隔','advance'],
+ ['sim','本档进度','we-sim-run','手动推进、停止推进与结果','advance'],
+ ['api','连接配置','we-prov-url','选择副 API 存档和提供方','trace'],
  ['know','知情与场外模式','we-ooc-mode','视角、标签与拦截','globe'],
  ['know','离线视角预览','we-preview-out','试读指定视角','find'],
  ['book','世界资料分析 · 推进框架','we-wa-panel','检索世界书、预览来源或管理三档共用的世界推进框架','guide'],
@@ -45,7 +54,9 @@ const destinations=[
  ['log','按轮诊断','we-diag-ops-box','操作详情、复制摘要和导出日志','trace']
 ];
 const captions={api:['副 API','先确认正在使用的槽位，再测试连接和设置预算。'],graph:['人物与剧情','从人物和地点找到事件，核对每条记录的来源。'],know:['知情边界','检查当前视角，以及哪些记忆会被遮住。'],book:['世界书','免费查阅资料。选择分析时先预览材料和费用。'],sim:['世界推进','管理后台行动、人物保护和事件节奏。'],bridge:['设置与桥接','查看记忆插件的接入状态和分工。'],log:['运行与诊断','按一次操作追查流程，分享前先预览脱敏内容。']};
-export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball,close}){
+captions.care=['图谱管理','核对副本与变更范围后再操作。'];
+export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball,close,readJournal,followJournal}){
+ let journal,sections;
  const q=s=>shell.querySelector(s);
  const add=(root,cls,html,tag='div')=>{const d=document.createElement(tag);d.className=cls;d.innerHTML=html;root.appendChild(d);return d};
  const b=(key,html,cls='',label='')=>'<button type="button" data-ww="'+key+'" class="'+cls+'"'+(label?' aria-label="'+label+'" title="'+label+'"':'')+'>'+html+'</button>';
@@ -66,6 +77,16 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
  let restore=null, last=null;
  const tabName=id=>tabs.find(t=>t.id===id)?.label||'';
  const destButton=([tab,name,id,sub,icon])=>b('dest:'+id,glyph(icon)+'<span><b>'+name+'</b><small>'+tabName(tab)+' · '+sub+'</small></span>','ww-result');
+ function grouped(active){
+   const rows=[
+     ['查看世界',[['overview','世界手记'],['graph','人物簿'],['book','世界书'],['know','知情边界']]],
+     ['管理本档',[['sim','世界推进'],['care','图谱管理']]],
+     ['插件设置',[['api','副 API 与预算'],['bridge','设置与桥接'],['log','日志与诊断']]]
+   ];
+   return '<div class="ww-tabs jr-catalog">'+rows.map(([heading,items])=>
+     '<h4>'+heading+'</h4><div>'+items.map(([id,name])=>b('tab:'+id,tabs.find(t=>t.id===id).icon+'<span>'+name+'</span>'+glyph('chevron'),'ww-dest '+(active.tab===id?'is-this':''))).join('')+'</div>'
+   ).join('')+'</div>'+b('style',glyph('palette')+'外观与悬浮入口','ww-result jr-style');
+ }
  function dismiss(){
    if(plate.hidden)return;
    plate.hidden=true;
@@ -84,10 +105,14 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
      themes.map(t=>b('theme:'+t.id,'<i style="background:'+t.swatchBg+';color:'+t.swatchAccent+'"></i>'+t.label,'ww-act '+(active.theme===t.id?'is-this':''))).join('')+'</div>';
    }else{
      inner.innerHTML='<label class="ww-finder">'+glyph('find')+'<input class="ww-query" placeholder="查找功能，如头像、暗线、费用" aria-label="搜索面板功能" autocomplete="off"></label>'+
-      (kind==='all'?'<div class="ww-tabs">'+tabs.map(t=>b('tab:'+t.id,t.icon+t.label,'ww-dest '+(active.tab===t.id?'is-this':''))).join('')+'</div>'+b('style',glyph('palette')+'外观与悬浮入口','ww-result'):'')+
-      '<div class="ww-results">'+destinations.map(destButton).join('')+'</div>';
+      (kind==='all'?grouped(active):'')+
+      '<div class="ww-results">'+(kind==='find'?destinations.map(destButton).join(''):'')+'</div>';
      q('.ww-query').addEventListener('input',e=>{
        const term=e.target.value.trim().toLowerCase().replace('费用','预算');
+       if(kind==='all'){
+         q('.jr-catalog').hidden=!!term;q('.jr-style').hidden=!!term;
+         if(!term){q('.ww-results').textContent='';return}
+       }
        const matches=destinations.filter(([tab,name,id,sub])=>(name+sub+tabName(tab)).toLowerCase().includes(term));
        q('.ww-results').innerHTML=matches.map(destButton).join('')||'<p>未找到对应功能，试试「资料」或「导入」。</p>';
      });
@@ -97,6 +122,7 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
  }
  function reveal(el){
    if(!el)return;
+   sections?.reveal(el);
    const details=el.closest('details');
    if(details)details.open=true;
    const target=details||el.closest('.we-card')||el;
@@ -121,11 +147,16 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
    if(e.target===plate){dismiss();return}
    const key=e.target?.closest?.('[data-ww]')?.dataset?.ww;
    if(!key){
+     const edit=e.target?.closest?.('.we-avatar-btn,.we-id-btn,.we-del-actor-btn');
+     if(edit)reveal(q(edit.matches('.we-id-btn')?'#we-identity-box':edit.matches('.we-avatar-btn')?'#we-avatar-editor':'#we-del-actor-box'));
      if(e.target?.closest?.('[data-edit-avatar],[data-delete-actor]')){
         const box=q(e.target.closest('[data-edit-avatar]')?'#we-avatar-editor':'#we-del-actor-box');
         box?.scrollIntoView?.({block:'nearest'});
      }
-     if(e.target?.closest?.('[data-sub],.we-tab,.we-goto-canvas,.we-metric'))syncMap();
+     if(e.target?.closest?.('[data-sub],.we-tab,.we-goto-canvas,.we-metric')){
+       syncMap();
+       if(e.target.closest('.we-tab[data-tab=graph],.we-goto-canvas'))body.scrollTop=0;
+     }
      if(e.target?.closest?.('.we-goto-canvas,.we-metric'))reveal(q('#we-browser-tabs'));
      const target=e.target?.closest?.('#we-expect-open,#we-reflections-open');
      if(target){
@@ -144,7 +175,11 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
    if(['all','style','find'].includes(cmd)){draw(cmd);return}
    dismiss();
    if(cmd==='sky')jump('canvas');
-   if(cmd==='tab')setTab(value);
+   if(cmd==='tab'){
+     setTab(value);
+     if(value==='graph')q('[data-sub=actors]')?.click();
+     syncMap();
+   }
    if(cmd==='dest')jump(value);
    if(cmd==='close')close();
  };
@@ -152,7 +187,7 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
  function syncMap(){
     const chart=current().tab==='graph' && !!q('.we-atlas-browser.we-sky-open');
     shell.classList.toggle('ww-on-map',chart);
-    const page=q('.we-page-title');if(page&&current().tab==='graph')page.textContent=chart?'星图':'人物与剧情';
+    const page=q('.we-page-title');if(page&&current().tab==='graph')page.textContent=chart?'关系星图':'人物簿';
     for(const button of shell.querySelectorAll('.ww-map'))button.setAttribute('aria-current',chart?'page':'false');
     for(const button of shell.querySelectorAll('.we-tab[data-tab=graph]'))button.setAttribute('aria-current',!chart&&current().tab==='graph'?'page':'false');
  }
@@ -162,12 +197,25 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
     for(const el of shell.querySelectorAll('.we-tab'))el.setAttribute('aria-current',el.dataset.tab===id?'page':'false');
     syncMap();
     shell.dataset.page=id;
+    if(id==='overview')journal?.refresh();
     if(last!==id){if(last)scrolls.set(last,body.scrollTop);body.scrollTop=scrolls.get(id)||0;last=id}
  };
  function decorate(){
    const hero=q('#we-hero');if(!hero||hero.dataset.wwReady==='yes')return;
    hero.dataset.wwReady='yes';
-   add(hero,'ww-art',twilight()+'<div class="ww-art-text"><span class="ww-eyebrow">世 界 引 擎</span><strong>伪世界</strong><span class="ww-divider"><i></i>✦<i></i></span></div>');
+   sections=dividePages(body,glyph);
+   if(sections.journal){
+     const state=q('#we-status')?.closest('.we-card');
+     const foot=q('.we-foot'),badges=q('.we-head-badges');
+     if(state&&foot&&badges)state.append(badges,foot);
+     journal=bindJournal({root:sections.journal,read:readJournal,icon:glyph,art:nightfall()+twilight(),openRoster:()=>jump('actors'),
+       follow:(p,where)=>{
+         if(!followJournal?.(p,where))return false;
+         syncMap();body.scrollTop=0;return true;
+       },
+       shown:()=>current().tab==='overview'&&shell.classList.contains('we-show')});
+     sections.journal.querySelector('.jr-front').append(sections.extra);
+   }
    const labels=[['.we-goto-canvas','constellation','关系星图'],['.we-goto-sim','advance','后台推进'],['#we-reflections-open','wind','世界余响'],['#we-expect-open','mark','世界期望']];
    for(const [sel,k,n] of labels){
      const el=hero.querySelector(sel);
@@ -179,7 +227,7 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
     pane.prepend(section);
     const cards=Array.from(pane.children).filter(n=>n.classList.contains('we-card')&&!n.hidden&&!n.style?.display);
     const named=cards.map(n=>[n,n.querySelector('summary,h4')?.textContent?.trim()]).filter(p=>p[1]);
-    if(named.length>2&&tab!=='graph'){
+    if(named.length>2&&tab!=='graph'&&!pane.querySelector('.jr-segments')){
      const shelf=add(pane,'ww-shelf','');
      for(const [target,n] of named){
        const item=document.createElement('button');item.type='button';item.textContent=n.replace(/（.*| · .*|[:：].*/,'').replace('可选进阶','字典补漏').replace('高级/兼容','导入名册');
@@ -191,5 +239,8 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
    const wa=q('#we-wa-panel');
    if(wa)wa.classList.add('ww-book-section');
  }
- return {activate:activated,decorate,dismiss,showing:()=>!plate.hidden,dispose:()=>shell.removeEventListener('click',click)};
+ return {activate:activated,decorate,dismiss,showing:()=>!plate.hidden,
+    reveal,refreshJournal:()=>journal?.refresh(),clearJournal:()=>{journal?.clear();scrolls.clear()},
+    home:()=>{journal?.clear();journal?.refresh();body.scrollTop=0},
+    dispose:()=>{journal?.clear();shell.removeEventListener('click',click)}};
 }

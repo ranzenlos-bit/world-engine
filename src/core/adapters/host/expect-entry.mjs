@@ -89,6 +89,9 @@ export function createExpectHost({
       groupId: ctx?.groupId ?? null,
       charAvatar: readCharAvatar(ctx),
       accountStorage: ctx?.accountStorage ?? null,
+      // Session-only scope. Neither field is included in a stored receipt.
+      accountId: readOwnDataProp(ctx, 'accountId'),
+      userId: readOwnDataProp(ctx, 'userId'),
       identity: readIdentity(ctx),
     };
   };
@@ -168,9 +171,12 @@ export function createExpectHost({
       return false;
     }
     const outcome = token.accountStorage.setItem(RECEIPT_STORAGE_KEY, payload);
-    if (outcome && typeof outcome.then === 'function') return (await outcome) !== false;
-    // SillyTavern stores synchronously in account memory. This is not a disk acknowledgement.
-    return outcome !== false && isSameSession(token) && token.accountStorage.getItem(RECEIPT_STORAGE_KEY) === payload;
+    const ok = outcome && typeof outcome.then === 'function' ? await outcome : outcome;
+    if (ok === false || !isSameSession(token)) return false;
+    // Verify asynchronous adapters too. A resolved setter alone does not
+    // guarantee the next read can see the receipt, much less a disk write.
+    const readback = await token.accountStorage.getItem(RECEIPT_STORAGE_KEY);
+    return isSameSession(token) && readback === payload;
   };
 
   const readProtection = () => {
