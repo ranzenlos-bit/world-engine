@@ -5,6 +5,7 @@
 //   2. 「知情星轨」模式：地点-角色-事实三环知识溯源图，排查谁知道/不知道哪些秘密事实。
 import { knowledgeView } from '../core/knowledge.mjs';
 import { nameMark, closeView, playChart } from './star_chart.mjs';
+import { observatory, observeCommand } from './observatory.mjs';
 export { nameMark };
 
 const VIEW_W = 720;
@@ -623,7 +624,8 @@ export function buildGraphLayout(state, options = {}, sharedKnowledge) {
     })
     .filter(x => !onlySecret || x.fact.isSecret || x.fact.isFalse);
 
-  factCandidates.sort((a, b) => b.priority - a.priority);
+  factCandidates.sort((a,b)=>Number(b.fact.id===options.eventId)-Number(a.fact.id===options.eventId)
+    || Number(b.matched)-Number(a.matched) || b.priority-a.priority);
   const pickedFacts = factCandidates.slice(0, maxFacts);
   const pickedFactIds = new Set(pickedFacts.map(x => x.fact.id));
 
@@ -1062,10 +1064,11 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
 
   const rawActors = Array.isArray(state?.actors) ? state.actors : [];
   let vs = viewStates.get(containerEl);
-  if (vs && options.owner !== undefined && vs.owner !== options.owner) vs = null;
+  if (vs && Object.hasOwn(options,'owner') && vs.owner !== options.owner) vs = null;
   if (!vs) {
     const defaultMode = options.mode
-      || ((options.onlySecret === true || (rawActors.length === 0 && state?.places?.length)) ? 'epistemic' : 'relations');
+      || (options.onlySecret === true ? 'epistemic' : options.focusActorId ? 'relations' :
+        state?.facts?.length?'chronicle':rawActors.length===0&&state?.places?.length?'epistemic':'relations');
     vs = {
       owner: options.owner, leaf: 0, wide: false, event: null,
       mode: defaultMode,
@@ -1090,6 +1093,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   if(options.fromJournal){vs.leaf=0;vs.wide=false;vs.onlySecret=false;}
   const queryKey=normalizeQuery(options.query);
   if(vs.queryKey!==queryKey) {
+    if(vs.obs)vs.obs={floor:vs.obs.floor};
     vs.queryKey=queryKey;vs.leaf=0;vs.event=null;vs.selectedId=options.selectedId||null;
   }
   const evidence=vs.mode==='epistemic'?knowledgeView(state):null;
@@ -1108,7 +1112,14 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   let barFiltersHtml = '';
   let layoutResult = null;
 
-  if (vs.mode === 'relations') {
+  let journal=null;
+  if(vs.mode==='chronicle'){
+    const actors=new Map(rawActors.map(a=>[a.id,a]));
+    journal=observatory(state,vs,options.query||'',knowledgeView,id=>resolveActorVisual(actors.get(id),options.avatarResolver).url);
+    layoutResult={nodes:[],edges:[],stats:{shownFacts:journal.count}};
+    barFiltersHtml=journal.filters;
+    countText=journal.count+' 件记录';
+  } else if (vs.mode === 'relations') {
     const query=normalizeQuery(options.query);
     const searchChanged=query&&query!==vs.lastQuery;
     vs.lastQuery=query;
@@ -1273,6 +1284,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   } else {
     // 「知情星轨」模式：地点 + 角色 + 事实三环排查
     const layout = buildGraphLayout(state, {
+      eventId:vs.event,
       query: options.query || '',
       showPlaces: vs.showPlaces,
       onlySecret: vs.onlySecret,
@@ -1383,18 +1395,19 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     detailHtml = formatEpistemicDetailHtml(selectedNode, layout.stats);
   }
 
-  const sky=vs.wide?'':closeView(layoutResult,state,vs,evidence);
+  const sky=journal?journal.html:vs.wide?'':closeView(layoutResult,state,vs,evidence);
   const hasFocus=vs.mode==='relations'?!!layoutResult.focusActor:layoutResult.nodes.some(n=>n.kind==='fact');
-  const zoomTools=vs.wide||!sky;
+  const zoomTools=!journal&&(vs.wide||!sky);
   const inChart=containerEl.ownerDocument?.activeElement;
   const refocus=inChart&&containerEl.contains?.(inChart)?inChart:null;
   containerEl.innerHTML = `
     <div class="we-canvas-wrap ${sky?'we-sk-active':'we-sk-overview'}">
       <div class="we-canvas-bar">
         <div class="we-canvas-modes">
+          <button type="button" class="menu_button menu_button_small we-canvas-toggle ${journal?'we-active':''}" data-act="mode-chronicle">群星纪事</button>
           <button type="button" class="menu_button menu_button_small we-canvas-toggle ${vs.mode === 'relations' ? 'we-active' : ''}" data-act="mode-relations">✦ 人物关系</button>
           <button type="button" class="menu_button menu_button_small we-canvas-toggle ${vs.mode === 'epistemic' ? 'we-active' : ''}" data-act="mode-epistemic">知情星轨</button>
-          <details class="we-sk-filters" ${vs.filtersOpen?'open':''}><summary>筛选与搜索</summary><div>${barFiltersHtml}</div></details>
+          <details class="we-sk-filters" ${vs.filtersOpen?'open':''}><summary aria-label="筛选与搜索">筛选</summary><div>${barFiltersHtml}</div></details>
         </div>
         <div class="we-canvas-right">
           <span class="we-canvas-count">${escHtml(countText)}</span>
@@ -1408,13 +1421,13 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       </div>
       ${sky||`<div class="we-canvas-stage we-mode-${escHtml(vs.mode)}">${stageHtml}</div>
       <div class="we-canvas-legend">${legendHtml}</div>`}
-      ${sky?`<details class="we-sk-extra"><summary>查看完整档案与操作</summary><div class="we-canvas-detail">${detailHtml}</div></details>`:`<div class="we-canvas-detail">${detailHtml}</div>`}
+      ${journal?'':sky?`<details class="we-sk-extra"><summary>查看完整档案与操作</summary><div class="we-canvas-detail">${detailHtml}</div></details>`:`<div class="we-canvas-detail">${detailHtml}</div>`}
     </div>
   `;
   if(refocus){
     const id=refocus.dataset;
     const target=Array.from(containerEl.querySelectorAll('button,select')).find(b=>
-      ['act','sky','skyNode','skyEvent'].some(k=>id?.[k]!==undefined&&id[k]===b.dataset?.[k]));
+      ['act','sky','skyNode','skyEvent','ob','obPerson','obFact','obList'].some(k=>id?.[k]!==undefined&&id[k]===b.dataset?.[k]));
     target?.focus?.({preventScroll:true});
   }
   if (!containerEl.__weCanvasBound) {
@@ -1426,11 +1439,11 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     let originPanX = 0;
     let originPanY = 0;
 
-    const rerender = () => {
+    const rerender = (closeFilters=false) => {
       const ctx = containerEl.__weCanvasRenderArgs;
       const cur = viewStates.get(containerEl);
       if (!ctx || !cur) return;
-      cur.filtersOpen=!!containerEl.querySelector?.('.we-sk-filters')?.open;
+      cur.filtersOpen=!closeFilters&&!!containerEl.querySelector?.('.we-sk-filters')?.open;
       renderGraphCanvas(containerEl, ctx.state, {
         ...ctx.options,
         fromJournal:false,
@@ -1479,6 +1492,15 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       if(cur && e.target?.classList?.contains('we-sk-filters'))cur.filtersOpen=e.target.open;
     },true);
     containerEl.addEventListener('change', e => {
+      const observer=e.target?.closest?.('[data-ob-list],[data-ob-time]');
+      if(observer){
+        const cur=viewStates.get(containerEl);
+        if(cur?.mode==='chronicle'){
+          observeCommand(cur,observer);rerender(observer.dataset.obList==='story');
+          if(observer.dataset.obTime!==undefined)containerEl.querySelector?.('[data-ob-time]')?.focus?.({preventScroll:true});
+        }
+        return;
+      }
       if(e.target?.closest?.('[data-sky-event]')){
         const cur=viewStates.get(containerEl);
         cur.event=e.target.value;cur.leaf=0;cur.selectedId=null;
@@ -1507,7 +1529,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     // 头像图片加载失败时隐藏图元并显示兜底首字印记
     containerEl.addEventListener('error', e => {
       const target = e.target;
-      if(target?.matches?.('.we-sk-disc img')){target.remove();return;}
+      if(target?.matches?.('.we-sk-disc img,.ob-initial img')){target.remove();return;}
       if (target?.classList?.contains('we-hero-img')) {
         try { target.style.display = 'none'; } catch { /* ignore */ }
         const fb = target.parentNode?.querySelector?.('.we-hero-glyph-fallback');
@@ -1519,6 +1541,20 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       const ctx = containerEl.__weCanvasRenderArgs;
       const cur = viewStates.get(containerEl);
       if (!ctx || !cur) return;
+      const observer=e.target?.closest?.('[data-ob],[data-ob-person],[data-ob-fact],[data-ob-related]');
+      if(observer&&cur.mode==='chronicle'){
+        observeCommand(cur,observer);rerender();return;
+      }
+      const waypoint=e.target?.closest?.('[data-orbit-go]');
+      if(waypoint){
+        const id=waypoint.dataset.orbitGo;
+        if(!id)return;
+        cur.selectedId=id;
+        rerender();
+        const target=Array.from(containerEl.querySelectorAll('.we-sk-node')).find(n=>n.dataset.skyNode===id);
+        if(target){target.focus?.({preventScroll:true});target.scrollIntoView?.({block:'nearest'});playChart(containerEl,id)}
+        return;
+      }
       const control=e.target?.closest?.('[data-sky],[data-sky-node]');
       if(control){
         const {sky,skyNode}=control.dataset;
@@ -1577,7 +1613,8 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       if (actBtn) {
         const act = actBtn.dataset?.act;
         if (act?.startsWith('mode-') || act?.startsWith('toggle-')) cur.leaf = 0;
-        if (act === 'mode-relations') { cur.mode = 'relations'; cur.selectedId = null; }
+        if (act === 'mode-chronicle') { cur.mode='chronicle';cur.wide=false;cur.selectedId=null; }
+        else if (act === 'mode-relations') { cur.mode = 'relations'; cur.selectedId = null; }
         else if (act === 'mode-epistemic') { cur.mode = 'epistemic'; cur.selectedId = null; }
         else if (act === 'toggle-unlinked') cur.showUnlinked = !cur.showUnlinked;
         else if (act === 'toggle-places') cur.showPlaces = !cur.showPlaces;

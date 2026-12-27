@@ -1,7 +1,7 @@
 // src/ui/ball.mjs
-// 星轨入口：拖动 / 吸附左右边缘 / 状态点 / 随主题换肤。
+// 星轨入口：拖动 / 吸附左右边缘 / 状态点 / 统一刻印。
 // 鼠标与触摸统一用 pointer 事件。
-import { normalizeThemeId, getThemeMeta } from './themes.mjs';
+import { normalizeThemeId, getThemeMeta, sealArt } from './themes.mjs';
 
 const DRAG_THRESHOLD = 5;
 const TOUCH_SLOP = 10;
@@ -33,8 +33,7 @@ export function createBall(options = {}) {
   el.setAttribute('title','轻点打开 · 拖动贴边 · 长按显示菜单');
   el.innerHTML = [
     '<span class="we-edge-sigil" aria-hidden="true">',
-    '<span class="we-seal-char">伪</span>',
-    '<svg class="we-seal-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>',
+    sealArt(),
     '</span>',
     '<i class="we-edge-icon fa-solid fa-chevron-left"></i>',
     '<span class="we-edge-dot"></span>',
@@ -232,7 +231,7 @@ export function createBall(options = {}) {
   setTheme(settings?.theme);
 
   return {
-    el, menu, mount, show, hide, setState, setTheme, reflow,
+    el, menu, mount, show, hide, setState, setTheme, reflow, sealArt,
     resetPosition(){y=apply(defaultY(),"right");save()},
     isHidden: () => settings?.ballHidden === true,
     side: () => side,

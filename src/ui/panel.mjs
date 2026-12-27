@@ -1,7 +1,7 @@
 import {attachAtlas} from './atlas.mjs';
 // src/ui/panel.mjs
 // 面板外壳：桌面左侧竖栏导航 + 主题切换器 / 手机顶部横条 / 内容区 / 底部状态条。
-import { THEMES, normalizeThemeId, getThemeMeta, nextThemeId } from './themes.mjs';
+import { sealArt, normalizeThemeId, getThemeMeta } from './themes.mjs';
 
 const ICON_COMMON = 'width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
 
@@ -38,7 +38,7 @@ export const TABS = [
   },
   {
     id: 'bridge',
-    label: '桥接',
+    label: '引擎设置',
     icon: `<svg ${ICON_COMMON}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
   },
   {
@@ -53,20 +53,9 @@ export const TABS = [
   },
 ];
 
-const SEAL_SVG = `<svg class="we-seal-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>`;
-
 function renderTabButtons() {
   return TABS.map(t =>
     `<button type="button" class="we-tab" data-tab="${t.id}"><span class="we-tab-ico">${t.icon}</span><span class="we-tab-txt">${t.label}</span></button>`,
-  ).join('');
-}
-
-function renderThemeButtons() {
-  return THEMES.map(th =>
-    `<button type="button" class="we-theme-btn" data-theme="${th.id}" title="${th.label}">`
-    + `<span class="we-swatch" style="background:${th.swatchBg};box-shadow:inset 0 0 0 2px ${th.swatchAccent}"></span>`
-    + `<span class="we-theme-name">${th.short}</span>`
-    + `</button>`,
   ).join('');
 }
 
@@ -140,7 +129,7 @@ export function createPanel(options = {}) {
   overlay.className = 'we-overlay we-root';
 
   const shell = document.createElement('div');
-  shell.className = 'we-shell we-root ww-atlas jr-shell';
+  shell.className = 'we-shell we-root ww-atlas jr-shell voy-shell folio-shell';
   shell.setAttribute('role', 'dialog');
   shell.setAttribute('aria-label', '世界引擎面板');
 
@@ -149,8 +138,7 @@ export function createPanel(options = {}) {
       <aside class="we-sidebar">
         <div class="we-brand">
           <span class="we-seal" aria-hidden="true">
-            <span class="we-seal-char">伪</span>
-            ${SEAL_SVG}
+            ${sealArt()}
           </span>
           <div class="we-brand-text">
             <span class="we-brand-name">伪世界</span>
@@ -160,26 +148,19 @@ export function createPanel(options = {}) {
         <nav class="we-nav" aria-label="功能导航">
           ${renderTabButtons()}
         </nav>
-        <div class="we-theme-box">
-          <div class="we-theme-title">界面皮肤</div>
-          <div class="we-theme-grid">
-            ${renderThemeButtons()}
-          </div>
-        </div>
       </aside>
       <div class="we-main">
         <div class="we-head">
           <div class="we-head-brand">
             <span class="we-seal" aria-hidden="true">
-              <span class="we-seal-char">伪</span>
-              ${SEAL_SVG}
+              ${sealArt()}
             </span>
             <span class="we-brand-name">伪世界</span>
           </div>
           <span class="we-page-title">概览</span>
           <span class="we-head-badges"></span>
           <span class="we-spacer"></span>
-          <button type="button" class="we-theme-cycle" title="切换界面皮肤">墨纸</button>
+
           <button type="button" class="we-close" aria-label="关闭">✕</button>
         </div>
         <div class="we-mobile-tabs" aria-label="功能导航">
@@ -202,15 +183,15 @@ export function createPanel(options = {}) {
   const body = shell.querySelector('.we-body');
   const badges = shell.querySelector('.we-head-badges');
   const pageTitle = shell.querySelector('.we-page-title');
-  const cycleBtn = shell.querySelector('.we-theme-cycle');
+
 
   let activeTab = settings?.lastTab && TABS.some(t => t.id === settings.lastTab) ? settings.lastTab : 'overview';
   let activeTheme = normalizeThemeId(settings?.theme);
   let opened = false;
-  const atlas = attachAtlas({shell,body,tabs:TABS,themes:THEMES,setTab,setTheme,close,readJournal:options.readJournal,followJournal:options.followJournal,
+  const atlas = attachAtlas({shell,body,tabs:TABS,setTab,close,readJournal:options.readJournal,followJournal:options.followJournal,
     current:()=>({tab:activeTab,theme:activeTheme}),ball:options.ball});
 
-  function setTheme(themeId, persist = true) {
+  function setTheme(themeId) {
     const norm = normalizeThemeId(themeId);
     const meta = getThemeMeta(norm);
     activeTheme = norm;
@@ -218,20 +199,7 @@ export function createPanel(options = {}) {
     shell.dataset.weClassical = String(Boolean(meta.isClassical));
     overlay.dataset.weTheme = norm;
 
-    for (const btn of shell.querySelectorAll('.we-theme-btn')) {
-      btn.classList.toggle('we-active', btn.dataset.theme === norm);
-    }
-    if (cycleBtn) {
-      cycleBtn.textContent = meta.short;
-      cycleBtn.setAttribute('aria-label', `当前皮肤：${meta.label}，点击切换`);
-    }
-
-    const changed = settings && settings.theme !== norm;
-    if (settings) settings.theme = norm;
     try { onThemeChange?.(norm); } catch { /* ignore */ }
-    if (persist && changed) {
-      try { onSettingsChange?.(); } catch { /* ignore */ }
-    }
   }
 
   function setTab(id) {
@@ -322,15 +290,6 @@ export function createPanel(options = {}) {
   };
   shell.querySelector('.we-nav').addEventListener('click', onTabClick);
   shell.querySelector('.we-mobile-tabs').addEventListener('click', onTabClick);
-
-  shell.querySelector('.we-theme-grid').addEventListener('click', e => {
-    const btn = e.target?.closest?.('.we-theme-btn');
-    const id = btn?.dataset?.theme;
-    if (id) setTheme(id, true);
-  });
-  cycleBtn.addEventListener('click', () => {
-    setTheme(nextThemeId(activeTheme), true);
-  });
 
   // ESC 关闭 + 焦点陷阱
   function onKey(e) {

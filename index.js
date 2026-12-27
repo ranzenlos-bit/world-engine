@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.1';
+const PLUGIN_VERSION = 'v0.12.2';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -168,9 +168,7 @@ async function ensureExpectEntry() {
         bootValid: () => currentBoot() && globalThis.__WORLD_ENGINE_API__?.ready === true,
         previewing: () => !!previewFixture,
         isGenerating: () => expectGenerating,
-        getTheme: () => {
-          try { return ctxInfo()?.extensionSettings?.[MODULE]?.theme || 'classical-ink'; } catch { return 'classical-ink'; }
-        },
+        getTheme: () => 'obsidian-gold',
         readEngineEnabled: ctx => {
           if (nativeDisabled(ctx)) return false;
           const es = ctx?.extensionSettings?.[MODULE];
@@ -4350,7 +4348,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.1</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.2</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -7339,7 +7337,7 @@ async function mountUi() {
     if ($mount.find('.we-entry').length) return;
     $entry = jQuery(`
       <div class="we-entry we-root">
-        <span class="we-seal" aria-hidden="true"><span class="we-seal-char">伪</span><svg class="we-seal-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg></span>
+        <span class="we-seal" aria-hidden="true">${uiBall?.sealArt?.() || "伪"}</span>
         <span class="we-entry-title">世界引擎</span>
         <span class="we-entry-badges"></span>
         <span class="we-spacer"></span>
@@ -7347,7 +7345,7 @@ async function mountUi() {
         <button class="menu_button menu_button_small we-entry-show" style="display:none">显示悬浮球</button>
       </div>
     `);
-    $entry.attr('data-we-theme', s.theme || 'classical-ink');
+    $entry.attr('data-we-theme', 'obsidian-gold');
     $mount.append($entry);
     $entry.find('.we-entry-open').on('click', () => openPanel());
     $entry.find('.we-entry-show').on('click', () => { uiBall?.show(); syncEntry(); updateChrome(); });

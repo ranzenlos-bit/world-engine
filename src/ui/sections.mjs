@@ -21,7 +21,18 @@ export function dividePages(body,icon){
  const journal=make('section','jr-journal');
  home.appendChild(journal);
  const pages=home.querySelector('.jr-pages');
- journal.append(cover,get('expect-panel'),get('reflections-box'),get('graph-hint'),pages);
+ // Navigation only. Reading again discards an unsaved draft. Leave that choice to the player.
+ const library=make('div','folio-book');
+ const mark=make('span','folio-bookmark');mark.innerHTML=icon('guide');
+ const caption=make('div','folio-book-copy');
+ caption.append(make('strong','','世界书'),make('small','','先免费读取本档资料，再按需建立推进框架。AI 分析和补漏可能收费。'));
+ const browse=make('button','folio-read','读取与分析');
+ const fill=make('button','folio-fill','人物补漏');
+ browse.type=fill.type='button';browse.dataset.ww='book:read';fill.dataset.ww='book:fill';
+ browse.setAttribute('aria-label','世界书初次扫描与推进框架');
+ fill.setAttribute('aria-label','世界书人物补漏估算');
+ library.append(mark,caption,browse,fill);
+ journal.append(cover,get('expect-panel'),get('reflections-box'),get('graph-hint'),library,pages);
  const extra=hero.querySelector('.we-hero-top');
  const pulse=get('overview-pulse-card');
  care.append(home.querySelector('.we-metrics'));
@@ -66,7 +77,7 @@ export function dividePages(body,icon){
   book:[['查阅','wb-dict-refresh'],['分析与框架','wa-panel'],['批量导入','book-legacy-details'],['补漏','fill-details']],
   know:[['视角设置','ooc-mode'],['拦截记录','report'],['试读','preview-out']],
   sim:[['本档进度','sim-run','overview-pulse-card'],['事件与暗线','macro-card','arcs-card'],['保护','policy'],['设置','sim','prompt-details']],
-  bridge:[['协作','bridge-mode','bridge-refresh'],['导入与维护'],['配置撤销','quick-safe']],
+  bridge:[['安全推荐','quick-safe'],['记忆协作','bridge-mode','bridge-refresh'],['导入与维护']],
   log:[['按轮与日志','diag-copy'],['运行状态','status','graph'],['兼容与更新','diagnose']]
  };
  const controllers=new Map();
@@ -74,9 +85,16 @@ export function dividePages(body,icon){
    const page=pane(tab);if(!page)continue;
    const all=[...page.children].filter(x=>x.classList.contains('we-card'));
    const index=all.map(card=>groups.findIndex(([, ...ids])=>ids.some(k=>contains(card,get(k)))));
-   const fallback=tab==='bridge'?1:0;
+   const fallback=tab==='bridge'?2:0;
    const effective=index.map(i=>i<0?fallback:i);
    const nav=make('div','jr-segments');
+   // Keep the original selector and its change handler. Only an explicit book
+   // selection changes the source of an import or cancels an active fill.
+   const source=tab==='book'?get('book')?.closest('.we-field'):null;
+   if(source){
+     source.classList.add('folio-source');
+     source.append(make('small','','导入与补漏共用所选世界书。换书会停止正在进行的补漏。'));
+   }
    nav.setAttribute('role','group');nav.setAttribute('aria-label','页面分区');
    const open=(idx,expand=false)=>{
      for(const [i,card] of all.entries()){
@@ -85,6 +103,7 @@ export function dividePages(body,icon){
      }
      for(const b of nav.children)b.setAttribute('aria-pressed',String(Number(b.dataset.shelf)===idx));
      page.dataset.segment=String(idx);
+     if(source)source.hidden=idx!==2&&idx!==3;
      for(const n of page.querySelectorAll(':scope > .we-banner-hint')){
        n.classList.toggle('jr-off',tab==='book'&&idx!==3||tab==='sim'&&(idx===1||idx===2));
      }
@@ -95,7 +114,11 @@ export function dividePages(body,icon){
      control.addEventListener('click',()=>{open(i,true);body.scrollTop=0});nav.append(control);
    });
    if(nav.children.length<2)continue;
-   page.prepend(nav);open(0);
+   if(source){
+     source.remove();
+     page.prepend(nav,source);
+   }else page.prepend(nav);
+   open(0,tab==='bridge');
    controllers.set(tab,el=>{const i=all.findIndex(card=>contains(card,el));if(i>=0)open(effective[i])});
  }
  const settingsShortcut=make('button','jr-open-care','图谱管理');

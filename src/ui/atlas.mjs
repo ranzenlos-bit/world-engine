@@ -1,8 +1,10 @@
 import {nightfall} from './nightfall.mjs';
 import {twilight} from './twilight.mjs';
+import {sealArt} from './themes.mjs';
 import {bindJournal} from './journal.mjs';
 import {dividePages} from './sections.mjs';
 const drawings={
+  shield:'M12 2 3.5 5.8V11c0 5.3 3.7 9 8.5 11 4.8-2 8.5-5.7 8.5-11V5.8L12 2ZM8 12l2.5 2.5 5.5-6',
   chevron:'M9 5l7 7-7 7',
   back:'M20 12H4M11 5l-7 7 7 7',
   star:'M12 2l2.9 7.1L22 12l-7.1 2.9L12 22l-2.9-7.1L2 12l7.1-2.9Z',
@@ -30,7 +32,7 @@ const destinations=[
  ['graph','换头像与角色管理','actors','姓名星徽、图片和身份','guide'],
  ['care','自动建图','we-autograph','每轮建图和备份','guide'],
  ['care','图谱维护','we-clear','统计、清理与屏蔽名单','reset'],
- ['bridge','安全配置与撤销','we-quick-safe','推荐设置与恢复','trace'],
+ ['bridge','一键安全推荐','we-quick-safe','套用安全配置或撤销上次更改','shield'],
  ['log','运行状态','we-status','日志、连接和最近建图','trace'],
  ['care','旧档安全副本','we-copy-details','新建或核对副本','guide'],
  ['care','旧档增量回填','we-backfill-details','先预览范围，只补图谱','guide'],
@@ -44,7 +46,7 @@ const destinations=[
  ['book','世界资料分析 · 推进框架','we-wa-panel','检索世界书、预览来源或管理三档共用的世界推进框架','guide'],
  ['book','随身字典','we-wb-dict-refresh','查找原卡资料与人物','guide'],
  ['book','名册导入','we-book-legacy-details','预览批量导入','guide'],
- ['book','字典补漏','we-fill-details','查看估算与范围','guide'],
+ ['book','世界书人物补漏','we-fill-details','先估算，再决定是否调用副 API','guide'],
  ['sim','本档保护','we-policy','角色、感情、世界规则','star'],
  ['sim','宏观事件','we-macro-card','推进条件和事件记录','orbit'],
  ['sim','暗线','we-arcs-card','查看伏笔和线索','wind'],
@@ -55,7 +57,9 @@ const destinations=[
 ];
 const captions={api:['副 API','先确认正在使用的槽位，再测试连接和设置预算。'],graph:['人物与剧情','从人物和地点找到事件，核对每条记录的来源。'],know:['知情边界','检查当前视角，以及哪些记忆会被遮住。'],book:['世界书','免费查阅资料。选择分析时先预览材料和费用。'],sim:['世界推进','管理后台行动、人物保护和事件节奏。'],bridge:['设置与桥接','查看记忆插件的接入状态和分工。'],log:['运行与诊断','按一次操作追查流程，分享前先预览脱敏内容。']};
 captions.care=['图谱管理','核对副本与变更范围后再操作。'];
-export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball,close,readJournal,followJournal}){
+captions.bridge=['引擎设置','调整保护规则，管理记忆插件协作与导入。'];
+const safeKeywords='安全配置与撤销 一键设置安全推荐 一键套用安全推荐配置 推荐设置与恢复 推荐配置 默认设置 回退 防全知';
+export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJournal,followJournal}){
  let journal,sections;
  const q=s=>shell.querySelector(s);
  const add=(root,cls,html,tag='div')=>{const d=document.createElement(tag);d.className=cls;d.innerHTML=html;root.appendChild(d);return d};
@@ -63,7 +67,7 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
  if(!q('.we-head')?.appendChild || !q('.we-mobile-tabs')?.appendChild) return {activate(){},decorate(){},dismiss(){},showing:()=>false,dispose(){}};
  const plate=add(shell,'ww-sheet','<div class="ww-dialog" role="dialog" aria-label="面板目录"><div class="ww-dialog-header"><h3>面板目录</h3>'+b('dismiss',glyph('x'),'ww-simple','关闭目录')+'</div><div class="ww-dialog-content"></div></div>');
  plate.hidden=true;
- const head=q('.we-head'), inner=q('.ww-dialog-content'), title=q('.ww-dialog-header h3');add(head,'ww-tools',b('find',glyph('find'),'ww-simple','查找功能')+b('style',glyph('palette'),'ww-simple','外观与入口'));
+ const head=q('.we-head'), inner=q('.ww-dialog-content'), title=q('.ww-dialog-header h3');add(head,'ww-tools',b('find',glyph('find'),'ww-simple','查找功能')+b('style',glyph('orbit'),'ww-simple','悬浮入口'));
  const nav=q('.we-mobile-tabs');
  add(nav,'ww-extra',b('all',glyph('more')+'<span>全部</span>','ww-more'));
  for(const bar of [q('.we-nav'),nav]){
@@ -81,11 +85,11 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
    const rows=[
      ['查看世界',[['overview','世界手记'],['graph','人物簿'],['book','世界书'],['know','知情边界']]],
      ['管理本档',[['sim','世界推进'],['care','图谱管理']]],
-     ['插件设置',[['api','副 API 与预算'],['bridge','设置与桥接'],['log','日志与诊断']]]
+     ['插件设置',[['api','副 API 与预算'],['bridge','引擎设置'],['log','日志与诊断']]]
    ];
-   return '<div class="ww-tabs jr-catalog">'+rows.map(([heading,items])=>
+   return '<div class="jr-settings-start">'+destButton(destinations.find(d=>d[2]==='we-quick-safe'))+'</div><div class="ww-tabs jr-catalog">'+rows.map(([heading,items])=>
      '<h4>'+heading+'</h4><div>'+items.map(([id,name])=>b('tab:'+id,tabs.find(t=>t.id===id).icon+'<span>'+name+'</span>'+glyph('chevron'),'ww-dest '+(active.tab===id?'is-this':''))).join('')+'</div>'
-   ).join('')+'</div>'+b('style',glyph('palette')+'外观与悬浮入口','ww-result jr-style');
+   ).join('')+'</div>'+b('style',glyph('orbit')+'悬浮入口','ww-result jr-style');
  }
  function dismiss(){
    if(plate.hidden)return;
@@ -96,13 +100,12 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
  function draw(kind){
    if(plate.hidden) restore=document.activeElement;
    plate.hidden=false;q('.we-layout').inert=true;
-   title.textContent=kind==='style'?'外观与入口':kind==='find'?'查找功能':'全部功能';
+   title.textContent=kind==='style'?'悬浮入口':kind==='find'?'查找功能':'全部功能';
    const active=current();
    if(kind==='style'){
      const hidden=!!ball?.isHidden?.();
-     inner.innerHTML='<p>悬浮入口</p><div class="ww-ball-preview"><span class="ww-medal">伪</span><span>'+(hidden?'已隐藏':'显示中 · '+(ball?.side?.()==='left'?'左侧':'右侧'))+'<small>从魔法棒打开面板，可随时找回。</small></span></div>'+
-     '<div class="ww-pair">'+b('toggle',hidden?'重新显示':'隐藏悬浮泡','ww-act')+b('reset','恢复默认位置','ww-act')+'</div><p>界面主题</p><div class="ww-chips">'+
-     themes.map(t=>b('theme:'+t.id,'<i style="background:'+t.swatchBg+';color:'+t.swatchAccent+'"></i>'+t.label,'ww-act '+(active.theme===t.id?'is-this':''))).join('')+'</div>';
+     inner.innerHTML='<div class="ww-ball-preview"><span class="ww-medal">'+sealArt()+'</span><span>'+(hidden?'已隐藏':'显示中 · '+(ball?.side?.()==='left'?'左侧':'右侧'))+'<small>拖动可贴边，长按可移动或隐藏。也能从魔法棒打开面板。</small></span></div>'+
+     '<div class="ww-pair">'+b('toggle',hidden?'重新显示':'隐藏悬浮泡','ww-act')+b('reset','恢复默认位置','ww-act')+'</div>';
    }else{
      inner.innerHTML='<label class="ww-finder">'+glyph('find')+'<input class="ww-query" placeholder="查找功能，如头像、暗线、费用" aria-label="搜索面板功能" autocomplete="off"></label>'+
       (kind==='all'?grouped(active):'')+
@@ -110,10 +113,11 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
      q('.ww-query').addEventListener('input',e=>{
        const term=e.target.value.trim().toLowerCase().replace('费用','预算');
        if(kind==='all'){
-         q('.jr-catalog').hidden=!!term;q('.jr-style').hidden=!!term;
+         q('.jr-catalog').hidden=!!term;q('.jr-style').hidden=!!term;q('.jr-settings-start').hidden=!!term;
          if(!term){q('.ww-results').textContent='';return}
        }
-       const matches=destinations.filter(([tab,name,id,sub])=>(name+sub+tabName(tab)).toLowerCase().includes(term));
+       const aliases={'we-quick-safe':safeKeywords,'we-wa-panel':'初次扫描 首次扫描 读取世界书 世界书分析 扫描世界书 世界书初次扫描 建立框架','we-fill-details':'字典补漏 智能补漏 世界书补漏 漏网人物 补全人物'};
+       const matches=destinations.filter(([tab,name,id,sub])=>(name+sub+tabName(tab)+(aliases[id]||'')).toLowerCase().includes(term));
        q('.ww-results').innerHTML=matches.map(destButton).join('')||'<p>未找到对应功能，试试「资料」或「导入」。</p>';
      });
    }
@@ -166,15 +170,24 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
      return;
    }
    const [cmd,value]=key.split(':');
-   if(cmd==='toggle'||cmd==='reset'||cmd==='theme'){
+   if(cmd==='toggle'||cmd==='reset'){
      if(cmd==='toggle'){if(ball?.isHidden?.())ball.show();else ball?.hide?.()}
      if(cmd==='reset')ball?.resetPosition?.();
-     if(cmd==='theme')setTheme(value,true);
      draw('style');return;
    }
    if(['all','style','find'].includes(cmd)){draw(cmd);return}
    dismiss();
    if(cmd==='sky')jump('canvas');
+   if(cmd==='book'){
+     const fill=value==='fill';
+     jump(fill?'we-fill-details':'we-wa-panel');
+     if(fill)q('.folio-source')?.scrollIntoView?.({block:'start',behavior:'instant'});
+     q(fill?'#we-book':'#we-wa-read')?.focus?.({preventScroll:true});
+   }
+   if(cmd==='return-journal'){
+     setTab('overview');body.scrollTop=0;
+     q('.jr-bio h3')?.focus?.({preventScroll:true});
+   }
    if(cmd==='tab'){
      setTab(value);
      if(value==='graph')q('[data-sub=actors]')?.click();
@@ -197,7 +210,9 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
     for(const el of shell.querySelectorAll('.we-tab'))el.setAttribute('aria-current',el.dataset.tab===id?'page':'false');
     syncMap();
     shell.dataset.page=id;
+    if(id==='overview'&&q('.we-page-title'))q('.we-page-title').textContent='世界手记';
     if(id==='overview')journal?.refresh();
+    if(id==='bridge'&&last!=='bridge')sections?.reveal(q('#we-quick-safe'));
     if(last!==id){if(last)scrolls.set(last,body.scrollTop);body.scrollTop=scrolls.get(id)||0;last=id}
  };
  function decorate(){
@@ -205,13 +220,45 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
    hero.dataset.wwReady='yes';
    sections=dividePages(body,glyph);
    if(sections.journal){
+     const desktop=q('.we-nav');
+     const banner=q('.we-head-brand .we-brand-name');
+     if(banner)banner.textContent='伪世界';
+     if(desktop){
+       for(const [order,name] of [['reading','旅途'],['world','世界'],['tools','设置与维护']])
+         add(desktop,'voy-index voy-'+order,name);
+       const safety=add(desktop,'voy-safety',b('dest:we-quick-safe',glyph('shield')+'<span>安全推荐</span>','voy-guard'));
+       safety.querySelector('button').title='一键套用安全推荐配置或撤销';
+     }
+     for(const bar of [desktop,nav]){
+       const home=bar?.querySelector('[data-tab=overview] .we-tab-ico');
+       if(home)home.innerHTML=glyph('guide');
+       const people=bar?.querySelector('[data-tab=graph] .we-tab-ico');
+       if(people)people.innerHTML='<svg class="ww-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10" cy="8" r="4"/><path d="M2.5 21a7.5 7.5 0 0 1 15 0M16 4a4 4 0 0 1 0 8m2 3a6 6 0 0 1 3.5 6"/></svg>';
+     }
+     const quick=q('#we-quick-safe');
+     if(quick){
+       const heading=quick.querySelector('summary');
+       heading.innerHTML=glyph('shield')+'保护范围与撤销';
+       const help=quick.querySelector('small');
+       const apply=q('#we-apply-recommended');
+       const undo=q('#we-undo-safe');
+       const info=add(quick,'voy-setup','<h3>一键安全推荐</h3><p>让角色只依据自己获知的内容行动。</p>'+
+         '<dl><dt>开启</dt><dd>自动建图、提取建图块、知情拦截与实际遮蔽、系统消息和记忆标签限制、缺席楼层保护、发送前正则</dd>'+
+         '<dt>关闭</dt><dd>将玩家计入在场判定、全知世界动态</dd><dt>保留</dt><dd>副 API、预算、推演档位、暖场、情感设置和现有图谱</dd></dl>');
+       if(help)help.remove();
+       info.append(apply,undo);
+       add(info,'voy-undo-note','没有可撤销的改动时，撤销按钮会变灰。刷新或重建面板后，撤销记录会清空。');
+     }
      const state=q('#we-status')?.closest('.we-card');
      const foot=q('.we-foot'),badges=q('.we-head-badges');
      if(state&&foot&&badges)state.append(badges,foot);
+     const trail=add(q('.we-pane[data-tab=graph]'),'voy-trail',b('return-journal',glyph('back')+'返回人物近况','voy-return'));
+     trail.hidden=true;trail.parentNode.prepend(trail);
      journal=bindJournal({root:sections.journal,read:readJournal,icon:glyph,art:nightfall()+twilight(),openRoster:()=>jump('actors'),
+       onExit:()=>{trail.hidden=true},
        follow:(p,where)=>{
          if(!followJournal?.(p,where))return false;
-         syncMap();body.scrollTop=0;return true;
+         trail.hidden=false;syncMap();body.scrollTop=0;return true;
        },
        shown:()=>current().tab==='overview'&&shell.classList.contains('we-show')});
      sections.journal.querySelector('.jr-front').append(sections.extra);
@@ -224,7 +271,8 @@ export function attachAtlas({shell,body,tabs,themes,setTab,setTheme,current,ball
    for(const pane of body.querySelectorAll('.we-pane')){
     const tab=pane.dataset.tab,meta=captions[tab];if(!meta)continue;
     const section=add(pane,'ww-heading','<div class="ww-heading-icon">'+(tabs.find(t=>t.id===tab)?.icon||'')+'</div><div><h3>'+meta[0]+'</h3><p>'+meta[1]+'</p></div>');
-    pane.prepend(section);
+    const trail=pane.querySelector('.voy-trail');
+     if(trail?.after)trail.after(section);else pane.prepend(section);
     const cards=Array.from(pane.children).filter(n=>n.classList.contains('we-card')&&!n.hidden&&!n.style?.display);
     const named=cards.map(n=>[n,n.querySelector('summary,h4')?.textContent?.trim()]).filter(p=>p[1]);
     if(named.length>2&&tab!=='graph'&&!pane.querySelector('.jr-segments')){

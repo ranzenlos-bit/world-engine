@@ -32,51 +32,84 @@ export function journalModel(view){
   return {people,rows:list.sort(byTime),blocked:false};
 }
 const labels={all:'全部',person:'人物',world:'世界',cause:'因果',rumor:'传闻'};
-export function bindJournal({root,read,art,icon,openRoster,shown,follow}){
-  const q=s=>root.querySelector(s);
-  let filter='all',limit=9,selected=-1,peopleLimit=5,cache=null,timer,stamp=0;
+export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit}){
+  const q=s=>root.querySelector(s), feed=q('.jr-stream'),rail=q('.jr-side'),top=q('.jr-banner');
+  const body=root.closest('.we-body');
+  let filter='all',limit=9,selected=-1,peopleLimit=5,cache=null,timer,stamp=0,at=0,query='',searching=false;
   const face=p=>`<span aria-hidden="true" class="jr-face hue-${p.index%5}"><span>${esc(nameMark(p.title))}</span></span>`;
-  const action=(a,text,cls='')=>`<button type="button" class="${cls}" data-jr="${a}">${text}</button>`;
-  const feed=q('.jr-stream'),rail=q('.jr-side'),top=q('.jr-banner');
-  top.innerHTML=art+'<div class="jr-heading"><div class="jr-date"></div><h2>世界手记</h2><div class="jr-latest"></div></div>';
-  const date=q('.jr-date'),latest=q('.jr-latest');
+  const action=(a,text,cls='',attrs='')=>`<button type="button" class="${cls}" data-jr="${a}" ${attrs}>${text}</button>`;
+  const chip=p=>action('person:'+p.index,face(p)+'<span>'+esc(p.title)+'</span>'+icon('chevron'),'jr-link');
+  const tag=r=>r.type==='rumor'?'传闻 · 未证实':r.links.length?'人物近况':r.type==='cause'?'相关记录':'世界变化';
+  const proof=r=>r.proof.length?'<details class="jr-proof"><summary>查看依据</summary>'+r.proof.map(g=>'<ul>'+g.map(a=>'<li>第 '+a.floor+' 楼　'+esc(a.text)+'</li>').join('')+'</ul>').join('')+'</details>':'';
+  const line=r=>'第 '+r.floor+' 楼';
+  let from=0,previous=null,bookmark=null;
+  top.innerHTML=art+'<div class="voy-lead"></div>';
+  const lead=q('.voy-lead');
   function draw(){
     if(!cache)return;
     const {rows,people,day,phase,blocked}=cache;
-    const person=people[selected];
-    date.textContent=day?'第 '+day+' 日'+(phase?'　·　'+phase:''):'旅途记录';
-    const newest=rows.find(x=>x.type!=='rumor');
-    latest.textContent=blocked?'等待核对当前剧情':newest?'最近更新于第 '+newest.floor+' 楼':(rows.length?'传闻尚待证实':'从这里开始记录旅途');
+    const person=people[selected], arrow=icon('chevron');
+    const date=day?'当前第 '+day+' 日'+(phase?'　·　'+phase:''):'旅途记录';
     const choices=[
       ['all',rows],['person',rows.filter(r=>r.links.length)],['world',rows.filter(r=>r.type==='world')],
       ['cause',rows.filter(r=>r.proof.length)],['rumor',rows.filter(r=>r.type==='rumor')]
     ].filter(([k,a])=>k==='all'||a.length);
     if(!choices.some(([k])=>filter===k))filter='all';
-    const current=person?person.history:choices.find(([k])=>k===filter)[1];
-    const arrow=icon('chevron');
-    const heading=person
-      ? action('back',icon('back')+'返回手记','jr-back')+`<div class="jr-bio">${face(person)}<div><h3>${esc(person.title)}</h3><small>这段旅途中的公开记录</small></div></div>`
-      : `<div class="jr-section"><h3>近日见闻</h3>${rows.length?'<span>'+rows.length+' 条</span>':''}</div>`+
-      (choices.length<2?'':'<div class="jr-filters" aria-label="筛选见闻">'+choices.map(([k])=>`<button type="button" data-jr="filter:${k}" aria-pressed="${filter===k}">${labels[k]}</button>`).join('')+'</div>');
-    const body=current.slice(0,limit).map(r=>{
-      const tag=r.type==='rumor'?'传闻 · 未证实':r.links.length?'人物近况':r.type==='cause'?'相关记录':'世界变化';
-      const linked=r.links.filter(i=>i!==selected).map(i=>action('person:'+i,face(people[i])+'<span>'+esc(people[i].title)+'</span>'+arrow,'jr-link')).join('');
-      const proof=r.proof.length?'<details class="jr-proof"><summary>查看依据</summary>'+r.proof.map(g=>'<ul>'+g.map(a=>'<li>第 '+a.floor+' 楼　'+esc(a.text)+'</li>').join('')+'</ul>').join('')+'</details>':'';
-      return `<article class="jr-entry jr-${r.type}"><i aria-hidden="true"></i><div class="jr-meta"><span>第 ${r.floor} 楼</span> · ${tag}</div><p>${esc(r.text)}</p>${linked?'<div class="jr-links">'+linked+'</div>':''}${proof}</article>`;
-    }).join('');
-    const trail=person?'<div class="jr-related">'+action('sky',icon('constellation')+'在星图定位')+action('record',icon('guide')+'人物档案')+'</div><div class="jr-choice" role="status"></div>':'';
-    feed.innerHTML=heading+trail+(body?'<div class="jr-ledger">'+body+'</div>':
-      '<div class="jr-empty">'+icon('guide')+'<h4>'+(blocked?'暂时无法核对这段剧情':'手记还没有公开见闻')+'</h4><p>'+(blocked?'当本档的选稿和世界范围可以确认时，手记会继续显示。':'本档有可回顾的公开变化后，它们会按楼层出现在这里。')+'</p>'+action('roster','打开人物簿'+arrow,'jr-link')+'</div>')+
-      (current.length>limit?action('more','继续往前读'+arrow,'jr-back'):'');
-    rail.innerHTML=people.length?'<div class="jr-section"><h3>相关人物</h3><span>'+people.length+'</span></div>'+
-      people.slice(0,peopleLimit).map(p=>action('person:'+p.index,face(p)+'<span><b>'+esc(p.title)+'</b><small>第 '+p.history[0].floor+' 楼</small></span>'+arrow,'jr-name'+(p===person?' current':''))).join('')+
-      (people.length>peopleLimit?action('people','更多人物','jr-back'):''):'';
+    const selectedRows=person?person.history:choices.find(([k])=>k===filter)[1];
+    const term=query.trim().toLowerCase();
+    const current=person||!term?selectedRows:selectedRows.filter(r=>
+      (line(r)+' '+r.text+' '+r.links.map(i=>people[i].title).join(' ')).toLowerCase().includes(term));
+    if(at>=current.length||at<0)at=0;
+    const focus=current[at];
+    const linked=r=>r.links.filter(i=>i!==selected).map(i=>chip(people[i])).join('');
+    const links=r=>{const text=linked(r);return text?'<div class="jr-links">'+text+'</div>':''};
+    const stepper=current.length>1?'<div class="voy-step">'+
+      action('newer',icon('back'),'','aria-label="较新一条" '+(at?'':'disabled'))+
+      '<span>'+(at+1)+' / '+current.length+'</span>'+
+      action('older',arrow,'','aria-label="较早一条" '+(at+1===current.length?'disabled':''))+'</div>':'';
     root.classList.toggle('jr-solo',!people.length);
     root.classList.toggle('jr-reading',!!person);
+    const dateLine='<div class="jr-date">'+esc(date)+'</div>';
+    if(person){
+      lead.innerHTML=action('back',icon('back')+'返回手记','jr-back')+
+        '<div class="jr-bio">'+face(person)+'<div><h3 tabindex="-1">'+esc(person.title)+'</h3><small>公开近况　·　'+person.history.length+' 条记录</small></div></div>'+
+        '<div class="jr-related">'+action('sky',icon('constellation')+'在星图定位')+action('record',icon('guide')+'人物档案')+'</div><div class="jr-choice" role="status"></div>';
+    }else if(focus){
+      lead.innerHTML=`<article class="jr-entry voy-page jr-${focus.type}"><div class="voy-kicker">${dateLine}<span>${line(focus)}　·　${tag(focus)}</span></div>
+        <p tabindex="-1">${esc(focus.text)}</p>${links(focus)}${proof(focus)}</article>${stepper}`;
+    }else{
+      lead.innerHTML=dateLine+'<h2>世界手记</h2><div class="jr-latest">'+(blocked?'正在核对当前剧情':term?'没有匹配的见闻':'从这里开始记录旅途')+'</div>';
+    }
+    const search=searching?'<div class="voy-search">'+icon('find')+'<input type="search" maxlength="120" autocomplete="off" placeholder="人物、见闻或楼层" value="'+esc(query)+'" aria-label="搜索公开见闻">'+action('search',icon('x'),'','aria-label="结束搜索"')+'</div>':'';
+    const filters=!person&&choices.length>1?'<div class="jr-filters" aria-label="筛选见闻">'+choices.map(([k])=>action('filter:'+k,labels[k],'','aria-pressed="'+(filter===k)+'"')).join('')+'</div>':'';
+    const heading='<div class="jr-section"><h3>'+(person?'人物足迹':'近日见闻')+'</h3><span>'+current.length+' 条</span>'+
+      (!person&&rows.length&&!searching?action('search',icon('find'),'voy-search-open','aria-label="搜索手记"'):'')+'</div>';
+    const entries=current.slice(0,Math.max(limit,at+1)).map((r,i)=>{
+      if(!person&&i===at)return '';
+      const article=person?'<p>'+esc(r.text)+'</p>':action('open:'+i,'<span>'+esc(r.text)+'</span>'+arrow,'voy-read');
+      return `<article class="jr-entry jr-${r.type}"><i aria-hidden="true"></i><div class="jr-meta"><span>${line(r)}</span> · ${tag(r)}</div>${article}${links(r)}${proof(r)}</article>`;
+    }).join('');
+    const empty=term?'<div class="jr-empty"><p>当前分类中没有匹配的公开见闻。</p>'+action('reset','清除筛选','jr-link')+'</div>':
+      '<div class="jr-empty">'+icon('guide')+'<h4>'+(blocked?'暂时无法核对这段剧情':'手记还没有公开见闻')+'</h4><p>'+(blocked?'当本档的选稿和世界范围可以确认时，手记会继续显示。':'本档有可回顾的公开变化后，它们会按楼层出现在这里。')+'</p>'+action('roster','打开人物簿'+arrow,'jr-link')+'</div>';
+    const result=filters+(entries?'<div class="jr-ledger">'+entries+'</div>':focus?'<p class="voy-end">当前见闻已在卷首展开</p>':empty)+
+      (current.length>Math.max(limit,at+1)?action('more','继续往前读'+arrow,'jr-back'):'');
+    // Preserve the real input while typing so the mobile keyboard and IME stay open.
+    const input=feed.querySelector('.voy-search input');
+    if(!person&&searching&&input&&input.value===query){
+      feed.querySelector('.jr-section>span').textContent=current.length+' 条';
+      feed.querySelector('.voy-results').innerHTML=result;
+    }else feed.innerHTML=heading+(person?'':search)+'<div class="voy-results">'+result+'</div>';
+    const related=person?new Set(person.history.flatMap(r=>r.links)):null;
+    const side=person?people.filter(p=>related.has(p.index)&&p!==person):people;
+    rail.innerHTML=(side.length?'<div class="jr-section"><h3>'+(person?'同一段见闻':'相关人物')+'</h3><span>'+side.length+'</span></div><div class="voy-cast">'+
+      side.slice(0,peopleLimit).map(p=>action('person:'+p.index,face(p)+'<span><b>'+esc(p.title)+'</b><small>'+line(p.history[0])+'</small></span>'+arrow,'jr-name')).join('')+'</div>'+
+      (side.length>peopleLimit?action('people','更多人物','jr-back'):''):'')+
+      (people.length?action('roster',icon('guide')+'查看人物簿'+arrow,'voy-roster'):'');
   }
   function clear(){
     stamp++;clearTimeout(timer);selected=-1;filter='all';limit=9;cache=null;peopleLimit=5;
-    feed.textContent=rail.textContent=latest.textContent=date.textContent='';
+    lead.textContent=feed.textContent=rail.textContent='';at=0;query='';searching=false;
+    previous=bookmark=null;from=0;onExit?.();
     root.classList.remove('jr-reading');
   }
   function refresh(){
@@ -92,14 +125,20 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow}){
       const phase=/^[\u4e00-\u9fff]{1,6}$/u.test(s?.phase||'')?s.phase:'';
       const next={...data,day,phase};
       if(JSON.stringify(next)===JSON.stringify(cache))return;
-      selected=-1;cache=next;draw();
+      selected=-1;at=0;bookmark=null;onExit?.();cache=next;draw();
     },18);
   }
-  let from=0,previous=null;
+  const focusSearch=()=>{const el=q('.voy-search input');el?.focus({preventScroll:true});return el};
+  const find=e=>{
+    if(!cache||selected!==-1||!e.target.matches?.('.voy-search input')||e.isComposing)return;
+    query=e.target.value.slice(0,120);
+    at=0;limit=9;draw();
+  };
+  root.addEventListener('input',find);
+  root.addEventListener('compositionend',find);
   root.addEventListener('click',e=>{
-    const a=e.target?.closest?.('[data-jr]');if(!a||!cache)return;
+    const a=e.target?.closest?.('[data-jr]');if(!a||!cache||a.disabled)return;
     const [cmd,key]=a.dataset.jr.split(':');
-    const body=root.closest('.we-body');
     if(cmd==='sky'||cmd==='record'){
       if(!follow(cache.people[selected],cmd))q('.jr-choice').textContent='无法唯一确认这位人物，请到人物簿手动选择。';
       return;
@@ -107,16 +146,29 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow}){
     if(cmd==='roster'){openRoster();return}
     if(cmd==='people')peopleLimit+=12;
     if(cmd==='more')limit+=12;
-    if(cmd==='filter'){filter=key;limit=9}
+    if(cmd==='filter'){filter=key;limit=9;at=0}
+    if(cmd==='reset'){at=0;query='';filter='all'}
+    if(cmd==='search'){searching=!searching;query='';at=0}
+    if(cmd==='open')at=Number(key);
+    if(cmd==='older')at++;
+    if(cmd==='newer')at--;
     if(cmd==='person'){
-      if(selected===-1){from=body.scrollTop;previous=a.dataset.jr}
-      selected=Number(key);
+      if(selected===-1){from=body.scrollTop;previous=a.dataset.jr;bookmark={at,limit,peopleLimit}}
+      selected=Number(key);at=0;limit=9;
     }
-    if(cmd==='back')selected=-1;
+    if(cmd==='back'){
+      selected=-1;if(bookmark)({at,limit,peopleLimit}=bookmark);
+      onExit?.();
+    }
     draw();
     if(cmd==='person'){body.scrollTop=0;q('.jr-back')?.focus({preventScroll:true})}
     else if(cmd==='back'){body.scrollTop=from;q('[data-jr="'+previous+'"]')?.focus({preventScroll:true})}
-    else q('[data-jr="'+a.dataset.jr+'"]')?.focus({preventScroll:true});
+    else if(cmd==='search'&&searching)focusSearch();
+    else if(['open','filter','older','newer'].includes(cmd)){
+      body.scrollTop=0;
+      const target=q('[data-jr="'+a.dataset.jr+'"]:not(:disabled)')||q('.voy-lead p');
+      target?.focus({preventScroll:true});
+    }else q('[data-jr="'+a.dataset.jr+'"]')?.focus({preventScroll:true});
   });
   return {clear,refresh};
 }
