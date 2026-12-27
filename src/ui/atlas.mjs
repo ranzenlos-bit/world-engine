@@ -130,15 +130,17 @@ export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJourn
    const details=el.closest('details');
    if(details)details.open=true;
    const target=details||el.closest('.we-card')||el;
-   // Keep graph navigation inside the panel. Scrolling all ancestors
-   // can lift the entire overlay when the host body has a transform.
-   if(el.id==='we-browser-tabs'){
-     if(body.contains(target)&&target.getClientRects().length){
-       body.scrollTop+=target.getBoundingClientRect().top-body.getBoundingClientRect().top-body.clientTop;
-     }
-     return;
-   }
-   target.scrollIntoView?.({block:'start',behavior:'instant'});
+   revealInBody(target);
+ }
+ // The host page may have a transformed root. Native scrollIntoView can
+ // then move both the panel and the page when changing sections.
+ function revealInBody(target, nearest=false){
+   if(!target || !body.contains?.(target) || !target.getClientRects?.().length)return;
+   const outer=body.getBoundingClientRect(), rect=target.getBoundingClientRect();
+   const top=rect.top-outer.top-body.clientTop;
+   const bottom=rect.bottom-outer.top-body.clientTop-body.clientHeight;
+   if(nearest && ((top<=0 && bottom>=0) || (top>=0 && bottom<=0)))return;
+   body.scrollTop+=nearest && Math.abs(bottom)<Math.abs(top) ? bottom : top;
  }
  function jump(id){
    const item=destinations.find(d=>d[2]===id);if(!item)return;
@@ -163,7 +165,7 @@ export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJourn
      if(edit)reveal(q(edit.matches('.we-id-btn')?'#we-identity-box':edit.matches('.we-avatar-btn')?'#we-avatar-editor':'#we-del-actor-box'));
      if(e.target?.closest?.('[data-edit-avatar],[data-delete-actor]')){
         const box=q(e.target.closest('[data-edit-avatar]')?'#we-avatar-editor':'#we-del-actor-box');
-        box?.scrollIntoView?.({block:'nearest'});
+        revealInBody(box,true);
      }
      if(e.target?.closest?.('[data-sub],.we-tab,.we-goto-canvas,.we-metric')){
        syncMap();
@@ -189,7 +191,7 @@ export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJourn
    if(cmd==='book'){
      const fill=value==='fill';
      jump(fill?'we-fill-details':'we-wa-panel');
-     if(fill)q('.folio-source')?.scrollIntoView?.({block:'start',behavior:'instant'});
+     if(fill)revealInBody(q('.folio-source'));
      q(fill?'#we-book':'#we-wa-read')?.focus?.({preventScroll:true});
    }
    if(cmd==='return-journal'){
