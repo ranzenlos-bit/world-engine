@@ -15,6 +15,166 @@ const CY = VIEW_H / 2;
 
 const viewStates = new WeakMap();
 
+// Keep the same chart mounted while its owner is unchanged. Match people
+// by id, never by their position or display name. Renderer inputs are still
+// the newly filtered view: unreferenced nodes must disappear in this turn.
+const brokenAvatar=new WeakMap();
+const chartKeys=['skyNode','nid','obPerson','obFact','obRelated','obList','ob','orbitGo','sky','act','linkTo','to'];
+function childKey(el){
+  if(el.nodeType!==1)return '#'+el.nodeType;
+  if(el.localName==='img')return 'img:'+el.getAttribute('src');
+  if(el.localName==='image')return 'image:'+el.getAttribute('href');
+  const role=el.getAttribute('class')?.split(/\s+/)[0]||'';
+  const type=el.localName+'.'+role;
+  for(const key of chartKeys){
+    const value=el.dataset?.[key];
+    if(value!==undefined)return type+':'+key+':'+value;
+  }
+  return type;
+}
+
+function patchChart(el,next){
+  if(el.nodeType!==1){
+    if(el.nodeValue!==next.nodeValue)el.nodeValue=next.nodeValue;
+    return;
+  }
+  // No write to an unchanged src/href. In particular do not restart avatar
+  // decoding, the star dial, the focus ring or the surrounding panel.
+  for(const attr of Array.from(el.attributes)){
+    if(!next.hasAttribute(attr.name))el.removeAttribute(attr.name);
+  }
+  for(const a of next.attributes){
+    if(el.getAttribute(a.name)!==a.value)el.setAttribute(a.name,a.value);
+  }
+  // These plates are constant SVG, omitted by same-view renders. They stay
+  // attached to the original document, including both responsive horizons.
+  const permanent=n=>n?.localName==='svg'&&n.matches('.we-sk-night,.we-sk-dial,.ob-horizon');
+  // A failed SVG portrait already revealed its glyph. A normal repaint
+  // must not hide it again when there is no new image load to fire an error.
+  const failed=brokenAvatar.get(el);
+  if(failed){
+    const img=next.querySelector('img,image');
+    if(img&&childKey(img)===failed){
+      if(img.localName==='img')img.remove();
+      else {
+        img.style.display='none';
+        const glyph=next.querySelector('.we-hero-glyph-fallback');
+        if(glyph)glyph.style.display='';
+      }
+    }else brokenAvatar.delete(el);
+  }
+  const pool=new Map();
+  for(const child of el.childNodes){
+    if(permanent(child))continue;
+    const key=childKey(child);
+    if(!pool.has(key))pool.set(key,[]);
+    pool.get(key).push(child);
+  }
+  let at=el.firstChild;
+  for(const item of Array.from(next.childNodes)){
+    while(permanent(at))at=at.nextSibling;
+    const same=pool.get(childKey(item));
+    // Only the moving sparks need a fresh CSS animation when replay is hit.
+    const old=item.nodeType===1&&item.classList.contains('ob-flow')?null:same?.shift();
+    if(!old){el.insertBefore(item,at);continue}
+    if(old!==at){
+      if(el.moveBefore&&el.isConnected&&old.nodeType===1)el.moveBefore(old,at);
+      else el.insertBefore(old,at);
+    }
+    if(!old.isEqualNode(item)||item.nodeType===1&&item.querySelector('.ob-flow')||
+       old.localName==='select'||old.localName==='input')patchChart(old,item);
+    at=old.nextSibling;
+  }
+  for(const left of pool.values())for(const child of left)child.remove();
+  // Changing defaultSelected alone does not reset a user's live selection.
+  if(el.localName==='select'){
+    const i=Array.from(el.options).findIndex(option=>option.defaultSelected);
+    const index=i<0&&el.options.length?0:i;
+    if(el.selectedIndex!==index)el.selectedIndex=index;
+  }
+  if(el.localName==='input'&&el.value!==next.value)el.value=next.value;
+}
+
+// Animate the same bounded set of at most seven seals. Positions and rays
+// share normalized coordinates, so a frame never reads browser geometry.
+const flights=new WeakMap();
+const point=n=>[parseFloat(n.style.left),parseFloat(n.style.top)];
+function seats(wrap){
+  const plot=wrap?.querySelector('.we-sk[data-view="ties"] .we-sk-plot');
+  if(!plot)return null;
+  const nodes=Array.from(plot.querySelectorAll('.we-sk-node'));
+  return {hub:nodes.find(n=>n.classList.contains('is-hub'))?.dataset.skyNode,
+    points:new Map(nodes.map(n=>[n.dataset.skyNode,point(n)]))};
+}
+function shiftCenter(container,wrap,was){
+  if(!was?.hub)return;
+  const plot=wrap.querySelector('.we-sk[data-view="ties"] .we-sk-plot');
+  const hub=plot?.querySelector('.is-hub')?.dataset.skyNode;
+  if(!hub||hub===was.hub)return;
+  const doc=container.ownerDocument,win=doc.defaultView;
+  const quiet=win?.matchMedia?.('(prefers-reduced-motion: reduce)');
+  if(doc.hidden||quiet?.matches||!win?.requestAnimationFrame||!container.isConnected)return;
+  const nodes=new Map();
+  for(const el of plot.querySelectorAll('.we-sk-node')){
+    const key=el.dataset.skyNode,to=point(el),from=was.points.get(key)||to;
+    const dx=to[0]-from[0],dy=to[1]-from[1];
+    const bow=key===hub||key===was.hub ? 0.29 : 0.13;
+    const label=(dx||dy)&&el.querySelector('.we-sk-label');
+    nodes.set(key,{el,from,dx,dy,bow,label,style:el.getAttribute('style'),at:from});
+  }
+  // The incoming seal always passes in front. Only labels on moving
+  // seals recede during the crossing, then return at their final position.
+  nodes.get(hub).el.style.zIndex='4';
+  const edges=[];
+  for(const line of plot.querySelectorAll('.we-sk-ray')){
+    const tip=nodes.get(line.dataset.to);
+    if(!tip)continue;
+    const bend=Number(line.dataset.bend);
+    const [glow,,arrow]=line.parentNode.children;
+    if(!arrow||!glow||!Number.isFinite(bend))continue;
+    edges.push({line,tip,bend,glow,arrow,path:line.getAttribute('d'),mark:arrow.getAttribute('transform')});
+  }
+  function paint(t){
+    const curve=4*t*(1-t);
+    for(const n of nodes.values()){
+      const {el,from,dx,dy,bow}=n;
+      if(!dx&&!dy)continue;
+      const x=from[0]+dx*t-dy*curve*bow,y=from[1]+dy*t+dx*curve*bow;
+      n.at=[x,y];
+      if(n.label)n.label.style.opacity=String(Math.max(0,1-curve*1.45));
+      el.style.left=x+'%';el.style.top=y+'%';
+    }
+    const [u,v]=nodes.get(hub).at;
+    for(const {tip,bend,line,glow,arrow} of edges){
+      const [x,y]=tip.at;
+      const cx=(x+u)/2+(v-y)*bend,cy=(v+y)/2+(x-u)*bend;
+      const path='M'+u+' '+v+'Q'+cx+' '+cy+' '+x+' '+y;
+      line.setAttribute('d',path);glow.setAttribute('d',path);
+      arrow.setAttribute('transform','translate('+((x+u+2*cx)/4)+' '+((y+v+2*cy)/4)+') rotate('+(Math.atan2(y-v,x-u)*180/Math.PI)+')');
+    }
+  }
+  let frame;
+  const finish=()=>{
+    win.cancelAnimationFrame(frame);
+    flights.delete(container);
+    for(const [id,n] of nodes){
+      if(n.dx||n.dy||id===hub)n.el.setAttribute('style',n.style);
+      if(n.label)n.label.style.removeProperty('opacity');
+    }
+    for(const e of edges){
+      e.line.setAttribute('d',e.path);e.glow.setAttribute('d',e.path);e.arrow.setAttribute('transform',e.mark);
+    }
+  };
+  const start=win.performance.now();
+  function step(now){
+    if(!wrap.isConnected||quiet?.matches||doc.hidden||now-start>=290){finish();return}
+    const f=Math.max(0,(now-start)/290);
+    paint(f*f*(3-2*f));frame=win.requestAnimationFrame(step);
+  }
+  flights.set(container,finish);
+  paint(0);frame=win.requestAnimationFrame(step);
+}
+
 const HOSTILE_RE = /(敌|恨|怨|仇|杀|怀疑|猜忌|忌惮|防备|监视|背叛|决裂|对立|试探|暗算)/;
 
 const REL_META = Object.freeze({
@@ -1065,6 +1225,12 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   const rawActors = Array.isArray(state?.actors) ? state.actors : [];
   let vs = viewStates.get(containerEl);
   if (vs && Object.hasOwn(options,'owner') && vs.owner !== options.owner) vs = null;
+  const mounted=vs && (vs.owner || containerEl.__weCanvasRenderArgs?.state===state)
+    && containerEl.firstElementChild?.classList?.contains('we-canvas-wrap') ? containerEl.firstElementChild : null;
+  const template=mounted&&containerEl.ownerDocument?.createElement?.('template');
+  const current=template?.content?.querySelector&&mounted;
+  const was=seats(current);
+  flights.get(containerEl)?.();
   if (!vs) {
     const defaultMode = options.mode
       || (options.onlySecret === true ? 'epistemic' : options.focusActorId ? 'relations' :
@@ -1093,7 +1259,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   if(options.fromJournal){vs.leaf=0;vs.wide=false;vs.onlySecret=false;}
   const queryKey=normalizeQuery(options.query);
   if(vs.queryKey!==queryKey) {
-    if(vs.obs)vs.obs={floor:vs.obs.floor};
+    if(vs.obs)vs.obs={floor:vs.obs.floor,...(vs.obs.ledger?{ledger:{...vs.obs.ledger,page:0}}:{})};
     vs.queryKey=queryKey;vs.leaf=0;vs.event=null;vs.selectedId=options.selectedId||null;
   }
   const evidence=vs.mode==='epistemic'?knowledgeView(state):null;
@@ -1115,10 +1281,11 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   let journal=null;
   if(vs.mode==='chronicle'){
     const actors=new Map(rawActors.map(a=>[a.id,a]));
-    journal=observatory(state,vs,options.query||'',knowledgeView,id=>resolveActorVisual(actors.get(id),options.avatarResolver).url);
+    journal=observatory(state,vs,options.query||'',knowledgeView,id=>resolveActorVisual(actors.get(id),options.avatarResolver).url,
+      !!current?.querySelector('.ob-night .ob-horizon'),options.readMemoryTimes);
     layoutResult={nodes:[],edges:[],stats:{shownFacts:journal.count}};
     barFiltersHtml=journal.filters;
-    countText=journal.count+' 件记录';
+    countText=journal.count+(vs.obs?.ledger?' 条记录':' 件记录');
   } else if (vs.mode === 'relations') {
     const query=normalizeQuery(options.query);
     const searchChanged=query&&query!==vs.lastQuery;
@@ -1395,12 +1562,13 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     detailHtml = formatEpistemicDetailHtml(selectedNode, layout.stats);
   }
 
-  const sky=journal?journal.html:vs.wide?'':closeView(layoutResult,state,vs,evidence);
+  const sky=journal?journal.html:vs.wide?'':closeView(layoutResult,state,vs,evidence,
+    !!current?.querySelector('.we-sk-plot .we-sk-dial'));
   const hasFocus=vs.mode==='relations'?!!layoutResult.focusActor:layoutResult.nodes.some(n=>n.kind==='fact');
   const zoomTools=!journal&&(vs.wide||!sky);
   const inChart=containerEl.ownerDocument?.activeElement;
   const refocus=inChart&&containerEl.contains?.(inChart)?inChart:null;
-  containerEl.innerHTML = `
+  const markup = `
     <div class="we-canvas-wrap ${sky?'we-sk-active':'we-sk-overview'}">
       <div class="we-canvas-bar">
         <div class="we-canvas-modes">
@@ -1424,11 +1592,17 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       ${journal?'':sky?`<details class="we-sk-extra"><summary>查看完整档案与操作</summary><div class="we-canvas-detail">${detailHtml}</div></details>`:`<div class="we-canvas-detail">${detailHtml}</div>`}
     </div>
   `;
-  if(refocus){
+  if(current){
+    template.innerHTML=markup;
+    patchChart(current,template.content.firstElementChild);
+    shiftCenter(containerEl,current,was);
+  }else containerEl.innerHTML=markup;
+  if(current&&refocus&&!refocus.isConnected){
     const id=refocus.dataset;
     const target=Array.from(containerEl.querySelectorAll('button,select')).find(b=>
       ['act','sky','skyNode','skyEvent','ob','obPerson','obFact','obList'].some(k=>id?.[k]!==undefined&&id[k]===b.dataset?.[k]));
-    target?.focus?.({preventScroll:true});
+    const promoted=id?.focusActor&&current.querySelector('.we-sk-node.is-hub');
+    (target||promoted)?.focus?.({preventScroll:true});
   }
   if (!containerEl.__weCanvasBound) {
     containerEl.__weCanvasBound = true;
@@ -1510,6 +1684,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       if (!sel) return;
       const cur = viewStates.get(containerEl);
       if (!cur) return;
+      if(cur.focusActorId===sel.value&&!cur.selectedId&&!cur.leaf)return;
       cur.leaf=0;cur.focusActorId = sel.value || null;
       cur.selectedId = null;
       rerender();
@@ -1529,6 +1704,9 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     // 头像图片加载失败时隐藏图元并显示兜底首字印记
     containerEl.addEventListener('error', e => {
       const target = e.target;
+      if(target?.parentNode&&target.matches?.('.we-sk-disc img,.ob-initial img,.we-hero-img')){
+        brokenAvatar.set(target.parentNode,childKey(target));
+      }
       if(target?.matches?.('.we-sk-disc img,.ob-initial img')){target.remove();return;}
       if (target?.classList?.contains('we-hero-img')) {
         try { target.style.display = 'none'; } catch { /* ignore */ }
@@ -1552,13 +1730,24 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
         cur.selectedId=id;
         rerender();
         const target=Array.from(containerEl.querySelectorAll('.we-sk-node')).find(n=>n.dataset.skyNode===id);
-        if(target){target.focus?.({preventScroll:true});target.scrollIntoView?.({block:'nearest'});playChart(containerEl,id)}
+        if(target){
+          target.focus?.({preventScroll:true});
+          // The mobile host may transform the surrounding page. Scroll only
+          // the panel, never the conversation or the outer document.
+          const body=containerEl.closest?.('.we-body');
+          if(body?.getBoundingClientRect&&target.getBoundingClientRect){
+            const bounds=body.getBoundingClientRect(),node=target.getBoundingClientRect();
+            if(node.top<bounds.top)body.scrollTop+=node.top-bounds.top;
+            else if(node.bottom>bounds.bottom)body.scrollTop+=node.bottom-bounds.bottom;
+          }
+          playChart(containerEl,id);
+        }
         return;
       }
       const control=e.target?.closest?.('[data-sky],[data-sky-node]');
       if(control){
         const {sky,skyNode}=control.dataset;
-        if(sky==='play'){playChart(containerEl);return}
+        if(sky==='play'){flights.get(containerEl)?.();playChart(containerEl);return}
         if(sky==='full'){cur.wide=!cur.wide;}
         else if(sky==='prev'||sky==='next'){
           const pages=Number(control.parentNode?.dataset?.pages)||1;
@@ -1613,7 +1802,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       if (actBtn) {
         const act = actBtn.dataset?.act;
         if (act?.startsWith('mode-') || act?.startsWith('toggle-')) cur.leaf = 0;
-        if (act === 'mode-chronicle') { cur.mode='chronicle';cur.wide=false;cur.selectedId=null; }
+        if (act === 'mode-chronicle') { cur.mode='chronicle';cur.wide=false;cur.selectedId=null;if(cur.obs)cur.obs.ledger=cur.obs.steps=null; }
         else if (act === 'mode-relations') { cur.mode = 'relations'; cur.selectedId = null; }
         else if (act === 'mode-epistemic') { cur.mode = 'epistemic'; cur.selectedId = null; }
         else if (act === 'toggle-unlinked') cur.showUnlinked = !cur.showUnlinked;

@@ -82,7 +82,42 @@ function timeline(m){
  if(!s.length&&current)return '<div class="ob-clock">未标楼层的记录仅在当前显示</div>';
  return `<div class="ob-clock">${btn('before','‹',`aria-label="上一个记录楼" ${i===0?'disabled':''}`)}<label>${current?'当前':'截至 '+m.floor+' 楼'}<input type="range" data-ob-time min="0" max="${s.length}" step="1" value="${i<0?s.length:i}" aria-label="按记录楼层回看" aria-valuetext="${current?'当前':floorName(m.floor)}"></label>${btn('after','›',`aria-label="下一个记录楼" ${current?'disabled':''}`)}${btn('now','回到当前',current?'disabled':'')}</div>`;
 }
-function sheet(m,o){
+// Only the player-facing event sheet compares different people. On a
+// person's page show the dated version they received, never the hidden event.
+function timing(m,e,person,read){
+ if(!e||!read)return '';
+ const current=person?e.views.get(person.id):null;
+ if(person&&!current)return '';
+ const displayed=person?[[person.id,current]]:[...e.views].sort((a,b)=>
+   (a[1].grant.knownAtFloor??Infinity)-(b[1].grant.knownAtFloor??Infinity)).slice(0,4);
+ const data=read(e.id,m.floor,new Map(displayed));
+ const line=(title,t)=>'<div class="ob-date"><strong>'+escape(title)+'</strong><time>'+escape(t)+'</time></div>';
+ const title=v=>v.delivery?'收到消息':v.kind==='INFERRED'?'推断记录':v.kind==='RUMOR_FALSE'?'听到传闻':
+   v.kind==='HEARSAY'?'听到这一版':'获知记录';
+ let result='';
+ if(person){
+   const receipt=data?.reads.get(person.id);
+   if(!receipt)return '';
+   if(receipt.prior)result+=line('较早记录 · '+title(receipt.prior),receipt.prior.date.label);
+   result+=line('当前版本 · '+title(receipt.current),receipt.current.date.label);
+ }else{
+   if(data?.happened)result+=line('事件发生日',data.happened.label);
+   else if(data?.settled)result+=line('后台记录日',data.settled.label);
+   else result+='<small>发生日期待核对，楼号仅表示记录位置。</small>';
+   for(const [id,version] of displayed){
+     const receipt=data?.reads.get(id)?.current;
+     if(!receipt)continue;
+     const gap=receipt.days==null?'':receipt.days===0?'同日':'相隔 '+receipt.days+' 天';
+     result+='<button type="button" class="ob-receipt" data-ob-person="'+escape(id)+'"><span>'+
+       escape(m.roster.get(id)?.name)+' · '+escape(witnessLabel(version))+'</span><small>'+
+       escape(receipt.date.label)+(gap?'<span class="ob-gap">'+escape(gap)+'</span>':'')+'</small></button>';
+   }
+   if(e.views.size>displayed.length)result+='<small>其余人物可在下方逐个查看。</small>';
+ }
+ return '<div class="ob-dates">'+result+'</div>';
+}
+
+function sheet(m,o,read){
  const e=m.set.find(r=>r.id===m.focus),person=m.roster.get(m.actor);
  const home=btn('home','看全图');
  const options=`<details class="ob-limits"><summary>回看范围</summary>仅重读当前图谱留下的记录。楼号是记录或回填的位置，未必是事情发生的时间。姓名沿用当前档，过去的能力不作猜测。缺少楼号的内容只在当前显示。未连线不代表不知情。</details>`;
@@ -98,7 +133,7 @@ function sheet(m,o){
    const other=list.length?`<details><summary>此人还知道 · ${list.length} 件</summary>${list.slice(0,12).map(f=>`<button type="button" class="ob-story" data-ob-related="${escape(f.id)}">${escape(short(f.views.get(person.id).content,50))}</button>`).join('')}${list.length>12?'列出最近 12 件，可按人物搜索更多记录。':''}</details>`:'';
    return `<div class="ob-row"><h3>${escape(person.name)} · ${witnessLabel(view)}</h3>${home}</div>
    <p>${escape(view?.content||'这件事还没有可核实的知情记录。')}</p>
-   ${view?`<small>获知记录　${floorName(view.grant.knownAtFloor)}</small>`:''}${from}${other}
+   ${view?`<small>获知记录　${floorName(view.grant.knownAtFloor)}</small>`:''}${timing(m,e,person,read)}${from}${other}
    <div class="ob-ops">${e?btn('event','回到事件'):''}${m.floor===null?`<button type="button" data-focus-actor="${escape(person.id)}">人物关系</button>`:''}</div>${options}`;
  }
  const ids=[...m.roster.keys()],seen=new Map();
@@ -108,13 +143,76 @@ function sheet(m,o){
    return `<option value="${escape(id)}">${escape(name)}${seen.get(name)>1?' · '+escape(id):''}　${witnessLabel(e.views.get(id))}</option>`;
  }).join('');
  return `<div class="ob-row"><h3>${e.secret?'秘密记录':e.falsehood?'传闻记录':'事件记录'}</h3>${home}</div><small>${floorName(e.floor)}　·　${e.views.size} 人有记录</small>
- <p>${escape(e.content)}</p><select data-ob-list="people" aria-label="查看人物获知的版本"><option value="">选人核对他听到的版本</option>${people}</select>
+ <p>${escape(e.content)}</p>${timing(m,e,null,read)}<select data-ob-list="people" aria-label="查看人物获知的版本"><option value="">选人核对他听到的版本</option>${people}</select>
  <div class="ob-ops">${btn('detail',m.detail?'还原星座':'展开这件事')}${m.floor===null?btn('trace','知情星轨'):''}</div>${options}`;
 }
 
-export function observatory(state,vs,query,knowledgeView,avatar){
+const dial='<svg class="ob-dial" viewBox="-106 -106 212 212" fill="none" stroke="currentColor" aria-hidden="true">'+
+ '<circle r="98"/><circle r="94" opacity=".4"/><circle r="72"/><circle r="51" stroke-dasharray="1 4"/>'+
+ repeat(72,i=>'<path transform="rotate('+i*5+')" d="M0 -94V-'+(i%6?88:77)+'" opacity="'+(i%6?.55:1)+'"/>')+
+ repeat(8,i=>'<path transform="rotate('+i*45+')" d="M0 -85 9 -19 0 -6 -9 -19Z" fill="'+(i%2?'#526972':'#ba9358')+'" opacity=".62"/>')+
+ '<ellipse rx="102" ry="33" transform="rotate(-31)" stroke="#84c7c6"/><circle cx="79" cy="-20" r="5" fill="#e9c57a"/><circle r="32" fill="#12283a"/><path fill="#ffdc98" d="M0-26 5-5 26 0 5 5 0 26-5 5-26 0-5-5Z"/></svg>';
+const openLine=label=>btn('timeline','<span>✧　'+label+'</span><small>事件与获知　›</small>','class="ob-open-line"');
+function lineEntry(r,i){
+ const title=r.unverified?'记录待核对':r.actor?(r.delivery?'收到消息':witnessLabel(r)):
+   r.origin==='sim'?'后台记录':r.kind==='RUMOR_FALSE'?'传闻记录':r.date?'事件发生':'事件记录';
+ const date=r.date||(r.actor?'获知日期待核对':'日期待核对');
+ const sub=r.unverified?'这条记录的来源或日期无法核实。':r.text?short(r.text,64):'秘密记录 · 点开核对';
+ const who=r.name?escape(short(r.name,18))+' · ':'';
+ return '<li class="'+(r.actor?'ob-heard':'ob-occurred')+'">'+btn('read-step',
+   '<span class="ob-step-meta">'+escape(date)+'<span>'+floorName(r.floor)+'</span></span>'+
+   '<strong>'+who+title+'</strong><span class="ob-step-text">'+escape(sub)+'</span>'+
+   (r.world&&r.world!=='当前世界'?'<small>'+escape(short(r.world,24))+'</small>':''),
+   'data-pos="'+i+'"'+(r.unverified?' disabled':''))+'</li>';
+}
+function lineClock(h){
+ if(!h)return '';
+ const count=h.pending.length;
+ const issue=h.issue||h.conflict?'<div class="ob-issue">'+
+   (h.issue&&h.issueFloor!=null?floorName(h.issueFloor)+' · ':'')+'时间有出入，只列能确认的部分。</div>':'';
+ const pending=count?'<details class="ob-waits"><summary>等待时间条件 · '+count+' 项</summary>'+
+   h.pending.map(p=>'<div><b>'+escape(short(p.name||'未署名',18))+'</b> · '+floorName(p.floor)+'<br>'+escape(p.reasons.join('，'))+'</div>').join('')+
+   '<small>这里只列能公开的时间条件。到时还要看本人知情、行动条件与剧情进展。</small></details>':'';
+ return '<div class="ob-total">'+(h.world&&h.world!=='当前世界'?escape(short(h.world,16))+' · ':'')+'已确认经过　<b>'+escape(h.elapsed??'暂无计时依据')+'</b></div>'+issue+pending;
+}
+function ledger(m,o,query,read){
+ const l=o.ledger,person=l.person||null;
+ const selected=m.roster.get(person);
+ const data=read?.(null,m.floor,null,{ids:new Set(m.ordered.map(e=>e.id)),people:m.roster,
+    person,event:l.event,query,page:l.page,past:m.floor!==null,known:m.known});
+ const h=data?.summary,total=data?.total||0,pages=data?.pages||0;
+ l.page=data?.page||0;
+ o.steps=(data?.items||[]).map(({id,floor,actor,unverified})=>unverified?null:{id,floor,actor});
+ const heading=person?(selected?.name||'未见记录')+' · 个人记忆':
+    m.floor!==null?'回看到第 '+m.floor+' 楼':h?.label||'剧情日期待核对';
+ const note=person?'只列此人当时获得的版本。':m.floor!==null?'只看这一楼及之前的记录。':
+    !h?.label?'手记里的图谱标记不能单独确定剧情日期。请核对正文或角色卡中的时间。':'按记录楼排列，最新在前。';
+ const travel=data?.travel?.length?'<details class="ob-waits"'+(person?'':' open')+'><summary>'+
+    (person?'跨时间保留的个人经历':'时间线变化')+'</summary>'+data.travel.slice(-12).map(t=>'<div>'+escape(t)+'</div>').join('')+
+    '<small>按剧情先后记录。个人经历不代表本线已经发生。</small></details>':'';
+ const lead='<div class="ob-line-lead">'+dial+'<div class="ob-line-top"><b>剧情时间轴</b>'+btn('atlas','返回星图　›')+'</div>'+
+    '<div class="ob-line-date">'+escape(heading)+'</div>'+lineClock(h)+travel+
+    '<div class="ob-line-help">'+note+'点记录回看当时的星图，存档不会改变。</div></div>';
+ const missing=person&&!selected?'<option selected disabled>此时还没有这个人</option>':'';
+ const choose='<select aria-label="时间轴视角" data-ob-list="line-person"><option value="">全部事件与获知</option>'+missing+
+    [...m.roster].map(([id,a])=>'<option value="'+escape(id)+'"'+(id===person?' selected':'')+'>'+escape(a.name)+'</option>').join('')+'</select>';
+ const filters='<div class="ob-line-views">'+choose+(l.event?btn('all-steps','取消单件筛选'):'')+'</div>';
+ const pager=pages>1?'<div class="ob-pager">'+btn('newer','‹ 较新',l.page?'':'disabled')+'<span>'+(l.page+1)+' / '+pages+'</span>'+btn('older','较早 ›',l.page+1<pages?'':'disabled')+'</div>':'';
+ const body=total?'<ol class="ob-steps">'+data.items.map(lineEntry).join('')+'</ol>':
+   '<div class="ob-no-step">'+(!data?'当前无法读取时间记录。':person?'这个人还没有能核对的获知记录。':query?'没有找到相关记录。':'还没有可回看的记录。')+'</div>';
+ const html='<section class="we-observe ob-reader" aria-label="剧情时间轴"><div class="ob-line-side">'+lead+timeline(m)+'</div>'+
+    '<div class="ob-paper">'+filters+'<div class="ob-line-count" aria-live="polite">'+(l.event?'这件事 · ':'')+total+' 条记录　·　楼号是出处，日期另行核对</div>'+body+pager+'</div></section>';
+ return {html,filters:'<span>使用上方搜索框查找时间轴记录。</span>',count:total};
+}
+
+export function observatory(state,vs,query,knowledgeView,avatar,keepHorizon=false,read){
  const o=vs.obs??={};
- const m=observeSky(state,{...o,query},knowledgeView);
+ if(o.ledger){
+   const visible=observeSky(state,{floor:o.floor,ledger:true},knowledgeView);
+   o.dates=visible.dates;
+   return ledger(visible,o,query,read);
+ }
+ const m=observeSky(state,{...o,query:o.resume?'':query},knowledgeView);
  o.missing=!!((o.focus&&!m.focus)||(o.actor&&!m.actor));
  const plot=constellation(m,o.seats);
  o.seats=plot.seats;o.dates=m.dates;
@@ -125,10 +223,10 @@ export function observatory(state,vs,query,knowledgeView,avatar){
  o.positions=new Map(plot.nodes.map(({uid,x,y})=>[uid,{x,y}]));
  o.move=o.play=false;
  const replay=plot.edges.some(e=>e.bright)?btn('play','▷ 回放','class="ob-replay" aria-label="按传递顺序回放已核实的连线"'):'';
- const html=`<section class="we-observe ${m.detail?'ob-close':''}" aria-label="群星纪事"><div class="ob-map"><div class="ob-night">
-   ${horizon}<div class="ob-crown">✦　${m.detail?'事件近景':'群星纪事'}　✦</div>${replay}${map}
+ const html=`<section class="we-observe ${m.detail?'ob-close':''}" aria-label="群星纪事">${read?openLine(o.resume?"返回时间轴":m.actor?"人物时间轴":m.focus?"这件事的时间轴":"剧情时间轴"):""}<div class="ob-map"><div class="ob-night">
+   ${keepHorizon?'':horizon}<div class="ob-crown">✦　${m.detail?'事件近景':'群星纪事'}　✦</div>${replay}${map}
    <div class="ob-key">◇ 事件　 ━ 亲历　 ┄ 转述　 ┈ 不同版本</div>
- </div>${timeline(m)}</div><aside class="ob-sheet" aria-live="polite">${sheet(m,o)}</aside></section>`;
+ </div>${timeline(m)}</div><aside class="ob-sheet" aria-live="polite">${sheet(m,o,read)}</aside></section>`;
  return {html,filters:catalogue(m,o),count:m.ordered.length};
 }
 export function observeCommand(vs,el){
@@ -136,6 +234,26 @@ export function observeCommand(vs,el){
  const d=el.dataset,key=d.ob;
  o.move=key==='detail'||(o.detail&&key==='home');
  o.play=!!(key==='play'||key==='detail'||d.obPerson||d.obFact||d.obRelated||d.obList);
+ if(key==='timeline'){
+   if(o.resume){Object.assign(o,o.resume);o.resume=null}
+   else o.ledger={person:o.actor||null,event:o.actor?null:o.focus,page:0};
+   return;
+ }
+ if(key==='atlas'){o.ledger=o.steps=null;return}
+ if(o.ledger){
+   const l=o.ledger;
+   if(key==='read-step'){
+     const step=o.steps?.[Number(d.pos)];if(!step)return;
+     o.resume={floor:o.floor??null,ledger:l,focus:o.focus,actor:o.actor,detail:o.detail,part:o.part};o.ledger=o.steps=null;
+     o.focus=step.id;o.actor=step.actor||null;o.floor=step.floor;o.detail=true;o.part=0;
+     return;
+   }
+   if(d.obList==='line-person'){l.person=el.value||null;l.event=null;l.page=0;return}
+   if(key==='all-steps'){l.event=null;l.page=0;return}
+   if(key==='older'||key==='newer'){l.page=Math.max(0,l.page+(key==='older'?1:-1));return}
+   l.page=0;
+ }
+ o.resume=null;
  const position=o.dates.indexOf(o.floor);
  if(d.obTime!==undefined||key==='before'||key==='after'||key==='now'){
    const step=d.obTime!==undefined?Number(el.value):key==='now'?o.dates.length:

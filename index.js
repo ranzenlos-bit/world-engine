@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.5';
+const PLUGIN_VERSION = 'v0.12.6';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -311,7 +311,84 @@ async function ensureExpectSuite() {
         },
       });
       const edit = editApp.createExpectEdit({ host: editHostInst, ui: editUi });
-      expectSuite = { edit, editUi, progress, guide, guideUi: guideUiMod };
+
+      // Author choices are stored separately. Never normalize an outline as a goal.
+      const [outlineApp,outlineUi]=await Promise.all([
+        import(coreUrl('./src/core/application/outline.mjs')),
+        import(coreUrl('./src/ui/outline.mjs')),
+      ]);
+      const outlineDigest=new WeakMap();
+      const outline=outlineApp.createOutline({
+        host:editHostInst,ui:outlineUi.createOutlineUi(),
+        eligible:()=>!nativeDisabled()&&!previewFixture&&settings().interceptorEnabled&&settings().sceneEchoInject,
+        bookList:()=>{
+          if(previewFixture||nativeDisabled())return [];
+          const ctx=ctxInfo(),char=ctx?.characters?.[ctx?.characterId];
+          const embedded=char?.data?.character_book;
+          const bound=char?.data?.extensions?.world;
+          const names=ctx?.getWorldInfoNames?.();
+          const named=[...new Set([bound,...(Array.isArray(names)?names:[])])].filter(n=>typeof n==='string'&&n.trim());
+          return [
+            ...(embedded?[{kind:'embedded',name:'',label:'当前角色卡 · 内嵌世界书'}]:[]),
+            ...named.map(name=>({kind:'named',name,label:(bound===name?'当前角色卡 · ':'')+name})),
+          ];
+        },
+        bookData:async source=>{
+          if(previewFixture||nativeDisabled())return null;
+          const ctx=ctxInfo();
+          if(source.kind==='embedded')return ctx?.characters?.[ctx?.characterId]?.data?.character_book??null;
+          if(source.kind!=='named'||typeof ctx?.loadWorldInfo!=='function')return null;
+          const names=ctx.getWorldInfoNames?.();
+          if(Array.isArray(names)&&!names.includes(source.name)&&ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world!==source.name)return null;
+          let timer;
+          // A stalled host must not stall normal chat.
+          try{
+            const pack=await Promise.race([readNamedBook(ctx,source.name),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1800)})]);
+            return pack?.data??null;
+          }finally{clearTimeout(timer)}
+        },
+        read:()=>peekOwn(peekChatStore(),'storyOutline'),
+        put:(token,next)=>{
+          if(!editHostInst.isSameScope(token)||nativeDisabled())return false;
+          const owner=token.owner;
+          if(owner!==undefined&&(!owner||!graphSource(owner)))return false;
+          if(owner===undefined&&CHAT_KEY in token.chatMetadata)return false;
+          if(!owner&&!next)return false;
+          const target=owner||{state:null,lastGraph:null,summary:'',simLastTurn:-1,simLastScene:''};
+          if(!owner)target.storyOutline=next;
+          const changes=owner?[[target,'storyOutline',next,!next]]:[[token.chatMetadata,CHAT_KEY,target]];
+          if(!publishChanges(changes))return false;
+          revisions.set(target,(revisions.get(target)||0)+1);
+          return true;
+        },
+        stage:(forPrompt=false)=>{
+          const ctx=ctxInfo(),snap=progHostInst.readProgressInput(),store=peekChatStore();
+          if(!snap||!ctx?.chat||!commands||previewFixture||nativeDisabled())return null;
+          const raw=ctx.chat,chat=selectedHistory(raw),s=settings(),p=c.preferences({...store});
+          const epoch=simulationEpoch,visit=commands.captureVisit(ctx),rev=store&&revisions.get(store);
+          const {view,clockWitness}=selectedCalendar(c,outlineApp,snap,store,raw,chat,s,outlineDigest);
+          if(!forPrompt){
+            for(let i=chat.length-1;i>=0;i--){const row=view.selected(i);if(row){view.anchor=row;break}}
+          }
+          const before=forPrompt?null:raw.map(r=>[r,msgText(r),r?.swipe_id,r?.is_user,r?.is_system,r?.extra?.is_hidden]);
+          const sources=()=>JSON.stringify([store?.storyEditions,store?.state?.facts,store?.state?.grants,store?.state?.actors,store?.livingPrefs,ctxInfo()?.chatMetadata?.integrity,
+            clockWitness()]);
+          const proof=forPrompt?null:sources();
+          const state=snap.state||{actors:[],facts:[],grants:[]};
+          view.blocked=text=>{
+            if(p.parallel==='native')return true;
+            const env=c.environment([],chat,p);
+            if(c.restriction(text,{env,p,user:currentUserName(),protectedList:c.protectedNames(state,p,currentUserName()),actions:commands.actions}))return true;
+            return state.facts?.some(f=>f?.isSecret&&f.content&&text.includes(f.content));
+          };
+          view.valid=()=>currentBoot()&&!previewFixture&&visit(ctxInfo())&&simulationEpoch===epoch&&
+            store===peekChatStore()&&(!store||rev===revisions.get(store))&&
+            (forPrompt||raw.length===before.length&&before.every(([r,t,k,u,sys,h],i)=>raw[i]===r&&msgText(r)===t&&r?.swipe_id===k&&
+              r?.is_user===u&&r?.is_system===sys&&r?.extra?.is_hidden===h)&&proof===sources());
+          return view;
+        },
+      });
+      expectSuite = { edit, editUi, progress, guide, outline, guideUi: guideUiMod };
       return expectSuite;
     })().catch(() => {
       expectSuitePromise = null;
@@ -1170,6 +1247,12 @@ async function readBooks(c,{panel=false,join=false}={}){
 }
 
 async function advanceBooks(c,track,state,floor){
+  if(expectSuite?.outline?.follows()){
+    const outline=expectSuite.outline,owner=peekChatStore();
+    const matched=await outline.sync().catch(()=>false);
+    if(!matched||owner!==peekChatStore())return {skipped:'大纲来源已变化或不可用，本次未发送。请先核对来源或暂停大纲。'};
+    track?.(outline.witness());
+  }
   const pack=await readBooks(c);
   if(!pack)return {skipped:'资料或聊天已变化，本次未发送'};
   if(pack.blocked)return {skipped:'内嵌或绑定世界书未读全，请在随身字典查看来源。本次未发送'};
@@ -1278,7 +1361,7 @@ function correctionRows(store=peekChatStore(),chat=ctxInfo()?.chat){
   if(!store||!Array.isArray(chat)||!commands||!core||previewFixture||ctxInfo()?.groupId!=null)return [];
   const {compat,memory}=commands;
   let cfg;
-  return memory.review(chat,store,{
+  return memory.review(store.storyTrips?.length?selectedHistory(chat):chat,store,{
     eligible:m=>!!m&&compat.selected(m)&&!compat.temporary(m)&&!compat.revision(m)?.stopped,
     story:t=>core.extractStoryDigest(t,cfg??=timeContext(store).cfg)
   });
@@ -1307,11 +1390,124 @@ function serviceRow(m){
 function storySpeaker(m){
   return !!m&&!m.is_user&&!m.is_system&&m.role!=='user'&&m.role!=='system'&&!serviceRow(m);
 }
+// Read dates only for the focused star and visible personal versions. No
+// cache survives a render. The cutoff is the observed floor, not today's last row.
+function readMemoryTimes(state,id,floor,views,line=null){
+  try{
+    const raw=ctxInfo()?.chat,store=peekChatStore(),c=core;
+    if(!state||state!==peekChatState()||!currentBoot()||!commands||previewFixture||
+       !Array.isArray(raw)||!raw.length||nativeDisabled())return null;
+    const through=Math.min(floor??raw.length-1,raw.length-1);
+    const chat=selectedHistory(raw),memo=new Map(),digest=new WeakMap();
+    const mutedFloors=new Set(Object.entries(store.storyEditions||{}).filter(([,p])=>p?.muted||p?.ignore).map(([i])=>Number(i)));
+    const at=i=>{
+      if(!Number.isSafeInteger(i)||i<0||i>through||!chat[i]||mutedFloors.has(i))return null;
+      if(memo.has(i))return memo.get(i);
+      memo.set(i,null);
+      const msg=chat[i],time=c.clockInputs(msg),saved=c.clockEntry(state.clock?.timeline?.rows?.[i]);
+      if(time.ambiguous||saved?.issue||saved?.source==='held'||time.zone&&saved?.world&&time.zone!==saved.world||
+         !store.storyEditions?.[i]&&msg.swipes?.length>1)return null;
+      const world=saved?.world||time.zone||'当前世界';
+      const snap={world,floor:i,mutedFloors};
+      const {view}=selectedCalendar(c,commands.outlineTime,snap,store,raw,chat,settings(),digest);
+      const row=view.selected(i),cal=view.calendar;
+      if(!row||cal?.issue==='conflict'||cal?.issue==='world')return null;
+      let date=null;
+      if(cal?.dayFloor===i&&!cal.spans&&(cal.day!=null||cal.date!=null)){
+        const label=commands.outlineTime.calendarLabel({calendar:{day:cal.day,date:cal.date}}).replace(/。$/u,'');
+        date={day:cal.day,date:cal.date,label};
+      }
+      const value={world,date,text:row.text};
+      memo.set(i,value);
+      return value;
+    };
+    const known=line?.known??c.knowledgeView(state,through);
+    if(!line)return commands.chronology.memoryTimes(state,id,through,views,known,at);
+    const page=commands.chronology.memoryPage(state,through,known,at,line);
+    if(floor!=null)return page;
+    const travel=commands.travel.display(store,line.person);
+    if(line.person)return {...page,travel};
+    const env=c.environment([],chat,c.preferences({...store}));
+    const {view}=selectedCalendar(c,commands.outlineTime,{world:env.world,floor:through,mutedFloors},
+      store,raw,chat,settings(),digest);
+    const bindings=commands.planning.actionStarts(state,env,through,known,()=>view);
+    const summary=commands.chronology.waitingTimes(state,env,through,bindings,c.durationLabel);
+    summary.label=commands.outlineTime.calendarLabel({calendar:{day:view.calendar.day,date:view.calendar.date,ms:view.calendar.ms}}).replace(/。$/u,'');
+    summary.conflict=view.calendar.issue==='conflict'||view.calendar.issue==='hour';
+    return {...page,summary,travel};
+  }catch{ return null; }
+}
+
+function selectedCalendar(c,outlineApp,snap,store,raw,chat,s,outlineDigest){
+  const cfg={customStoryTags:parseCustomStoryTags(s),customExcludeTags:[...parseCustomExcludeTags(s),'private_memory'],
+    promptOnlyRegexes:collectPromptOnlyRegexes(s),includeSnapshot:false,includeParallel:false};
+  const rules=JSON.stringify(cfg);
+  const story=(m,i)=>{
+    if(!storySpeaker(m)||m.role==='tool'||m.extra?.isSmallSys||m.extra?.tool_invocations?.length||
+      !commands.compat.selected(m)||commands.compat.temporary(m)||serviceRow(m)||
+      c.isNonStoryReply(msgText(m),m.extra)||c.parallelFloor(m))return '';
+    if(store?.storyEditions?.[i]){
+      const r=commands.pages.inspect(store,raw,i);
+      if(r.changed||r.blocked||r.stopped||r.transaction||r.pendingMvu||r.page?.ignore||r.page?.muted)return '';
+    }
+    const text=msgText(m),cached=outlineDigest.get(m);
+    if(cached?.raw===text&&cached.rules===rules)return cached.value;
+    const value=c.extractStoryDigest(text,cfg).trim();
+    outlineDigest.set(m,{raw:text,rules,value});
+    return value;
+  };
+  // Only read clock inputs for story rows admitted by the same selection
+  // as the outline. A pending user command cannot advance the calendar.
+  const clockAt=(m,i)=>{
+    const prev=chat[i-1],current=c.clockInputs(m,'calendar');
+    const previous=prev?.is_user&&!prev.is_system&&!prev.extra?.is_hidden&&
+      !snap.mutedFloors.has(i-1)&&commands.compat.selected(prev)&&!commands.compat.temporary(prev)&&
+      !c.isNonStoryUserInput(msgText(prev),prev.extra)?c.clockInputs(prev):{};
+    const saved=c.clockEntry(store?.state?.clock?.timeline?.rows?.[i]);
+    const issue=!!(m?.extra?.world_engine_non_story||!commands.compat.selected(m)||commands.compat.temporary(m)||
+      saved?.issue||saved?.source==='held'||saved?.world&&saved.world!==snap.world);
+    if(saved?.cut){
+      const to=commands.travel.iso(store.storyTrips?.find(t=>t.floor===i)?.to);
+      return {current:!current.time&&to?{...current,time:to}:current,previous:{},issue,world:snap.world,cut:true};
+    }
+    return {current,previous,issue,world:snap.world};
+  };
+  const witnesses=new Set();
+  snap.calendarInput=(i,body)=>{
+    const m=chat[i];
+    witnesses.add(i);
+    const observed=clockAt(m,i);
+    const markup=c.clockMarkup(c.graphMarkup(msgText(m)),cfg.customExcludeTags);
+    return observed.cut?observed:outlineApp.observeCalendar(observed,markup,body,c.durationMs);
+  };
+  const view=outlineApp.buildTimeline(snap,chat,story);
+  const clockWitness=()=>[...witnesses].map(i=>clockAt(chat[i],i));
+  return {view,clockWitness};
+}
+
+// This path never reads the player's outline. Only the selected time sources
+// and the actor's own original appointment can constrain a pending action.
+function scheduledActions(c,state,env,floor,chat,track){
+  if(!state.living?.tasks?.some(t=>t?.next&&(t.needsFactId||t.routineFactId||t.deadlineFactId)))return null;
+  return commands.planning.actionStarts(state,env,floor,c.knowledgeView(state,floor),()=>{
+    const raw=ctxInfo()?.chat,store=peekChatStore();
+    if(!raw||!store||chat.length!==raw.length)return null;
+    const mutedFloors=new Set(Object.entries(store.storyEditions||{}).filter(([,p])=>p?.muted||p?.ignore).map(([i])=>Number(i)));
+    const snap={world:env.world,floor,mutedFloors};
+    const scope=selectedCalendar(c,commands.outlineTime,snap,store,raw,chat,settings(),new WeakMap());
+    const input=()=>JSON.stringify([scope.clockWitness(),store.storyEditions]);
+    const proof=input();
+    track(()=>peekChatStore()===store&&input()===proof);
+    return scope.view;
+  });
+}
+
 function selectedHistory(chat){
-  const pages=ctxInfo()?.chatMetadata?.[CHAT_KEY]?.storyEditions;
+  const owner=ctxInfo()?.chatMetadata?.[CHAT_KEY],pages=owner?.storyEditions;
+  const detached=owner?.storyTrips?.length?commands?.travel?.hidden(owner):null;
   // Preserve floor numbers while excluding historical discussions from story-only consumers.
   const skip=m=>m?.extra?.world_engine_non_story===true || core?.isDiscussionRecord(msgText(m),m?.extra);
-  const omitted=(m,i)=>pages?.[i]?.muted || serviceRow(m) || skip(m) ||
+  const omitted=(m,i)=>detached?.(i)||pages?.[i]?.muted || serviceRow(m) || skip(m) ||
     (i>0 && m && !m.is_user && chat[i-1]?.is_user && skip(chat[i-1]));
   if(!chat.some(omitted))return chat;
   return chat.map((m,i)=>omitted(m,i)?{is_system:true,role:'system',mes:''}:m);
@@ -1351,7 +1547,8 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   const since=commands.planning.previousCheck(chatStore(),floor);
   const individual=s.simDepth==='deep';
   const capacity=individual?Math.max(2,Math.min(6,Math.trunc(s.simDeepActors)||3)):Infinity;
-  const rank=options=>commands.planning.rankTasks({...options,capacity});
+  const starts=scheduledActions(c,state,env,floor,chat,track);
+  const rank=options=>commands.planning.rankTasks({...options,capacity,starts});
   const selection=c.choose(state,prefs,pool,chat,currentUserName(),env,floor,rank,commands.actions,since,selectionText);
   // Keep the branch-local index out of prompts and saves. Only count entries.
   l.audit.seedCount=selection.seeds?.length||0;
@@ -1362,6 +1559,8 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   let publicOnly=constrained&&selection.routine.length>0;
   let candidates=constrained?selection.routine:group;
   const ctx=c.policyContext(state,prefs,env,candidates,currentUserName(),commands.actions,chat);
+  ctx.starts=starts;
+  ctx.outlineGuard=expectSuite?.outline?.guard();
   ctx.publicOnly=publicOnly;ctx.correct=correct;ctx.background=snapshot.background;
   ctx.triggers=selection.evidence;
   ctx.reports=selection.reports;
@@ -1410,8 +1609,8 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
     material:ctx.scoped&&!publicOnly?selection.material:null,
     publicBrief:publicOnly?commands.planning.publicBrief(candidates):'',
     provider, state, chat: chat || [], candidates, worldbookDict, floor,
-    summarySoFar: omitDigest?'':chatSummary(),
-    customPrompt: s.simCustomPrompt,
+    summarySoFar: omitDigest?'':[chatSummary(),!ctx.isolated&&!ctx.scoped&&commands.travel.brief(peekChatStore())].filter(Boolean).join('\n'),
+    customPrompt: outlineBackground(s.simCustomPrompt),
     customStoryTags,
     customExcludeTags,
     promptOnlyRegexes,
@@ -1477,6 +1676,10 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
     selection.settleCues(candidates,!!res.partial);
     const done=new Set([...(res.completed||[]),...(res.idle||[]),...(res.unchanged||[])]);
     for(const x of selection.ready){
+      if(x.independent){
+        if(done.has(x.actor.name)||x.actor.lastSimFloor===floor||res.checked?.includes(x.actor.name))starts.checked(x.actor.name,floor);
+        continue;
+      }
       if(x.atDeadline&&x.deadlineOnly&&!res.partial&&(done.has(x.actor.name)||res.checked?.includes(x.actor.name))){
         x.task.checkedDeadline=x.task.deadlineFactId;
         x.task.checkedAt=floor;
@@ -1507,7 +1710,7 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
     const start=batch.calls;
     const mr=await c.runMacroWorldAdvance({
       state:separate,world:env.world,locked:env.locked,visible:c.publicExcerpt(separate,floor),books,chatText:turnDigest,floor,provider:macroProvider,
-      customPrompt:s.simCustomPrompt,fateOmenEnabled:s.macroFateOmenEnabled!==false,
+      customPrompt: outlineBackground(s.simCustomPrompt),fateOmenEnabled:s.macroFateOmenEnabled!==false,
     });
     if(!provider.valid())throw Error('原档已变化');
     if(!mr.ok){
@@ -1551,6 +1754,9 @@ async function loadOperations() {
     import(coreUrl('./src/core/application/actions.mjs')),
     import(coreUrl('./src/core/application/book-sources.mjs')),
     import(coreUrl('./src/ui/book-analysis.mjs')),
+    import(coreUrl('./src/core/domain/memory-time.mjs')),
+    import(coreUrl('./src/core/application/outline.mjs')),
+    import(coreUrl('./src/core/application/rewind.mjs')),
   ]);
 }
 
@@ -1567,7 +1773,7 @@ async function loadBookData(value) {
   return view.sources[embedded?0:1].usable;
 }
 
-function composeOperations(c,[service,host,app,advance,imports,fillApp,account,requests,planning,budgetUI,compat,editions,withdrawal,memory,time,actions,sources,bookUI]) {
+function composeOperations(c,[service,host,app,advance,imports,fillApp,account,requests,planning,budgetUI,compat,editions,withdrawal,memory,time,actions,sources,bookUI,chronology,outlineTime,rewind]) {
   const budget=requests.createBudgetService({
     store:account.createRequestStore(),settings,day:todayKey,save:persistSettings,reconcile:c.reconcileUsage,
   });
@@ -1612,9 +1818,9 @@ function composeOperations(c,[service,host,app,advance,imports,fillApp,account,r
         customExcludeTags:parseCustomExcludeTags(s),promptOnlyRegexes:collectPromptOnlyRegexes(s) });
       const prefs=c.preferences({...chatStore()}),env=c.environment(books,chat,prefs);
       c.remember(state,floor);
-      c.wrapPolicy(provider,state,{...c.policyContext(state,prefs,env,[],currentUserName(),actions,chat),correct,background:pack.background},floor,false);
+      c.wrapPolicy(provider,state,{...c.policyContext(state,prefs,env,[],currentUserName(),actions,chat),outlineGuard:expectSuite?.outline?.guard(),starts:scheduledActions(c,state,env,floor,chat,track),correct,background:pack.background},floor,false);
       return c.runMacroWorldAdvance({state,books,world:env.world,locked:env.locked,visible:c.publicExcerpt(state,floor),chatText:turns.map(t=>t.text||'').join('\n'),
-        floor, provider,customPrompt:s.simCustomPrompt,fateOmenEnabled:s.macroFateOmenEnabled!==false});
+        floor, provider,customPrompt: outlineBackground(s.simCustomPrompt),fateOmenEnabled:s.macroFateOmenEnabled!==false});
     }),
   });
   const bookValue=(obj,book)=>obj&&Object.hasOwn(obj,book)?obj[book]:undefined;
@@ -1659,7 +1865,7 @@ function composeOperations(c,[service,host,app,advance,imports,fillApp,account,r
     const block=c.graphMarkup(raw).match(/<ep_delta>[\s\S]*?<\/ep_delta\s*>/i);
     return block&&c.parseDelta(block[0]);
   });
-  return { captureVisit:host.captureVisit, bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
+  return { travel:rewind.createTravel(c,withdrawal.withdraw,publishChanges), captureVisit:host.captureVisit, chronology,outlineTime,bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
 }
 
 // Only non-business diagnostics can be published outside a successful commit.
@@ -2220,6 +2426,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
     const curState = activeState();
     const perspective = curState && frontPerspective(c,s,curState);
 
+    screenOtherTimes(s,chat);
     // 2. 在插入任何新系统消息之前，先按原楼层索引完成近楼不在场改写与既有系统块遮罩
     if (s.interceptorEnabled) {
       if (!curState) {
@@ -2388,8 +2595,9 @@ function checkAdditional(data,run,ctx,encoding=false) {
      (data.type&&c.isAuxiliaryToolRequest?.({type:run.type})?.isAux) ||
      c.detectNonStoryMode?.({ctx,userInput:lastUserTextFromList(messages),manualOoc:s.oocMode})?.isNonStory)return;
   const current=frontPerspective(c,s,pending.state);
-  if(!current.actorIds.length || current.actorIds.length!==pending.ids.length ||
-     current.actorIds.some(id=>!pending.ids.includes(id)))return;
+  const sameAudience=current.actorIds.length>0&&current.actorIds.length===pending.ids.length&&
+    current.actorIds.every(id=>pending.ids.includes(id));
+  if(!sameAudience&&!ctx.chatMetadata?.[CHAT_KEY]?.storyTrips?.length)return;
   const policy=currentBridgeContext(c).policy;
   if(!encoding&&s.apply===true)commands.memory.onEncode(data,list=>{
     if(promptRun!==run||run.delivery!==pending||run.stopping||list===ctx?.chat)return list;
@@ -2397,6 +2605,8 @@ function checkAdditional(data,run,ctx,encoding=false) {
     checkAdditional({...data,messages:outgoing},run,ctxInfo(),true);
     return outgoing;
   });
+  if(changed.length)screenOtherTimes(s,messages,changed);
+  if(!sameAudience)return;
   const delegated=policy.coopActive&&s.apply===true;
   if((pending.delegated&&!policy.skipHaroPrompts)||(pending.yielded&&!policy.yieldFloorMask)){
     for(const [i,m] of messages.entries()){
@@ -2406,7 +2616,7 @@ function checkAdditional(data,run,ctx,encoding=false) {
   if(!changed.length&&(!delegated||pending.checked))return;
   const context={throughFloor:pending.length-1,shots:current.shots,liveInput:lastUserTextFromList(ctx.chat),
     memorySources:currentMemorySources(c),tableSources:pending.tables?.(),
-    history:s.maskAbsentFloors===false?null:ctx.chat.map(m=>m&&!m.extra?.is_hidden&&commands.compat.selected(m)?m:null),
+    history:s.maskAbsentFloors===false?null:(ctx.chatMetadata?.[CHAT_KEY]?.storyTrips?.length?selectedHistory(ctx.chat):ctx.chat).map(m=>m&&!m.extra?.is_hidden&&commands.compat.selected(m)?m:null),
     correct:correctionsFor(pending.state,pending.ids)?.revise,
   };
   const plan=changed.length?commands.memory.screenAdditional(c,pending.state,pending.ids,messages,changed,s,policy,context)
@@ -2475,6 +2685,20 @@ function stopBeforeSend(data){
 }
 
 const requestedShotEvidence=new WeakMap();
+function screenOtherTimes(s,messages,changed=null){
+  const store=peekChatStore(),ctx=ctxInfo();
+  if(!store?.storyTrips?.length||!s.apply||!s.interceptorEnabled||previewFixture||ctx?.groupId!=null)return;
+  commands.travel.mask(store,ctx.chat,messages,timeContext(store,s).cfg,changed);
+}
+
+function watchTravelOnly(c,s,state,messages,run,policy){
+  const ctx=ctxInfo(),store=ctx?.chatMetadata?.[CHAT_KEY];
+  if(!s.apply||!s.interceptorEnabled||!state||!store?.storyTrips?.length||state!==store.state||
+     !run||run!==promptRun||run.epoch!==simulationEpoch||!run.matches(ctx)||run.type!=='normal'||
+     run.chatId!==ctx.chatId||ctx.groupId!=null||previewFixture||run.stopping)return;
+  armDelivery(c,run,state,{actorIds:[]},messages,null,policy);
+}
+
 function finalMemory(c,s,state,perspective,messages,policy,run) {
   const ctx=ctxInfo(), liveInput=lastUserTextFromList(ctx?.chat);
   const current=run && run===promptRun && run.matches(ctx) &&
@@ -2484,7 +2708,7 @@ function finalMemory(c,s,state,perspective,messages,policy,run) {
     : '';
   const tableSources=current?run.tables?.():undefined;
   const history=current && s.maskAbsentFloors!==false && !policy.yieldFloorMask && Array.isArray(ctx?.chat)
-    ? ctx.chat.map(m=>m && !m.extra?.is_hidden && commands.compat.selected(m)?m:null) : undefined;
+    ? (ctx.chatMetadata?.[CHAT_KEY]?.storyTrips?.length?selectedHistory(ctx.chat):ctx.chat).map(m=>m && !m.extra?.is_hidden && commands.compat.selected(m)?m:null) : undefined;
   const plan=commands.memory.screen(c,state,perspective.actorIds,messages,s,policy,{
     liveInput,history,tableSources,throughFloor:ctx?.chat?.length-1,memorySources:currentMemorySources(c),correct:current?correctionsFor(state,perspective.actorIds)?.revise:null
   });
@@ -2582,7 +2806,10 @@ function remind(c,s,plan,ids,messages,frame){
     customStoryTags:parseCustomStoryTags(s),customExcludeTags:[...parseCustomExcludeTags(s),'private_memory'],
     includeSnapshot:false,includeParallel:false,promptOnlyRegexes:collectPromptOnlyRegexes(s),
   });
-  const raw=commands.memory.reminder(c,store,s,ids,messages,ctxInfo().chat,lastUserTextFromList(ctxInfo().chat),used,selected,story,option?.body,stage?.scene);
+  const chat=ctxInfo().chat,input=lastUserTextFromList(chat);
+  const past=store?.storyTrips?.length?commands.travel.personal(store,ids,input):'';
+  const raw=commands.memory.reminder(c,store,s,ids,messages,store?.storyTrips?.length?selectedHistory(chat):chat,input,used,selected,story,
+    option?.body||(past&&(!stage?.scene||stage.scene.clean(past))?past:''),stage?.scene);
   const body=raw&&s.apply?correctionsFor(store?.state,ids)?.revise(raw)??raw:raw;
   if(!body)return;
   const before=messages.length;
@@ -2685,6 +2912,35 @@ function insertPromptSystem(messages, text, marker) {
  * 改为在 CHAT_COMPLETION_PROMPT_READY 里一次性完成：清理历史建图块 → 逐句遮罩 → 注入回响/世界动态/建图规则。
  * 限制：仅支持聊天补全类 API；近楼不在场改写依赖原始楼层索引，脚本版不启用。
  */
+
+// Final ordinary reply only. Do not store scene directions as world facts or stage-one history.
+function offerOutline(c,s,messages,frame,run,eventData){
+  try{
+    if(!run||run.outlineReady===false||run!==promptRun||run.type!=='normal'||run.stopping||run.epoch!==simulationEpoch||
+       !run.matches(ctxInfo())||previewFixture||!currentBoot()||nativeDisabled()||
+       !s.interceptorEnabled||!s.sceneEchoInject||eventData?.quiet||eventData?.isQuiet||
+       eventData?.dryRun||eventData?.type&&eventData.type!=='normal'||!expectSuite?.outline?.enabled())return;
+    const ctx=ctxInfo(),user=ctx.chat.at(-1),input=msgText(user);
+    if(!user?.is_user||user.is_system||user.extra?.is_hidden||serviceRow(user)||
+       !commands.compat.selected(user)||commands.compat.temporary(user)||
+       matchesOffstage(user)||c.isNonStoryUserInput(input,user.extra)||!input.trim()||
+       !messages.some(m=>m?.role==='user'&&!m.injected&&typeof m.content==='string'&&m.content.includes(input.trim())))return;
+    const line=expectSuite.outline.prompt(input);
+    if(!line||messages.some(m=>m?.role==='system'&&m.content===line))return;
+    const cap=Number(peekChatStore()?.livingPrefs?.budget)||({compact:2000,standard:6000,detailed:12000})[s.echoDensity]||6000;
+    if((run.feedback?.used||0)+line.length>cap)return;
+    if(frame)c.catgod.place(messages,frame,[{body:line}]);
+    else insertPromptSystem(messages,line,null);
+    const added=messages.find(m=>m?.role==='system'&&m.content===line);
+    if(added)issuedReminders.set(added,line);
+  }catch{/* A missing or incompatible outline must not interrupt the user's message. */}
+}
+
+// No plot text or future facts go to offstage actors.
+function outlineBackground(custom){
+  if(!expectSuite?.outline?.enabled())return custom;
+  return ['本档有玩家大纲。不要在后台代替玩家完成会面、回应或关键剧情。只写独立行动和可逆准备，关键决定留给前台。',custom].filter(Boolean).join('\n');
+}
 async function runScriptModePromptStage(messages, eventData = null) {
   const s = settings();
   // Even with every prompt feature off, simulation still consumes replies.
@@ -2739,6 +2995,8 @@ async function runScriptModePromptStage(messages, eventData = null) {
   const curState = activeState();
   const perspective = curState && frontPerspective(c,s,curState);
 
+  screenOtherTimes(s,messages);
+  if(!perspective?.actorIds?.length)watchTravelOnly(c,s,curState,messages,generation,policy);
   let plan;
   const report = {
     at: stamp(), type: 'script-mode', skipped: null, blocks: [],
@@ -2811,6 +3069,7 @@ async function runScriptModePromptStage(messages, eventData = null) {
   if (frame) c.catgod.place(messages,frame,issued);
   addPersonalShots(c,s,curState,perspective,messages,frame,plan);
   remind(c,s,plan,perspective?.actorIds,messages,frame);
+  offerOutline(c,s,messages,frame,run,eventData);
 
   Object.assign(report, graphRuleCheck(messages, rule));
   s.lastReport = report;
@@ -2837,6 +3096,12 @@ async function onChatCompletionPromptReady(eventData) {
   }
   const s = settings();
   if(promptRun){delete promptRun.receipt;delete promptRun.delivery;}
+  if(promptRun?.type==='normal'&&expectSuite?.outline?.follows()&&s.interceptorEnabled&&s.sceneEchoInject){
+    const run=promptRun,ctx=ctxInfo(),last=ctx.chat?.at(-1),body=msgText(last);
+    run.outlineReady=await expectSuite.outline.sync().catch(()=>false);
+    if(run!==promptRun||!run.matches(ctxInfo())||run.stopping||run.epoch!==simulationEpoch||
+       last!==ctxInfo().chat?.at(-1)||body!==msgText(last))return;
+  }
   if (SCRIPT_MODE) {
     const scriptRun=promptRun;
     if(scriptRun)delete scriptRun.feedback;
@@ -2908,9 +3173,11 @@ async function onChatCompletionPromptReady(eventData) {
         ? pending.issued.find(b=>b.rule)?.proof : null;
       observe={body:expected,origin:rule?'native':'unobserved',proof};
     }
+    screenOtherTimes(s,messages);
     if (!s.interceptorEnabled) { if (rule) paintReport(); return; }
     const curState = activeState();
     if (!curState) {
+      offerOutline(c,s,messages,frame,run,eventData);
       if (rule) paintReport();
       diagTraceSuite?.collector?.recordSkipCheck(run?.traceTicket, { stageKind: 'final_check', reason: 'no_graph', perspectiveKind: 'none', audience: 0 });
       return;
@@ -2919,6 +3186,8 @@ async function onChatCompletionPromptReady(eventData) {
     const perspective = frontPerspective(c,s,curState);
 
     if (!perspective.actorIds.length) {
+      watchTravelOnly(c,s,curState,messages,run,policy);
+      if(!perspective.provisional)offerOutline(c,s,messages,frame,run,eventData);
       s.lastReport = {
         ...(s.lastReport || { at: stamp(), type: 'prompt-ready' }),
         skipped: perspective.skipped,
@@ -2932,7 +3201,7 @@ async function onChatCompletionPromptReady(eventData) {
     const plan=finalMemory(c,s,curState,perspective,messages,policy,run);
     addPersonalShots(c,s,curState,perspective,messages,frame,plan);
     remind(c,s,plan,perspective.actorIds,messages,frame);
-    if(!plan.memoryStop)finalFeedback(messages,run);
+    if(!plan.memoryStop){offerOutline(c,s,messages,frame,run,eventData);finalFeedback(messages,run)}
     diagTraceSuite?.collector?.recordSourceAndPerspective(run?.traceTicket, {
       blocks: plan.blocks.length,
       perspectiveKind: perspective.kind,
@@ -3124,23 +3393,41 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   const feedbackReceipt=promptRun?.matches(ctxInfo())&&promptRun.epoch===simulationEpoch?promptRun.receipt:null;
   const receipt={committed:false};
   async function finishLocal(selected,version,current){
+    let jump=receipt.jump;
+    if(!jump&&first&&timed&&digest&&!receipt.committed&&!version.page.ignore&&!version.page.muted&&ctx.groupId==null&&current()){
+      jump=commands.travel.step(store,chat,idx,digest,currentUserName(),timeContext(store,s));
+      if(jump){
+        receipt.jump=jump;
+        if(jump.blocked){
+          noDispatch=true;
+          noteReceipt(store,idx,'时间切换未完成，旧记录保留。请核对历史或存档大小。');
+          rec.fault=true;
+          return;
+        }
+        retainedHistory.delete(store);
+        revisions.set(store,(revisions.get(store)||0)+1);
+        expectSuite?.progress?.invalidate?.();
+        noDispatch=true;
+      }
+    }
     const pending={floor:idx,epoch:simulationEpoch,finishLocal};
     if(first&&timed&&!version.page.ignore)rec.receiving=pending;
     try{
       if(!receipt.committed)await onMessageReceived(idx,{receiptFloor:idx,offstage,edition:version.page,receipt});
       if(!current())return;
       if(first && (valid||timed) && (store.state||timed) && store===chatStore() && ctxInfo()?.chat?.[idx]===selected){
-        const measured=timed&&commands.clock.record(store.state,chat,idx,version,timeContext(store,s));
+        const measured=timed&&commands.clock.record(store.state,chat,idx,version,{...timeContext(store,s),jump});
         const state=measured||store.state;
-        if(measured&&!version.page.muted){
+        if(state?.clock?.timeline?.rows?.[idx]?.departure)noDispatch=true;
+        if(measured&&!version.page.muted&&!jump){
           c.receiveMail(state,idx,commands.actions);
           const earlier=chat[idx-1],input=earlier?.is_user&&!earlier.is_system&&!earlier.extra?.is_hidden&&
             !c.isNonStoryUserInput(msgText(earlier),earlier.extra)?msgText(earlier):'';
           commands.actions.observe(state,idx,digest,input,currentUserName());
         }
-        if(timed&&state?.living&&!version.page.muted)confirmFeedback(feedbackReceipt,state,chat,idx,digest||loose&&c.relaxedStory(text,cfg)||'',commands.actions);
+        if(!jump&&timed&&state?.living&&!version.page.muted)confirmFeedback(feedbackReceipt,state,chat,idx,digest||loose&&c.relaxedStory(text,cfg)||'',commands.actions);
         if(valid&&state){
-          c.noteContact(state,chat,idx,currentUserName(),m=>c.selectionText(m,cfg));
+          c.noteContact(state,store.storyTrips?.length?selectedHistory(chat):chat,idx,currentUserName(),m=>c.selectionText(m,cfg));
           for(const ev of state.macroWorld?.events||[]){
             const proof=state.facts.filter(f=>f.floor===idx&&(f.content?.includes(ev.title)||ev.factions?.some(n=>f.content?.includes(n))));
             if(proof.length)ev.interventions=[...(ev.interventions||[]),...proof.map(f=>({floor:idx,id:f.id,text:f.content.slice(0,100)}))].slice(-6);
@@ -3391,6 +3678,7 @@ function timeContext(store,s=settings()){
 function prepareGraphChange(i,action){
   const ctx=ctxInfo(),store=ctx?.chatMetadata?.[CHAT_KEY],chat=ctx?.chat,m=chat?.[i];
   const restore=action==='restore', {pages,clock}=commands;
+  if(commands.travel.hidden(store)(i))return {text:'第 '+i+' 楼属于另一段时间线，不能将其建图块写入当前图谱。'};
   const stale='聊天或选稿有变化，请重新核对。';
   function selection(){
     if(!m||!store?.state||!store.storyEditions?.[i]||previewFixture||!currentBoot()||
@@ -3460,14 +3748,44 @@ function latestGraphFloor(){
 
 function withdrawRevision(store,index,tail=false,view=null,prior=null,firstTimed=false,extra=[]){
   const state=store.state, s=settings();
-  let next=state?cloneGraph(state):null;
+  const undo=commands.travel.unwind(store,index,tail,index===ctxInfo().chat.length-1);
+  if(undo?.archived){
+    if(!publishChanges([[store,'storyTrips',undo.list],...extra]))throw Error('无法安全更新历史时间线');
+    revisions.set(store,(revisions.get(store)||0)+1);
+    retainedHistory.delete(store);
+    return {archived:true};
+  }
+  let next=undo?.state||(state?cloneGraph(state):null);
+  if(undo&&!undo.priorLine){prior=null;firstTimed=!!view}
   const outcome=next?commands.withdraw(core,next,index,tail):{};
   retainedHistory.delete(store);
-  if(view && !view.page.muted && (prior||firstTimed) && !ctxInfo().chat[index]?.is_user)
-    next=commands.clock.record(next,ctxInfo().chat,index,view,timeContext(store,s),prior)||next;
+  const host=ctxInfo(),chat=host.chat;
+  let tripList=undo?.list,recut=false;
+  if(view && !view.page.muted && (prior||firstTimed) && !chat[index]?.is_user){
+    const timing=timeContext(store,s);
+    // An MVU correction and a swipe both enter here. Re-evaluate the
+    // selected action against the pre-cut graph before measuring this row.
+    if(!tail&&index===chat.length-1&&!view.blocked&&!view.page.ignore&&
+       host.groupId==null&&storySpeaker(chat[index])&&commands.compat.selected(chat[index])&&
+       !commands.compat.temporary(chat[index])&&(s.autoGraph||s.simEnabled)){
+      const digest=core.extractStoryDigest(core.receiptText(msgText(chat[index])),timing.cfg);
+      const draft={state:next,storyTrips:tripList??store.storyTrips,
+        storyEditions:{...store.storyEditions,[index]:view.page}};
+      const jump=commands.travel.step(draft,chat,index,digest,currentUserName(),timing);
+      if(jump?.blocked)throw Error('当前时间边界无法重算');
+      if(jump){
+        next=draft.state;tripList=draft.storyTrips;timing.jump=jump;
+        recut=true;prior=null;
+      }
+    }
+    const measured=commands.clock.record(next,chat,index,view,timing,prior);
+    if(recut&&!measured)throw Error('无法同时保存时间与本次选稿');
+    next=measured||next;
+  }
+  if(tripList)extra=[...extra,[store,'storyTrips',tripList]];
   if(next)commands.actions.refreshMail(next,ctxInfo().chat.length-1,false);
   const report=store.lastSimReport;
-  const invalid=outcome.touched||outcome.limited||store.simLastTurn>=index||
+  const invalid=recut||!!undo||outcome.touched||outcome.limited||store.simLastTurn>=index||
     (report?.ok&&report?.floor>=index)||
     Boolean(store.summary&&!Number.isInteger(report?.floor)&&!(store.simLastTurn>=0));
   const failedOld=!invalid&&report?.ok===false&&report.floor>=index;
@@ -3617,7 +3935,14 @@ async function onRevision(messageId,kind='edit',moved=null) {
   simulationEpoch++;
   try{
     // An old operation may finish billing, but cannot publish into this page.
-    withdrawRevision(store,index,false,view,prior,firstTimed);
+    const outcome=withdrawRevision(store,index,false,view,prior,firstTimed);
+    if(outcome.archived){
+      delete view.page.confirmed;
+      pages.save(store,index,view.page,m);
+      rec.fault=false;
+      noteReceipt(store,index,'仅更新旧时间线的选稿记录，当前图谱未切换');
+      return;
+    }
     pages.save(store,index,view.page,m);
     if(!view.page.muted&&storySpeaker(m)&&!view.blocked&&!core.onlyPayload(core.receiptText(msgText(m)))&&
        (settings().autoGraph||currentBridgeContext(core).policy.parseHaroDelta)){
@@ -3711,7 +4036,7 @@ function watchSelectedRows(){
     for(const key of keys){
       if(chatStore()!==store||ctxInfo()?.chat!==ctx.chat)return;
       const i=Number(key);
-      if(ctx.chat[i]&&(pages.inspect(store,ctx.chat,i).changed||commands.clock.needsRefresh(store,ctx.chat,i)))await onRevision(i,'reload');
+      if(ctx.chat[i]&&(pages.inspect(store,ctx.chat,i).changed||commands.clock.needsRefresh(store,ctx.chat,i,true)))await onRevision(i,'reload');
     }
   })();
 }
@@ -3798,6 +4123,53 @@ const TEMPLATE = `
         <div class="we-expect-panel-actions">
           <button type="button" class="menu_button menu_button_small" id="we-expect-goto-policy">定位本档保护设置 →</button>
         </div>
+        <details id="we-outline" class="we-box we-outline">
+          <summary>按大纲走 <span class="we-note" id="we-ol-badge">可选 · 仅本档</span></summary>
+          <div class="we-ol-body">
+            <div>粘贴大纲，每幕一行。也可以选世界书条目，跟随原文。普通期望只帮你挑线索，大纲会要求正文按你指定的顺序演出。</div>
+            <div class="we-ol-source">
+              <div class="we-ol-ops">
+                <button id="we-ol-books" type="button" class="menu_button" aria-controls="we-ol-picker" aria-expanded="false">从世界书选择</button>
+                <button id="we-ol-manual" type="button" class="menu_button" hidden>改用粘贴</button>
+              </div>
+              <div id="we-ol-picker" hidden>
+                <label for="we-ol-book">选择世界书</label>
+                <select id="we-ol-book" class="text_pole"></select>
+                <label for="we-ol-entry">选择一条大纲</label>
+                <select id="we-ol-entry" class="text_pole"></select>
+                <div class="we-note">建议把专用大纲条目在酒馆中停用，避免整篇剧情提前进入正文。此处只读，不改变原书开关。</div>
+              </div>
+              <div id="we-ol-source" class="we-note" role="status" aria-live="polite"></div>
+            </div>
+            <textarea id="we-ol-text" class="text_pole" aria-label="本档剧情大纲" rows="5" maxlength="12000" placeholder="第二天，我收到哥哥的信。&#10;第三天，哥哥来面包店和我重逢。"></textarea>
+            <div class="we-note">先免费预览，再选起点。启用后普通正文会附带当前幕的编排要求，可能增加输入用量。原卡与保护仍生效，玩家可以主动改道。模型仍可能写偏。</div>
+            <div class="we-ol-ops">
+              <button id="we-ol-preview" class="menu_button we-btn-primary" type="button">本地预览 · 免费</button>
+              <button id="we-ol-pause" class="menu_button" type="button" hidden>暂停大纲</button>
+              <button id="we-ol-delete" class="menu_button" type="button" hidden>移除大纲</button>
+            </div>
+            <details><summary>旧档从哪一幕继续？可选 AI 分析</summary>
+              <p class="we-note">只发送下方预览中的大纲和相关公开事实。结果只供核对，可能收费。</p>
+              <div class="we-ol-ops"><select id="we-ol-channel" class="text_pole" aria-label="大纲分析通道">
+                <option value="">请选择通道</option><option value="main">主 API</option><option value="side">副 API</option></select>
+                <button id="we-ol-quote" type="button" class="menu_button">预览外发与费用</button>
+              </div>
+              <div id="we-ol-confirm" hidden>
+                <pre id="we-ol-out"></pre><div id="we-ol-cost"></div>
+                <button type="button" id="we-ol-send" class="menu_button" disabled>确认分析一次</button>
+              </div>
+            </details>
+            <div id="we-ol-status" class="we-note" role="status" aria-live="polite"></div>
+            <div id="we-ol-report"></div>
+            <div id="we-ol-review" hidden>
+              <label for="we-ol-start">从哪一幕继续</label>
+              <select id="we-ol-start" class="text_pole"></select>
+              <div class="we-note">指定起点只调整续接位置，不会让前文自动成真。确认后会替换本档原大纲。</div>
+              <button id="we-ol-apply" type="button" class="menu_button we-btn-primary">确认并启用</button>
+              <button id="we-ol-cancel" type="button" class="menu_button">取消</button>
+            </div>
+          </div>
+        </details>
         <div id="we-expect-edit-root">
           <div class="we-expect-modes" role="group" aria-label="填写方式">
             <button type="button" class="menu_button menu_button_small" id="we-expect-mode-smart" aria-pressed="true">智能整理</button>
@@ -4579,7 +4951,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.5</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.6</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -4845,7 +5217,7 @@ async function buildPanel() {
       ...(Number.isInteger(a.seedCount)?['本轮可追踪线索 '+a.seedCount+' 条（不代表已发生后续）']:[]),
       ...(a.decisions||[]),'待传播 '+((l?.signals?.filter(x=>!x.delivered&&!Number.isSafeInteger(x.suggestedAt)).length||0)+(l?.mail?.length||0))+' ｜ 待核实 '+(l?.review?.length||0),
       ...(l?.review||[]).slice(-3).map(x=>'#'+x.floor+' '+x.reason+' '+x.detail),
-      ...commands.clock.describe(store.state),...(recoveryNote(store.state)?[recoveryNote(store.state)]:[]),
+      ...commands.clock.describe(store.state),...commands.travel.display(store),...(recoveryNote(store.state)?[recoveryNote(store.state)]:[]),
       '最近注入 '+injected+' 字符（约 '+Math.ceil(injected*0.8)+' Token）',a.preview||''].join('\n'));
     try { expectEntry?.refreshPanel?.(); } catch { /* ignore */ }
   };
@@ -5107,6 +5479,7 @@ async function buildPanel() {
         query: q,
         personaName: previewFixture ? '' : currentUserName(),
         avatarResolver: avResolver,
+        readMemoryTimes:(id,limit,views,line)=>readMemoryTimes(st,id,limit,views,line),
         onInspectActor: jumpToActorPerspective,
         onEditAvatar: openAvatarEditor,
         onDeleteActor: openDeleteActorConfirm,
@@ -5254,7 +5627,7 @@ async function buildPanel() {
       if(!currentBoot()||previewFixture||ctx?.groupId!=null)return {blocked:true};
       if(!store?.state)return {empty:true};
       const cfg=timeContext(store,s).cfg;
-      return recap.readReflections({store,chat:ctx.chat,user:currentUserName(),core:c,
+      return recap.readReflections({store,chat:store.storyTrips?.length?selectedHistory(ctx.chat):ctx.chat,user:currentUserName(),core:c,
         pages:commands.pages,compat:commands.compat,story:t=>c.extractStoryDigest(t,cfg)});
   }
   refs = {
@@ -5329,6 +5702,7 @@ async function buildPanel() {
         onRemove:(id,tok)=>suite.edit.manualRemove(id,tok),
       });
       suite.edit.refresh();
+      suite.outline.mount($root[0]);
     }
     void ensureDiagExport($root[0]);
   }catch{/* ignore */}
@@ -5484,7 +5858,16 @@ async function buildPanel() {
     if (!st || !pendingDeleteActorId) return;
     const blockFuture = $root.find('#we-del-actor-block').prop('checked') === true;
     const removedId = pendingDeleteActorId;
+    const store=peekChatStore();
+    const snapshots=store?.state===st&&store.storyTrips;
+    if(snapshots?.length&&!writableField(store,'storyTrips'))return;
+    const scrub=snapshots?.length?cloneGraph(snapshots):null;
+    if(scrub)for(const trip of scrub){
+      if(trip.before.actors.some(a=>a.id===removedId))c.removeActor(trip.before,removedId,{blockFuture});
+      trip.memory=[];trip.leads=[];
+    }
     const res = c.removeActor(st, removedId, { blockFuture });
+    if(res.ok&&scrub)store.storyTrips=scrub;
     pendingDeleteActorId = null;
     $root.find('#we-del-actor-box').hide();
     if (!res.ok) return;
@@ -5652,7 +6035,7 @@ async function buildPanel() {
     simulationEpoch++;
     const cleared=chatStore();
     refs?.graphTools?.clear();refs?.corrections?.clear();
-    if(cleared){cleared.summary='';delete cleared.memoryDecisions;delete cleared.storyEditions;delete cleared.revisionImpact;delete cleared.lastCycle;delete cleared.lastSimReport;delete cleared.simLastTurn;delete cleared.simLastScene;}
+    if(cleared){delete cleared.storyTrips;cleared.summary='';delete cleared.memoryDecisions;delete cleared.storyEditions;delete cleared.revisionImpact;delete cleared.lastCycle;delete cleared.lastSimReport;delete cleared.simLastTurn;delete cleared.simLastScene;}
     s.simLastResult=null;s.simLastSkip=null;
     saveChatState(null, null);
     persistSettings();
@@ -6795,6 +7178,11 @@ async function buildPanel() {
     const next=cloneGraph(base),stats=commands.prune(c,next,currentUserName(),all);
     if(!stats.removedFacts&&!all)return stats;
     const changes=Object.keys(next).map(k=>[base,k,next[k]]);
+    if(owner.storyTrips?.length){
+      const archives=cloneGraph(owner.storyTrips);
+      for(const trip of archives){commands.prune(c,trip.before,currentUserName(),all);trip.memory=[];trip.leads=[]}
+      changes.push([owner,'storyTrips',archives]);
+    }
     if(!publishChanges([...changes,[owner,'lastSimReport',null],[owner,'summary','']]))return;
     s.simLastResult=null;simulationEpoch++;revisions.set(owner,(revisions.get(owner)||0)+1);
     return stats;
@@ -7313,6 +7701,7 @@ function installHooks() {
   es.on(et.CHARACTER_MESSAGE_RENDERED||'character_message_rendered',onChangedRow);
   for(const name of ['WORLDINFO_UPDATED','WORLDINFO_SETTINGS_UPDATED','CHARACTER_EDITED']){
     es.on(et[name]||name.toLowerCase(),book=>{
+      try{expectSuite?.outline?.bookChanged(name==='WORLDINFO_UPDATED'&&typeof book==='string'?book:'',name==='CHARACTER_EDITED')}catch{/* recheck before use */}
       if(name==='WORLDINFO_UPDATED'&&typeof book==='string'){
         const current=ctxInfo();
         const bound=current?.characters?.[current.characterId]?.data?.extensions?.world;
@@ -7329,6 +7718,7 @@ function installHooks() {
       const visit=++expectVisit;
       expectGenerating=false;
       expectEntry?.invalidate('chat-changed');
+      expectSuite?.outline?.reset();
       expectSuite?.edit?.invalidate('chat-changed');
       expectSuite?.progress?.invalidate();
       const prevS = peekSettings();
@@ -7376,6 +7766,7 @@ function installHooks() {
         }
       } catch { /* ignore */ }
       try { refs?.refresh?.(); refs?.refreshBooks?.(); updateChrome(); } catch { /* ignore */ }
+      try{expectSuite?.outline?.refresh()}catch{/* not ready */}
       checkExpectEntry(visit);
     });
   }
@@ -7669,7 +8060,7 @@ jQuery(async () => {
     }
     try { updateChrome(); } catch { /* ignore */ }
     checkExpectEntry();
-    void ensureExpectSuite();
+    void ensureExpectSuite().then(suite=>suite?.outline?.refresh()).catch(()=>{});
     void ensureDiagTrace();
   } catch (e) {
     if(!currentBoot()) return;

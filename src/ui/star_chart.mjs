@@ -100,7 +100,7 @@ const scenery=parchment();
 
 const positions=[[50,51],[14,43],[32,15],[68,15],[86,43],[72,76],[28,76]];
 const slotOrder=[[0],[0,1],[0,1,4],[0,1,3,5],[0,2,3,5,6],[0,1,2,3,4,6],[0,1,2,3,4,5,6]];
-function visual(cast,selected,info,places,route){
+function visual(cast,selected,info,places,route,keepPlate){
   const focused=selected&&selected.id!==cast[0].id;
   const coords=new Map(cast.map((item,i)=>[item.id,positions[slotOrder[cast.length-1][i]]]));
   const links=[], list=[];
@@ -131,10 +131,10 @@ function visual(cast,selected,info,places,route){
     const cx=(u+x)/2+(v-y)*offset,cy=(v+y)/2+(x-u)*offset;
     const d=`M${u} ${v}Q${cx} ${cy} ${x} ${y}`;
     links.push(`<g class="folio-ray ${highlight?'traced':''}" stroke="${col}" opacity="${focused&&!highlight?'.34':1}">
-      <path d="${d}" opacity=".8" stroke="#f1e3bc" stroke-width="5"/><path class="we-sk-ray" data-to="${esc(n.id)}" data-ends="${u},${v},${cx},${cy},${x},${y}" data-depth="${depth(n)}" data-kind="${kind}" d="${d}" stroke-width="${highlight?2.7:1.8}" stroke-linecap="round" stroke-dasharray="${kind==='report'?'7 4':kind==='partial'?'1 6':'none'}"/>
+      <path d="${d}" opacity=".8" stroke="#f1e3bc" stroke-width="5"/><path class="we-sk-ray" data-to="${esc(n.id)}" data-bend="${offset}" data-ends="${u},${v},${cx},${cy},${x},${y}" data-depth="${depth(n)}" data-kind="${kind}" d="${d}" stroke-width="${highlight?2.7:1.8}" stroke-linecap="round" stroke-dasharray="${kind==='report'?'7 4':kind==='partial'?'1 6':'none'}"/>
       <path transform="translate(${(x+u+2*cx)/4} ${(y+v+2*cy)/4}) rotate(${Math.atan2(y-v,x-u)*180/Math.PI})" d="${info?'M-1.1 -1 1.1 0 -1.1 1 -.5 0Z':'M-1 0 0 .7 1 0 0 -.7Z'}" fill="${col}" stroke-width=".6"/></g>`)
   }
-  return `<div class="we-sk-world">${scenery}<div class="we-sk-plot">${dial}<svg aria-hidden="true" class="we-sk-lines" fill="none" viewBox="0 0 100 100" preserveAspectRatio="none">${links.join('')}</svg><div aria-hidden="true" class="we-sky-lights"></div>${list.join('')}</div></div>`
+  return `<div class="we-sk-world">${keepPlate?'':scenery}<div class="we-sk-plot">${keepPlate?'':dial}<svg aria-hidden="true" class="we-sk-lines" fill="none" viewBox="0 0 100 100" preserveAspectRatio="none">${links.join('')}</svg><div aria-hidden="true" class="we-sky-lights"></div>${list.join('')}</div></div>`
 }
 const button=(act,label,attr='')=>`<button type="button" data-sky="${act}" ${attr}>${label}</button>`;
 function helper(actor,center){
@@ -152,7 +152,7 @@ function recordLabel(n,all){
   const source=all.find(a=>a.id===n.via);
   return `<div class="we-sk-record"><strong>${esc(n.label)}</strong><span>${esc(n.subtitle)}</span>${source?' · 来自 '+esc(source.label):''}${Number.isFinite(n.view?.grant?.knownAtFloor)?' · #'+n.view.grant.knownAtFloor:''}</div>`
 }
-export function closeView(layout,state,vs,knowledge){
+export function closeView(layout,state,vs,knowledge,keepPlate=false){
   const info=vs.mode==='epistemic', actors=layout.nodes.filter(n=>n.kind==='actor');
   const facts=layout.nodes.filter(n=>n.kind==='fact').sort((a,b)=>Number(b.matched)-Number(a.matched)||(b.floor??-1)-(a.floor??-1));
   const center=info?facts.find(f=>f.id===vs.event)||facts[0]:layout.focusActor;
@@ -190,7 +190,7 @@ export function closeView(layout,state,vs,knowledge){
     <div>实线表示亲历，虚线表示有来源的转述，点线表示不同版本。仅展示当前页可核实的连线。未连线不代表不知情。</div>
     ${all.filter(n=>n.view).map(n=>recordLabel(n,all)).join('')}</details>`:'';
   return `<section class="we-sk folio-plate" data-view="${info?'news':'ties'}" aria-label="星空观测台">
-    <div class="we-sk-scene">${visual(cast,node,info,info&&vs.showPlaces,seen)}
+    <div class="we-sk-scene">${visual(cast,node,info,info&&vs.showPlaces,seen,keepPlate)}
       <div class="we-sk-top"><span>${info?'知情流转图':'人物关系图'}</span>${pager}</div>
       <div class="voy-mapkey" aria-label="连线图例">${info?'<i></i>亲历<i></i>转述<i></i>不同版本':'点人物看交集　·　'+all.length+' 人'}</div>
       <div class="we-sk-bottom">${button('play',info?'▷ 回放本页':'▷ 点亮关系')}${button('full','展开全图 ↗')}</div>

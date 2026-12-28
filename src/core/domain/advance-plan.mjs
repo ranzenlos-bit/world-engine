@@ -1,3 +1,4 @@
+export {actionStarts} from './action-start.mjs';
 // No scheduler consults a model. Hints can narrow eligibility, never grant
 // knowledge, advance time, or change the player's chosen depth.
 import {heardVersion} from './heard.mjs';
@@ -27,17 +28,18 @@ export function restAfter(row,report,floor){
   const idle=report.idle?.includes(who);
   if(!idle && !report.completed?.includes(who))return;
   if(!idle || t.after>0){delete t.rest;return}
-  t.rest={floor,deadline:row.atDeadline?row.task.deadlineFactId:null,goal:row.actor.goal||'',next:t.next||''};
+  t.rest={floor,deadline:row.atDeadline?row.task.deadlineFactId:null,goal:row.actor.goal||'',next:t.next||'',...(row.startKey?{started:row.startKey}:{})};
 }
 function wake(row,now,floor,deadline) {
   const {task,actor}=row,rest=task.rest;
   if(!Number.isSafeInteger(rest?.floor))return true;
   if(rest.floor>floor)return false;
+  if(row.startKey&&rest.started!==row.startKey)return true;
   if(((actor.goal||'')!==rest.goal&&!isPassiveHobbyGoal(actor.goal))||(task.next||'')!==rest.next)return true;
   if(deadline!==null&&deadline===now&&rest.deadline!==task.deadlineFactId)return true;
   return !!row.trigger;
 }
-export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capacity}){
+export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capacity,starts}){
   const life=state.living;
   const now=life.worlds.find(w=>w.name===world)?.hours;
   const {facts,triggers}=lookup||intersections({state,pool,world,floor,knowledge});
@@ -83,13 +85,26 @@ export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capa
     if(!trigger&&row.deadlineOnly&&task.checkedDeadline===task.deadlineFactId){
       defer('本次到期已核对');continue;
     }
-    if(!wake({actor,task,trigger},now,floor,deadline)){
+    const gate=starts?.entry(task);
+    if(gate?.reason){
+      // Admit only a separately evidenced trigger. The queued errand is
+      // neither sent as the proposed task nor replaced by this detour.
+      if(trigger&&knows(trigger.source)&&!gate.ids.includes(trigger.source)&&
+          !starts.blocks(actor.name,facts.get(trigger.source)?.content)){
+        const separate={id:task.id,world,goal:trigger.reason,next:'',floor,miss:0};
+        ready.push({...row,task:separate,independent:true,trigger,
+          reasons:[trigger.reason],rank:[Infinity,-1,0,0]});
+      }else defer(gate.reason);
+      continue;
+    }
+    const startKey=gate?.key;
+    if(!wake({actor,task,trigger,startKey},now,floor,deadline)){
       defer('休眠，等待新的交集或已送达消息');continue;
     }
     const mature=!!trigger||knows(task.needsFactId)||Number.isFinite(task.after)&&task.after>0&&task.after<=now;
     const contact=contacts.has(actor.id);
     const rank=[deadline===null?Infinity:deadline-now,mature?-1:0,-Math.max(0,task.miss||0),contact?-1:0];
-    ready.push({...row,rank,trigger,atDeadline:deadline!==null&&deadline===now});
+    ready.push({...row,rank,trigger,startKey,atDeadline:deadline!==null&&deadline===now});
   }
   ready.sort((a,b)=>{
     for(let i=0;i<a.rank.length;i++)if(a.rank[i]!==b.rank[i])return a.rank[i]<b.rank[i]?-1:1;
@@ -100,6 +115,7 @@ export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capa
   // priority nor an actor's job title is evidence of public visibility.
   const groups=new Map();
   for(const x of ready){
+    if(x.independent)continue;
     const t=x.task,f=facts.get(t.routineFactId);
     const at=f&&knowledge.get(x.actor.id,f.id)?.grant?.knownAtFloor;
     if(!f||privateTask(x,facts)||references(x).some(k=>k!==f.id)||f.origin==='sim'||x.indirect||

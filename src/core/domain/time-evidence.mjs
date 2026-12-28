@@ -11,7 +11,7 @@ const gregorian=(y,m,d)=>{
 };
 
 // Deliberately no local dates, guessed midnight crossings or mixed calendars.
-function instant(s){
+export function instant(s){
   if(typeof s!=='string'||s.length>64)return null;
   const m=/^(?:(\d{4})(年|[-/.])(\d{1,2})(月|[-/.])(\d{1,2})(日|[T ])\s*(?:(?:周|星期)[一二三四五六日天]\s*)?)?(凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜)?\s*(\d{1,2})[:：](\d\d)(?:[:：](\d\d))?$/u.exec(s.trim());
   if(!m)return null;
@@ -52,6 +52,66 @@ function repeatedKey(json){
   return false;
 }
 
+const DAY=86400000;
+const datePrefix=/^(?:故事时间[：:]\s*)?[【\[]?((?:\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}))(?:(?:[T ]\s*|(?<=日))((?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜)?\s*\d{1,2}[:：]\d\d(?:[:：]\d\d)?))?(?=$|[】\]，,。！、\s])/u;
+export const looksDated=/^(?:故事时间[：:]\s*)?[【\[]?\d{4}(?:年|[-/.])\d/u;
+
+export const stampOf=(s,heading=false)=>{
+  if(typeof s!=='string'||!s.trim())return null;
+  const t=s.trim();
+  const direct=!heading&&instant(t);
+  if(direct?.date)return {date:Math.floor(direct.ms/DAY),ms:direct.ms};
+  if(direct)return {time:direct.ms};
+  const m=datePrefix.exec(t);
+  if(!m)return looksDated.test(t)?{invalid:true}:null;
+  const tail=t.slice(m[0].length);
+  if(!heading&&tail.trim()||/^\s*\d+[:：]/u.test(tail))return {invalid:true};
+  const when=instant(m[1]+' '+(m[2]||'00:00'));
+  if(!when?.date)return {invalid:true};
+  return {date:Math.floor(when.ms/DAY),ms:m[2]?when.ms:null,label:m[1]+(m[2]?' '+m[2]:''),
+    rest:tail.replace(/^[】\]，,。！、\s]+/u,'')};
+};
+
+// Only recognise explicit passage of time at the start of the selected scene.
+// Appointment times, quotes and recollections don't move either clock.
+const hypothetical=/昨晚|昨夜|昨天|昨日|明天|明日|后天|明晚|下周|上周|当年|去年|将要|将会|即将|将于|也许|打算|如果|假如|预计|计划|可能|是否|会|才能|就要|要是|能否|记得|请|再来|将[在有到离开]|回忆|回想|梦见|梦里|传闻|曾经|听说|据说|约定|预告|预言|假设|猜测|[?？“”「」『』]/u;
+const ordinalHeading=/^(?:故事时间[：:]\s*)?[【\[]?第[一二三四五六七八九十零两\d]+[天日](?:[】\]，,：:、\s]+|$)/u;
+function passage(value,parse){
+  const ms=parse(value);
+  if(ms!==null||typeof value!=='string'||value.length>64)return ms;
+  const s=value.trim().replace(/^(?:经过了?|流逝了?|过了|\+|＋)\s*/u,'').replace(/(?:之?后)$/u,'').trim();
+  if(/^半个?小时$/u.test(s))return parse('30分钟');
+  const m=/^([一二两三四五六七八九十\d]+)(?:个?半小时|个?小时(半|(?:[一二两三四五六七八九十\d]+分(?:钟)?)?))$/u.exec(s);
+  if(!m)return null;
+  return parse(m[1]+'小时'+(s.includes('半')?'30分钟':m[2]));
+}
+function sceneClock(body){
+  const text=body.trim().replace(ordinalHeading,'');
+  const heading=stampOf(text,true);
+  const line=heading?.rest??text;
+  const active=heading&&!heading.invalid&&!hypothetical.test(line.split(/[。！\n]/u,1)[0]);
+  const jump=/^(?:时间跳转[：:]\s*|(?:经过了?|过了|时间流逝了?)\s*)([^。！？；，,\n]{1,36})(?:[。！；，,\n]|$)|^([^。！？；，,\n]{1,32}后)(?:[，,。！\n]|$)/u.exec(line);
+  const next=jump&&line.slice(jump[0].length).trim().split(/[。！？；\n]/u,1)[0];
+  return {head:active?heading:null,jump:jump&&!hypothetical.test(next)?jump[1]||jump[2]:null};
+}
+
+const problems={
+  dayFields:'剧情日序有不同说法，请核对正文与角色卡',
+  fields:'角色卡里有多份日期、钟点或世界记录，无法对应',
+  tags:'建图块里的时间字段不一致或不完整',
+  travel:'跨越了未确认的时间边界，请核对出发与返回时间',
+  reverse:'角色卡的结束时间早于开始时间，跨夜请写明两边日期',
+  tagBody:'正文跳时和建图时长不一致',tagCard:'角色卡时间差和建图时长不一致',
+  bodyCard:'正文时间和角色卡记录不一致',multiple:'正文、角色卡与建图时长未能对上',
+  calendar:'日期或钟点无法识别',ordinal:'正文的第几天与前后日期推算不一致',
+  order:'当前时间早于此前确认的时间',span:'本轮起止时间和流逝时长不一致',
+  hour:'正文和角色卡的日期相同，钟点不同'
+};
+// Only fixed descriptions leave the clock. Never echo text from a card or a tag.
+export function timeProblem(reason){
+  return Object.hasOwn(problems,reason)?problems[reason]:'';
+}
+
 export function elapsedEvidence({markup,body,previous,current},durationMs){
   const list=[];
   let legacy=0, invalid=false;
@@ -65,23 +125,32 @@ export function elapsedEvidence({markup,body,previous,current},durationMs){
       const delta=JSON.parse(raw);
       if(!delta||Array.isArray(delta)||typeof delta!=='object'||repeatedKey(raw))return {issue:'tags',ms:0,legacy:0};
       for(const k of ['t','time'])if(Object.hasOwn(delta,k)){
-        const t=delta[k],ms=durationMs(t);
+        const t=delta[k],ms=passage(t,durationMs);
         if(ms===null){if(t!=null&&t!=='')invalid=true;continue;}
         if(/^(?:经过|流逝|\+)?\s*\d+(?:\.\d+)?\s*(?:分钟|小时|天|日|周)$/.test(t))legacy=ms;
         list.push(['tag',ms]);
       }
     }catch{return {issue:'tags',ms:0,legacy:0}}
   }
-  // Restrict literal narrative jumps to an explicit leading time statement.
-  const jump=/^(?:时间跳转[：:]\s*|(?:经过了?|过了|时间流逝了?)\s*)([^。！？；，,\n]{1,36})(?:[。！；，,\n]|$)|^([^。！？；，,\n]{1,32}后)(?:[，,。！\n]|$)/u.exec(body.trim());
-  const next=jump&&body.trim().slice(jump[0].length).trim().split(/[。！？；\n]/u,1)[0];
-  if(jump&&!(jump[2]&&/(?:将要|将会|即将|将于|也许|打算|如果|假如|预计|计划|可能|是否|会|才能|就要|要是|能否|记得|请|再来|将[在有到离开])/.test(next))){
-    const ms=durationMs(jump[1]||jump[2]);
+  const {head,jump}=sceneClock(body);
+  if(jump){
+    const ms=passage(jump,durationMs);
     if(ms!==null)list.push(['body',ms]);
   }
   const diff=between(previous,current);
   if(diff!==null)list.push(['variable',diff]);
-  if(list.some(([,ms])=>ms<0||ms!==list[0][1]))return {issue:'conflict',ms:0,legacy};
+  const hold=reason=>({issue:'conflict',reason,ms:0,legacy});
+  if(invalid&&list.some(([kind])=>kind==='tag'))return hold('tags');
+  if(list.some(([,ms])=>ms<0||ms!==list[0][1])){
+    const sources=new Set(list.map(([kind])=>kind));
+    return hold(sources.size===1?(sources.has('tag')?'tags':'reverse'):
+      sources.size===3?'multiple':sources.has('tag')?(sources.has('body')?'tagBody':'tagCard'):'bodyCard');
+  }
   if(!list.length)return {source:invalid?'unclear':'none',ms:0,legacy};
+  // An absolute heading only checks a duration. It cannot add one on its own.
+  const start=stampOf(previous),end=stampOf(current);
+  if(head&&start?.ms!=null&&head.ms!=null&&head.ms-start.ms!==list[0][1])return hold('bodyCard');
+  if(head&&diff!==null&&((end?.date!=null&&head.date!==end.date)||
+     (head.ms!=null&&end?.time!=null&&head.ms%DAY!==end.time)))return hold('bodyCard');
   return {source:[...new Set(list.map(([type])=>type))].join('+'),ms:list[0][1],legacy};
 }

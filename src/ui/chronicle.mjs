@@ -148,7 +148,7 @@ export function observeSky(state,options={},knowledgeView){
  const recent=spread(ordered);
  const set=detail&&selected?[selected]:selected&&!recent.includes(selected)?spread(ordered,selected):recent;
  const subject=roster.has(actor)?actor:null;
- return {floor,dates:[...timeline].sort((a,b)=>a-b),undated,skillGaps,roster,ordered,set,
+ return {...(options.ledger?{known:knowledge}:{}),floor,dates:[...timeline].sort((a,b)=>a-b),undated,skillGaps,roster,ordered,set,
    focus:selected?.id||null,actor:subject,detail:!!selected&&detail};
 }
 

@@ -50,28 +50,73 @@ function selectedEnvironment(m){
 }
 // Only selected, explicitly world-scoped timestamps are clock evidence.
 // The general scene description may consult other fields, including places.
-export function clockInputs(m){
+// A date and a clock can be paired only within one selected world object.
+// Normalise typography for comparison, never turn a date alone into 00:00.
+const cardDay=/^(\d{4})(年|[-/.])(\d{1,2})(月|[-/.])(\d{1,2})(日?)$/u;
+function civilKey(s){
+ const m=cardDay.exec(s);
+ if(!m||(m[2]==='年'?m[4]!=='月'||!m[6]:m[2]!==m[4]||m[6]))return '';
+ return m[1]+'-'+m[3].padStart(2,'0')+'-'+m[5].padStart(2,'0');
+}
+const clockOnly=/^(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜)?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?$/u;
+function timeKey(s){
+ const date=civilKey(s);
+ if(date)return date;
+ const m=/^(\d{4}(?:年|[-/.])\d{1,2}(?:月|[-/.])\d{1,2}日?)(?:[ T]\s*|(?<=日))(.+)$/u.exec(s);
+ const day=m&&civilKey(m[1]),time=day?m[2]:s;
+ if(!clockOnly.test(time))return s;
+ return (day?day+' ':'')+time.replaceAll('：',':').replace(/^(\d):/,'0$1:');
+}
+// The legacy form is only for matching existing clock fingerprints.
+export function clockInputs(m,mode){
  const current=selectedEnvironment(m);
  const source=current?.stat_data??current;
  if(!source||typeof source!=='object')return {};
- const values=new Set(),zones=new Set();
+ const values=new Map(),zones=new Set(),old=mode==='legacy';
  const roots=[source];
  for(const key of ['世界','世界状态','全局','当前场景','场景','环境','global','world']){
   const o=source[key];
   if(o&&typeof o==='object'&&!Array.isArray(o))roots.push(o);
  }
+ let conflict=false;
+ const ordinals=new Set();
  for(const root of roots){
+  // Explicit story ordinals are for the calendar only. Never infer them
+  // from a day of the month, a turn count or the age of a character.
+  if(mode==='calendar')for(const key of ['剧情第几天','故事第几天','当前剧情日','剧情日序']){
+   const v=root[key];
+   const label=typeof v==='number'&&Number.isSafeInteger(v)?String(v):typeof v==='string'?v.trim():'';
+   if(/^(?:第?[一二两三四五六七八九十零\d]{1,4}[天日]?)$/u.test(label))ordinals.add(label);
+  }
+  const dates=new Set();
+  if(!old)for(const key of ['当前日期','世界日期','日期','date','currentDate','worldDate']){
+   const s=root[key];
+   if(typeof s!=='string'||s.length>64)continue;
+   const d=civilKey(s.trim());
+   if(d)dates.add(d);
+   else if(/^\s*\d{4}(?:年|[-/.])\d/u.test(s))conflict=true;
+  }
+  if(dates.size>1)conflict=true;
+  const day=dates.values().next().value;
+  let found=false;
   for(const key of ['当前时间','世界时间','时间','time','currentTime','worldTime']){
    const v=root[key];
-   if(typeof v==='string'&&v.trim()&&v.length<=64)values.add(v.trim());
+   if(typeof v!=='string'||!v.trim()||v.length>64)continue;
+   found=true;
+   let text=v.trim();
+   if(day&&clockOnly.test(text))text=day+' '+text;
+   const parsed=old?text:timeKey(text);
+   if(day&&parsed!==day&&!parsed.startsWith(day+' '))conflict=true;
+   if(!values.has(parsed))values.set(parsed,text);
   }
+  if(day&&!found)values.set(day,day);
   for(const key of ['当前副本','副本名称','所在世界','当前世界','副本名']){
    const v=root[key];
    if(typeof v==='string'&&v.trim()&&v.length<=64)zones.add(v.trim());
   }
  }
- return {zone:zones.size===1?[...zones][0]:'',time:values.size===1?[...values][0]:'',
-   ambiguous:values.size>1||zones.size>1};
+ return {zone:zones.size===1?[...zones][0]:'',time:values.size===1&&!conflict?[...values.values()][0]:'',
+   ambiguous:conflict||values.size>1||zones.size>1,...(ordinals.size?{ordinals:[...ordinals]}:{})};
 }
 export function environmentInputs(chat){
  const variables=chat.slice(-12).reverse().map(selectedEnvironment).filter(Boolean);
@@ -428,13 +473,36 @@ export function policyContext(state,p,env,candidates,user,actions,chat=[]){
 }
 export function guardOutput(obj,ctx,state,floor,purpose){
  const l=life(state),solo=purpose.startsWith('world-deep-actor:')?purpose.slice(17):'';
+ if(ctx.starts&&purpose==='world-macro'){
+   const removed=new Set();
+   for(const field of ['events','resolved','ripples']){
+     if(!Array.isArray(obj[field]))continue;
+     obj[field]=obj[field].filter(row=>{
+       const id=row?.id;
+       const prior=(id||row?.title)&&(state.macroWorld?.events||[]).find(e=>id&&e.id===id||row?.title&&row.title===e.title);
+       const skip=removed.has(id)||ctx.starts.blocks(row?.who,row)||prior&&ctx.starts.blocks('',prior.title);
+       if(skip&&id)removed.add(id);
+       return !skip;
+     });
+   }
+ }
  if(purpose==='world-macro'&&ctx.actions){
    ctx.rulings=ctx.actions.screen(obj,ctx,state,floor,durationMs);
    ctx.actions.macro(obj,ctx.env,t=>restriction(t,ctx));
  }
+ if(ctx.starts){
+   if(Array.isArray(obj.decisions))obj.decisions=obj.decisions.filter(d=>!ctx.starts.held(d?.who||solo));
+   for(const key of ['signals','relations','interactions','messageTo','goals','moves','profileShifts','newArcs','arcUpdates']){
+     if(Array.isArray(obj[key]))obj[key]=obj[key].filter(x=>!ctx.starts.blocks(x?.who||x?.source||x?.from||solo,x));
+   }
+   for(const key of ['summary','worldDigest','publicRipple','publicRipples','approachCue','rippleHint','goal','profileShift','moveTo']){
+     if(ctx.starts.blocks(solo||(ctx.names.length===1?ctx.names[0]:''),obj[key]))delete obj[key];
+   }
+ }
  const affected=JSON.stringify(obj);
  const claim=ctx.actions?.displayOnlyText(affected)??affected;
  let reason=restriction(solo+claim,ctx)||ctx.actions?.ownership(claim,ctx.env);
+ if(!reason&&ctx.outlineGuard?.(claim))reason='大纲场景留待正文';
  const {events,relations,...side}=obj;
  const actionPurpose=!!solo||purpose==='world-advance'||purpose==='world-actor-sim';
  if(!reason&&ctx.actions?.unsupportedSummary?.(actionPurpose?side:obj))reason='人物变化需要独立的行动依据';
@@ -589,10 +657,10 @@ export function wrapPolicy(provider,state,ctx,floor,merge){
    actor&&audience.length===1?ctx.actions?.returnContext?.(state,state.actors.find(a=>a.id===audience[0]),env.world,floor,knowledge):'',
    actor?'需要立即私下联系时，messageTo 也须附同一渠道和依据，不得传递未核实的秘密。':'',
    '仅有可见后果时补 signals:[{source,where,channel,text,evidence,routeFactId}]，where 填实际到达地点，延迟以通信依据中的剧情时长为准。渠道限定为环境、当面、口信、公告、信件、传闻，其他渠道只有在原作设定支持时才能使用。summary 仅写可见后果，机密不写入摘要。',
-   '仅有现成事实编号时，可在 decisions 标明行动前提 needsFactId、已解决依据 resolvedByFactId 或共同公开日常的 routineFactId。明确截止时间可写 deadlineFactId 和对应剧情小时 deadlineHour。寻人时可用 seeking 填被寻找者的原名。没有证据就省略。',
+   'decisions 仅用已知事实编号，前提或最早行动约定填 needsFactId，next 只写行动原词。已解决填 resolvedByFactId，共同公开日常填 routineFactId。仅截止填 deadlineFactId 和剧情小时 deadlineHour。seeking 填所寻原名。无据省略。',
    '有依赖时写 dependsOn 数组，填写本轮必须先成功的角色名。完全独立写空数组。每个事件只引用本人已知的事实编号，单项用 basisFactId。多项用 basisGroups 二维数组，组内全部必需，各组可独立成立。没有可靠依据时不要编造编号。不要假设其他人已经行动。',
-   !actor&&!macro&&!ctx.scoped?'有证据的待办及人物变化 '+history([l.tasks.filter(t=>t.world===env.world&&audience.includes(t.id)).slice(-10).map(({heldCue,...task})=>task),l.seen.filter(r=>audience.length&&state.facts.some(f=>f.id===r.evidence&&!f.isFalse&&!f.retracted&&!f.pendingHistory&&knowledge.shared(audience,f.id)?.original)).slice(-6)],1100):actor?'仅扮演 '+solo:'',
-   ctx.scoped&&!macro&&audience.length===1?'本人下一步 '+history(l.tasks.filter(t=>t.world===env.world&&audience.includes(t.id)).map(({next,goal})=>({next,goal})),400):'',
+   !actor&&!macro&&!ctx.scoped?'有证据的待办及人物变化 '+history([l.tasks.filter(t=>t.world===env.world&&audience.includes(t.id)&&!ctx.starts?.held(state.actors.find(a=>a.id===t.id)?.name)).slice(-10).map(({heldCue,...task})=>task),l.seen.filter(r=>audience.length&&state.facts.some(f=>f.id===r.evidence&&!f.isFalse&&!f.retracted&&!f.pendingHistory&&knowledge.shared(audience,f.id)?.original)).slice(-6)],1100):actor?'仅扮演 '+solo:'',
+   ctx.scoped&&!macro&&audience.length===1?'本人下一步 '+history(l.tasks.filter(t=>t.world===env.world&&audience.includes(t.id)&&!ctx.starts?.held(state.actors.find(a=>a.id===t.id)?.name)).map(({next,goal})=>({next,goal})),400):'',
    ctx.isolated?'仅处理个人私下行动。不得向他人、宏观事件、公开摘要或后续线索透露内容。':'',
    !actor&&!macro&&!ctx.scoped?'只读历史，不能当作角色知识 '+history((state.tableRecords||[]).slice(-5),850):'',
    macro?ctx.actions?.reference(state,(s,n)=>knowledge.redact(s,[]).slice(0,n)):'',

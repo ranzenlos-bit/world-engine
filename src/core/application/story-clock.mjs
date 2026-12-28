@@ -1,4 +1,4 @@
-import {elapsedEvidence} from '../domain/time-evidence.mjs';
+import {elapsedEvidence,timeProblem,instant} from '../domain/time-evidence.mjs';
 import {stamp} from '../domain/edition.mjs';
 
 const HOUR=3600000;
@@ -8,7 +8,7 @@ const named=w=>typeof w?.name==='string'&&w.name.trim()&&knownHours(w.hours)&&
   (w.outsideHours==null||knownHours(w.outsideHours));
 const unique=ws=>Array.isArray(ws)&&ws.every(named)&&new Set(ws.map(w=>w.name)).size===ws.length;
 const versions=state=>state?.clock?.timeline;
-const labels={tag:'建图',body:'正文',variable:'变量'};
+const labels={tag:'建图',body:'正文',variable:'变量',travel:'故事内时间切换'};
 const issues={conflict:'时间依据冲突',tags:'时间块不明确',range:'时长超出范围',world:'所属世界未确认'};
 
 // Own the clock of a single graph. Never reach into the host or start work
@@ -32,10 +32,10 @@ export function createStoryClock(core,compat,pages,publish){
       !m.extra?.world_engine_non_story && !m.extra?.isSmallSys && !m.extra?.tool_invocations?.length &&
       !compat.temporary(m) && compat.selected(m);
   }
-  function signal(chat,i){
+  function signal(chat,i,mode){
     const prev=chat[i-1],curr=chat[i];
-    const start=prev?.is_user&&eligible(prev)?core.clockInputs(prev):null;
-    const end=core.clockInputs(curr);
+    const start=prev?.is_user&&eligible(prev)?core.clockInputs(prev,mode):null;
+    const end=core.clockInputs(curr,mode);
     const blocked=!!(prev?.is_user&&core.isNonStoryUserInput(prev.mes,prev.extra));
     const visible=!!eligible(curr)&&!curr.is_user&&curr.role!=='user';
     if(visible&&!blocked&&![start,end].some(x=>x?.time||x?.zone||x?.ambiguous))return '';
@@ -73,8 +73,20 @@ export function createStoryClock(core,compat,pages,publish){
     if(!body||core.onlyPayload(core.receiptText(raw)))return {...data,source:'held',ms:0};
     const a=eligible(prev) && (prev.is_user || prev.role==='user') ? core.clockInputs(prev) : {};
     const same=!a.zone&&!direct.zone || a.zone && a.zone===direct.zone;
-    if(direct.ambiguous||same&&a.ambiguous)return {...data,issue:'conflict',ms:0};
+    if(direct.ambiguous||same&&a.ambiguous)return {...data,issue:'conflict',reason:'fields',ms:0};
+    // A late variable rewrite can invalidate the anchor. It is never a
+    // license to charge half a year or silently move a committed graph.
+    if(prior?.cut&&!ctx.jump)return prior.signal===data.signal?prior:
+      {...data,cut:true,issue:'conflict',reason:'travel',ms:0};
+    const jump=ctx.jump;
+    if(jump?.floor===i){
+      if(jump.blocked||jump.elapsed==null)return {...data,issue:'conflict',reason:'travel',ms:0,cut:true};
+      return {...data,world:jump.world,ms:jump.elapsed,source:'travel',cut:true,
+        ...(jump.kind==='visit'&&jump.from!=null?{departure:jump.from}:{})};
+    }
     const evidence=elapsedEvidence({markup:raw,body,previous:same?a.time:null,current:direct.time},core.durationMs);
+    const start=same&&instant(a.time),end=instant(direct.time);
+    if(start?.date&&end?.date&&end.ms<start.ms)evidence.departure=start.ms;
     return {...data,...evidence};
   }
 
@@ -144,9 +156,26 @@ export function createStoryClock(core,compat,pages,publish){
     const log=versions(state)??{version:1,through:i-1,base:worlds.map(w=>({...w})),rows:{}};
     if(log.version!==1||!log.rows||i<=log.through&&!prior)return null;
     const {legacy,...row}=sample(chat,i,view,ctx,prior);
+    // An unresolved excursion must never fast-forward the waiting clock
+    // merely because the card has returned to the prior century.
+    if(!row.cut&&row.ms>0&&chat[i-1]?.is_user){
+      const to=instant(core.clockInputs(chat[i]).time);
+      if(to?.date){
+        const start=instant(core.clockInputs(chat[i-1]).time);
+        if(start?.date)for(const k of Object.keys(log.rows).reverse()){
+          if(+k>=i)continue;
+          const p=log.rows[k];
+          if(!p||p.world!==row.world)continue;
+          if(p.departure>start.ms&&p.departure<=to.ms){
+            row.issue='conflict';row.reason='travel';row.ms=0;delete row.source;break;
+          }
+          if(p.cut)break;
+        }
+      }
+    }
     // A selected reply can precede the first graph. Keep its zero-time
     // position for later corrections without creating a placeholder graph.
-    if(!state&&!row.ms){view.page.untimed=compact(row);return null}
+    if(!state&&!row.ms&&!row.cut){view.page.untimed=compact(row);return null}
     const next={...log,rows:{...log.rows,[i]:compact(row)}};
     if(i<=log.through){next.limited=!!log.base.length;next.through=i-1}
     const target=state||core.emptyState();
@@ -172,15 +201,29 @@ export function createStoryClock(core,compat,pages,publish){
       if(w.rateSource==='rule')line+='（世界书比例）';
       if(w.rateSource==='setting')line+='（本档设置的比例）';
       if(w.rateSource==='conflict')line+='（比例冲突，外界时间未换算）';
-      if(w.clockIssue)line+=' · 第 '+w.issueAt+' 楼'+(issues[w.clockIssue]||'时间待核对');
+      if(w.clockIssue){
+        const reason=timeProblem(core.clockEntry(log?.rows?.[w.issueAt])?.reason);
+        line+=' · 第 '+w.issueAt+' 楼'+(issues[w.clockIssue]||'时间待核对')+(reason?'。'+reason+'，这段暂不计时。':'');
+      }
       else if(source)line+=' · 最近依据为'+source;
       lines.push(line);
     }
     return lines;
   }
-  function needsRefresh(store,chat,i){
-    const prior=previous(store,i);
-    return !!prior&&!!chat[i]&&prior.signal!==signal(chat,i);
+  // On load only, keep a matching pre-upgrade count. The concession belongs
+  // to this message and this reading, not to subsequent variable edits.
+  const adopted=new WeakMap();
+  function needsRefresh(store,chat,i,loading=false){
+    const prior=previous(store,i),m=chat[i];
+    if(!prior||!m)return false;
+    const now=signal(chat,i);
+    if(prior.signal===now){adopted.delete(m);return false}
+    if(loading&&prior.signal===signal(chat,i,'legacy')){
+      adopted.set(m,{prior:prior.signal,now});
+      return false;
+    }
+    const seen=adopted.get(m);
+    return !seen||seen.prior!==prior.signal||seen.now!==now;
   }
   function refresh(store,chat,i,view,ctx){
     if(view.transaction||!needsRefresh(store,chat,i))return false;

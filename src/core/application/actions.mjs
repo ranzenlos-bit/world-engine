@@ -99,7 +99,7 @@ export function inspect(obj,ctx,purpose,refusal){
   const held=()=>[...routes.values()].some(r=>r.ms>0);
   const allow=(item,isMove)=>{
     const who=sender(item),a=actor(who);
-    const verdict=check(who+JSON.stringify(item))||(!isMove&&consequenceRisk(item,{...ctx,elapsed:f=>{
+    const verdict=(ctx.starts?.blocks(who,item)?'行动开始条件尚未满足':'')||check(who+JSON.stringify(item))||(!isMove&&consequenceRisk(item,{...ctx,elapsed:f=>{
       const ms=requiredMs([f.content],ctx.duration);
       return ms>0&&elapsedSince(state.clock?.timeline,env.world,f.floor,floor)>=ms;
     }}))||

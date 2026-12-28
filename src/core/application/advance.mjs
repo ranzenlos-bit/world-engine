@@ -26,9 +26,9 @@ export function createAdvances({ operations, providerFor, simulate, macro, scene
       let meter,channel;
       const detail=()=>({reason, cycle, floor, selected:meter?.selected||0, estimate:meter?.estimate||0,
         calls:meter?.calls||0, skip:'', failed:false,diagnosis:channel?.trace?.describe()||''});
-      let source;
-      const track=check=>{source=check};
-      const result=await operations.execute({fields,signal,watch:()=>!source||source(),sent:()=>!!meter?.calls,initialFloor:automatic?floor:-1,mode:kind},async (state,valid)=>{
+      const sources=[];
+      const track=check=>{sources.push(check)};
+      const result=await operations.execute({fields,signal,watch:()=>sources.every(check=>check()),sent:()=>!!meter?.calls,initialFloor:automatic?floor:-1,mode:kind},async (state,valid)=>{
         const provider=providerFor(valid,automatic,signal,traceTicket);
         channel=provider.meter;
         meter=channel.run;

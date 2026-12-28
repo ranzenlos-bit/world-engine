@@ -1,5 +1,15 @@
 // One location per original control. Reparent the existing nodes, don't clone
 // buttons, split form ownership, or trigger a change event to navigate.
+// Plain-language orientation follows the currently selected shelf.
+const guidance={
+  care:['正文后没有多出人物或事件？检查自动建图，再去按轮诊断看这一轮的记录。','先核对聊天和副本，再补缺失的楼层。补图需要单独预览和确认。','正文重写后，请先核对当前选稿。恢复旧记录可能影响后续剧情。','清理前先保留副本。日常查看人物和事件，直接去人物簿。'],
+  api:['先设每天能用多少次，再选推演档位。次数不能直接换算成金额。','核对生效槽位。测试连接和实际推演可能使用不同的配置。'],
+  book:['查资料用随身字典。想让后台参考世界规则，去「分析与框架」。','先在本地读取和挑选条目。AI 分析可能收费，确认采用后再决定是否供推进参考。','把已有的角色资料带进本档。先预览名单，避免导入同一人物。','缺少原卡里的人物时再用。先选书和估算，确认后才调用副 API。'],
+  know:['角色知道了不该知道的事？先检查在场视角和场外模式。','看上一轮哪些内容被遮住。想核对具体人物，请选「试读」。','选一个角色，检查他能读到哪些记忆。试读不发送正文。'],
+  sim:['先看最近一次推进及等待原因。手动推进可能消耗副 API。','查看世界局势和未完线索，可能提前看到幕后发展。','为本档保留重要的人物、关系和原卡规则。','选自动推进的节奏与花费。想让正文自然提及近况，检查场景回响。'],
+  bridge:['先核对将改变的范围，再决定是否应用。撤销入口也在这里。','确认谁负责记忆和遮蔽。无需为了查状态先卸载其他插件。','导入或维护前，请确认目标存档并保留副本。'],
+  log:['选一次操作查看各环节结果。复制或导出前先看脱敏预览。','检查连接状态和最近建图信息，先确认有问题的是哪一轮。','核对插件版本、兼容状态和更新说明。']
+};
 export function dividePages(body,icon){
  const pane=id=>body.querySelector('.we-pane[data-tab="'+id+'"]');
  const get=id=>body.querySelector('#we-'+id);
@@ -25,7 +35,7 @@ export function dividePages(body,icon){
  const library=make('div','folio-book');
  const mark=make('span','folio-bookmark');mark.innerHTML=icon('guide');
  const caption=make('div','folio-book-copy');
- caption.append(make('strong','','世界书'),make('small','','先免费读取本档资料，再按需建立推进框架。AI 分析和补漏可能收费。'));
+ caption.append(make('strong','','世界书'),make('small','','本地读取免费。建立推进框架或补齐人物时，AI 分析可能收费。'));
  const browse=make('button','folio-read','读取与分析');
  const fill=make('button','folio-fill','人物补漏');
  browse.type=fill.type='button';browse.dataset.ww='book:read';fill.dataset.ww='book:fill';
@@ -96,7 +106,10 @@ export function dividePages(body,icon){
      source.append(make('small','','导入与补漏共用所选世界书。换书会停止正在进行的补漏。'));
    }
    nav.setAttribute('role','group');nav.setAttribute('aria-label','页面分区');
+   const help=make('p','way-context');
    const open=(idx,expand=false)=>{
+     help.textContent=guidance[tab]?.[idx]||'';
+     help.hidden=!help.textContent;
      for(const [i,card] of all.entries()){
        card.classList.toggle('jr-off',effective[i]!==idx);
        if(expand&&idx===effective[i]&&card.tagName==='DETAILS')card.open=true;
@@ -116,8 +129,8 @@ export function dividePages(body,icon){
    if(nav.children.length<2)continue;
    if(source){
      source.remove();
-     page.prepend(nav,source);
-   }else page.prepend(nav);
+     page.prepend(nav,help,source);
+   }else page.prepend(nav,help);
    open(0,tab==='bridge');
    controllers.set(tab,el=>{const i=all.findIndex(card=>contains(card,el));if(i>=0)open(effective[i])});
  }

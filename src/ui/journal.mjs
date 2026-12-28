@@ -49,7 +49,8 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
     if(!cache)return;
     const {rows,people,day,phase,blocked}=cache;
     const person=people[selected], arrow=icon('chevron');
-    const date=day?'当前第 '+day+' 日'+(phase?'　·　'+phase:''):'旅途记录';
+    // The graph's day label can predate the last verified calendar source.
+    const date=day?'图谱标记 · 第 '+day+' 日'+(phase?'　·　'+phase:''):'旅途记录';
     const choices=[
       ['all',rows],['person',rows.filter(r=>r.links.length)],['world',rows.filter(r=>r.type==='world')],
       ['cause',rows.filter(r=>r.proof.length)],['rumor',rows.filter(r=>r.type==='rumor')]
@@ -69,6 +70,7 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
       action('older',arrow,'','aria-label="较早一条" '+(at+1===current.length?'disabled':''))+'</div>':'';
     root.classList.toggle('jr-solo',!people.length);
     root.classList.toggle('jr-reading',!!person);
+    root.classList.toggle('way-begin',!rows.length&&!blocked);
     const dateLine='<div class="jr-date">'+esc(date)+'</div>';
     if(person){
       lead.innerHTML=action('back',icon('back')+'返回手记','jr-back')+
@@ -78,7 +80,9 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
       lead.innerHTML=`<article class="jr-entry voy-page jr-${focus.type}"><div class="voy-kicker">${dateLine}<span>${line(focus)}　·　${tag(focus)}</span></div>
         <p tabindex="-1">${esc(focus.text)}</p>${links(focus)}${proof(focus)}</article>${stepper}`;
     }else{
-      lead.innerHTML=dateLine+'<h2>世界手记</h2><div class="jr-latest">'+(blocked?'正在核对当前剧情':term?'没有匹配的见闻':'从这里开始记录旅途')+'</div>';
+      lead.innerHTML=dateLine+'<h2>世界手记</h2><div class="jr-latest">'+(blocked?'正在核对当前剧情':term?'没有匹配的见闻':'记录每个人的见闻，让故事在视线之外继续。')+'</div>'+
+         (!rows.length?'<div class="way-first"><button type="button" data-ww="guide:'+(blocked?'help':'start')+'">'+icon('guide')+(blocked?'查看排查方法':'第一次玩')+'</button>'+
+           (blocked?'':'<button type="button" data-ww="guide:resume">接入旧档'+arrow+'</button>')+'</div>':'');
     }
     const search=searching?'<div class="voy-search">'+icon('find')+'<input type="search" maxlength="120" autocomplete="off" placeholder="人物、见闻或楼层" value="'+esc(query)+'" aria-label="搜索公开见闻">'+action('search',icon('x'),'','aria-label="结束搜索"')+'</div>':'';
     const filters=!person&&choices.length>1?'<div class="jr-filters" aria-label="筛选见闻">'+choices.map(([k])=>action('filter:'+k,labels[k],'','aria-pressed="'+(filter===k)+'"')).join('')+'</div>':'';
@@ -90,7 +94,7 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
       return `<article class="jr-entry jr-${r.type}"><i aria-hidden="true"></i><div class="jr-meta"><span>${line(r)}</span> · ${tag(r)}</div>${article}${links(r)}${proof(r)}</article>`;
     }).join('');
     const empty=term?'<div class="jr-empty"><p>当前分类中没有匹配的公开见闻。</p>'+action('reset','清除筛选','jr-link')+'</div>':
-      '<div class="jr-empty">'+icon('guide')+'<h4>'+(blocked?'暂时无法核对这段剧情':'手记还没有公开见闻')+'</h4><p>'+(blocked?'当本档的选稿和世界范围可以确认时，手记会继续显示。':'本档有可回顾的公开变化后，它们会按楼层出现在这里。')+'</p>'+action('roster','打开人物簿'+arrow,'jr-link')+'</div>';
+      '<div class="jr-empty">'+icon('guide')+'<h4>'+(blocked?'暂时无法核对这段剧情':'手记还没有公开见闻')+'</h4><p>'+(blocked?'当本档的选稿和世界范围可以确认时，手记会继续显示。':'先照常聊一轮。人物和事件有了记录就能去星图查看，场外有公开变化时，这里才会出现见闻。')+'</p>'+action('roster','打开人物簿'+arrow,'jr-link')+'</div>';
     const result=filters+(entries?'<div class="jr-ledger">'+entries+'</div>':focus?'<p class="voy-end">当前见闻已在卷首展开</p>':empty)+
       (current.length>Math.max(limit,at+1)?action('more','继续往前读'+arrow,'jr-back'):'');
     // Preserve the real input while typing so the mobile keyboard and IME stay open.
@@ -110,7 +114,7 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
     stamp++;clearTimeout(timer);selected=-1;filter='all';limit=9;cache=null;peopleLimit=5;
     lead.textContent=feed.textContent=rail.textContent='';at=0;query='';searching=false;
     previous=bookmark=null;from=0;onExit?.();
-    root.classList.remove('jr-reading');
+    root.classList.remove('jr-reading','way-begin');
   }
   function refresh(){
     clearTimeout(timer);
