@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.4';
+const PLUGIN_VERSION = 'v0.12.5';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -519,9 +519,20 @@ async function loadBackfillPanel() {
       bind:store => { const bound=bindAdvance({watchState:false,store});return ()=>bound()&&!commands.pages.waiting(store,ctxInfo()?.chat); },
       revision:store => (revisions.get(store) || 0) - (appearance.get(store) || 0),
       writable:canWriteBackfill,
-      save:(store, next, head) => saveChatState(next, undefined, { store, head }),
+      save:(store, next, head, fields) => saveChatState(next, undefined, { store, head, fields }),
+      selectedPage:(store,chat,i,row)=>{
+        if(!store||!commands||!row||chat?.[i]!==row||!storySpeaker(row)||row.extra?.is_hidden||
+           row.extra?.isSmallSys||row.extra?.world_engine_non_story||row.extra?.tool_invocations?.length||row.role==='tool'||
+           !commands.compat.selected(row)||commands.compat.temporary(row)||
+           commands.pages.local(store).fault)return null;
+        const v=commands.pages.inspect(store,chat,i);
+        if(v.changed||v.blocked||v.stopped||v.transaction||v.pendingMvu||
+           v.page.muted||v.page.ignore||v.page.confirmed||v.page.embeddedGraph)return null;
+        return v.page;
+      },
       provider:valid => buildProvider(c, false, false, null, valid),
-      plan:(chat,state,opts)=>c.planBackfill(selectedHistory(chat),state,opts), emptyState:c.emptyState,
+      plan:(chat,state,opts)=>c.planBackfill(selectedHistory(chat),state,
+        opts.mode==='floors'?{...opts,selectionText:c.selectionText,onlyPayload:c.onlyPayload}:opts), emptyState:c.emptyState,
       story:(text, cfg) => c.extractStoryDigest(text, { customStoryTags:cfg.customStoryTags,
         customExcludeTags:cfg.customExcludeTags, includeParallel:false, includeSnapshot:false }),
       config:() => {
@@ -601,8 +612,18 @@ function peekSettings() {
   const s = peekOwn(root, MODULE);
   return s && typeof s === 'object' ? s : null;
 }
+// Luker exposes a live host property rather than a plain context field.
+// Only this host boundary can invoke the getter. Never probe save data this way.
+function hostMetadata() {
+  try {
+    const ctx = ctxInfo();
+    const desc = ctx && Object.getOwnPropertyDescriptor(ctx, 'chatMetadata');
+    const md = desc?.get ? desc.get.call(ctx) : desc?.value;
+    return md && typeof md === 'object' && !Array.isArray(md) ? md : null;
+  } catch { return null; }
+}
 function peekChatStore() {
-  const md = peekOwn(ctxInfo(), 'chatMetadata');
+  const md = hostMetadata();
   const st = peekOwn(md, CHAT_KEY);
   return st && typeof st === 'object' && !Array.isArray(st) ? st : null;
 }
@@ -618,18 +639,34 @@ function scopedLegacyLogs(logs) {
   return logs.filter(entry => core?.logger?.inScope?.(entry) === true);
 }
 
+// A fresh chat may already have an own state:undefined from a receipt.
+// Distinguish that ordinary empty slot from a getter or an inherited value.
+function graphSource(store) {
+  if (!store || typeof store !== 'object' || Array.isArray(store)) return null;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(store, 'state');
+    if (desc ? !('value' in desc) : 'state' in store) return null;
+    const state = desc?.value;
+    if (state != null && (typeof state !== 'object' || Array.isArray(state))) return null;
+    return {store, state};
+  } catch { return null; }
+}
 function chatStore() {
-  const ctx = ctxInfo();
-  const md = ctx?.chatMetadata;
-  if (!md || typeof md !== 'object') return null;
-  if (!md[CHAT_KEY] || typeof md[CHAT_KEY] !== 'object') {
-    md[CHAT_KEY] = { state: null, lastGraph: null, summary: '', simLastTurn: -1, simLastScene: '' };
+  const md = hostMetadata();
+  if (!md) return null;
+  let store = peekOwn(md, CHAT_KEY);
+  if (store == null) {
+    // An inaccessible, inherited or accessor-backed store is not a new chat.
+    if (store === undefined && CHAT_KEY in md) return null;
+    store = { state: null, lastGraph: null, summary: '', simLastTurn: -1, simLastScene: '' };
+    md[CHAT_KEY] = store;
   } else {
-    if (typeof md[CHAT_KEY].simLastTurn !== 'number') md[CHAT_KEY].simLastTurn = -1;
-    if (typeof md[CHAT_KEY].simLastScene !== 'string') md[CHAT_KEY].simLastScene = '';
+    if (!graphSource(store)) return null;
+    if (typeof store.simLastTurn !== 'number') store.simLastTurn = -1;
+    if (typeof store.simLastScene !== 'string') store.simLastScene = '';
   }
-  if(!md[CHAT_KEY].livingPrefs&&core?.preferences&&settings().simAllowBookWarmup===true)core.preferences(md[CHAT_KEY]).warm=true;
-  return md[CHAT_KEY];
+  if(!store.livingPrefs&&core?.preferences&&settings().simAllowBookWarmup===true)core.preferences(store).warm=true;
+  return store;
 }
 
 // Read paths must not initialize an empty chat just to display it.
@@ -670,8 +707,10 @@ function publishChanges(changes) {
   }
 }
 
-function saveChatState(state, lastGraph, verified = null) {
-  const store = verified ? ctxInfo()?.chatMetadata?.[CHAT_KEY] : chatStore();
+function saveChatState(state, lastGraph, verified = null, source = null) {
+  // A graph commit already checked the owner synchronously. Avoid a second
+  // host lookup between merging into the original graph and publishing it.
+  const store = source ? source.store : verified ? peekChatStore() : chatStore();
   if (!store) return false;
   if (verified) {
     const rest=Object.entries(verified.fields||{}).map(([key,value])=>[store,key,value]);
@@ -1876,13 +1915,144 @@ function ensureDeltaRegex(options = {}) {
 
 /* ───────── 建图：拦截器里塞规则 ───────── */
 
+// Record only a classification, not text. The host can still transform the
+// request after this hook, so this is not a receipt from the model.
+function graphRuleCheck(messages, rule) {
+  if (!rule) return {};
+  let assistant = false;
+  for (const m of messages) {
+    if (!['system','developer','assistant'].includes(m?.role)) continue;
+    const content = Array.isArray(m.content)
+      ? m.content.map(p => typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '').join('')
+      : m.content;
+    if (typeof content !== 'string' || !content.includes(rule)) continue;
+    if (m.role !== 'assistant') return {graphRule:true, ruleCheck:'system'};
+    assistant = true;
+  }
+  return {graphRule:false, ruleCheck:assistant ? 'assistant' : 'missing'};
+}
+
+// Observe only the current foreground request. The host can also build
+// previews, tool calls or summaries while a story turn is still in flight.
+function bindRuleCheck(run, list, body, report, origin, proof) {
+  if (!run || run !== promptRun || run.type !== 'normal' || !body || !report || !Array.isArray(list)) return;
+  const ctx = ctxInfo(), input = ctx?.chat?.at(-1);
+  if (!input?.is_user || input.is_system || run.owner !== ctx.chatMetadata ||
+      !run.matches(ctx) || run.epoch !== simulationEpoch || run.stopping) return;
+  const user = list.findLast(m => m?.role === 'user' && !m.injected);
+  if (!user) return;
+  run.ruleWatch = {list, user, input, text:msgText(input), slot:input.swipe_id,
+    length:ctx.chat.length, body, report, origin, state:activeState(),
+    issued:!!proof, prepared:proof?.prepared, outgoing:user.content};
+  report.ruleOrigin = origin;
+  report.rulePrompt = report.ruleCheck;
+  display(()=>paintReport());
+}
+
+// Restore only a complete, static directive that this run actually put in its
+// own request. No tokenizer API, network call, truncation or stored chat edit.
+function ruleRoom(ctx, data, rule) {
+  const cc=ctx.chatCompletionSettings;
+  const limit=Number(cc?.openai_max_context), configured=Number(cc?.openai_max_tokens);
+  const output=Math.max(Number(data.max_tokens ?? configured),Number(data.max_completion_tokens ?? configured));
+  if(![limit,configured,output].every(n=>Number.isSafeInteger(n)&&n>0))return false;
+  // Conservative upper estimate for plain text, including role wrapping,
+  // the reply allowance, and extra room for the provider's framing.
+  let left=limit-Math.max(configured,output)-512-32-3*rule.length;
+  for(const m of data.messages){
+    if(!m || !['user','assistant','system','developer'].includes(m.role) ||
+       typeof m.content!=='string' || m.tool_calls?.length || m.tool_call_id ||
+       m.media?.length || m.images?.length || m.invocations?.length ||
+       m.reasoning_details?.length || m.reasoning_blocks?.length || m.native_parts?.length ||
+       (m.reasoning!=null && typeof m.reasoning!=='string') || (m.signature!=null && typeof m.signature!=='string') ||
+       (m.name!=null && typeof m.name!=='string'))return false;
+    left-=32+3*(m.content.length+(m.name?.length||0)+(m.reasoning?.length||0)+(m.signature?.length||0));
+    if(left<0)return false;
+  }
+  return left>=0;
+}
+
+function restoreRule(ctx, data, run, watch) {
+  const list=data.messages, input=watch.input;
+  if(!watch.issued || run.ruleRestored || run.pendingStop || run.stopping ||
+     watch.report.memoryStop || previewFixture || data.type!=='normal' || data.dryRun ||
+     (ctx.mainApi && ctx.mainApi!=='openai') || (list!==watch.list && list!==watch.assembled) ||
+     data.isQuiet || data.quiet || data.json_schema || data.jsonSchema || data.response_format?.type==='json_schema' || data.response_format?.type==='json_object' ||
+     data.tools?.length || data.functions?.length || data.tool_choice ||
+     watch.state!==activeState() || currentBridgeContext(core).policy.coopActive ||
+     core.catgod.layout(list) || input.extra?.world_engine_non_story || input.extra?.is_hidden || input.extra?.isSmallSys ||
+     input.extra?.tool_invocations?.length || watch.body!==core.buildDeltaRule())return 'unverified';
+  const i=list.findLastIndex(m=>m?.role==='user'&&!m.injected);
+  if(i<0 || list.indexOf(watch.user)!==i || list[i]!==watch.user || typeof watch.user.content!=='string' ||
+     watch.user.content!==watch.outgoing || !watch.outgoing.trim() || !watch.text.trim() ||
+     (watch.outgoing!==watch.text && watch.outgoing!==watch.prepared) ||
+     !Object.isExtensible(list) || Object.isSealed(list))return 'unverified';
+  // A renamed, split or partially edited directive is not proof of loss.
+  if(list.some(m=>m?.name===core.DELTA_RULE_ID || (typeof m?.content==='string' &&
+       /本回合建图|ep_delta|写完正文后，另起一行输出|把整段放在\s*<ep_|<<<\|catgodml\|/i.test(m.content))))return 'partial';
+  if(!ruleRoom(ctx,data,watch.body))return 'budget';
+  // No async gap. Insert immediately before the same live input. Mark the
+  // run, not the array, so a repeated event cannot restore it a second time.
+  list.splice(i,0,{role:'system',content:watch.body});
+  run.ruleRestored=true;
+  return 'restored';
+}
+
+function observeRuleDelivery(list, stage, type, data) {
+  try {
+    const run=promptRun, watch=run?.ruleWatch;
+    if(!watch || run.stopping || run.type!=='normal' || (stage==='settings' && type!=='normal') ||
+       !Array.isArray(list) || !currentBoot() || simulationEpoch!==run.epoch) return;
+    const ctx=ctxInfo();
+    if(!ctx || !run.matches(ctx) || ctx.chatMetadata!==run.owner || nativeDisabled(ctx) ||
+       ctx.chat===list || ctx.chat?.length!==watch.length || ctx.chat.at(-1)!==watch.input ||
+       msgText(watch.input)!==watch.text || watch.input.swipe_id!==watch.slot) return;
+    if(list!==watch.list && !list.includes(watch.user))return;
+    if(stage==='assembled' && watch.report.ruleAssembled)return;
+    const s=settings(), report=watch.report;
+    if(s.lastReport!==report || !s.autoGraph || matchesOffstage(watch.input) ||
+       currentBridgeContext(core).policy.yieldDeltaRule ||
+       core.isAuxiliaryToolRequest?.({type:run.type,messages:list})?.isAux ||
+       core.catgod.isAuxiliary(list,core.catgod.layout(list)) ||
+       core.detectNonStoryMode?.({ctx,userInput:lastUserTextFromList(list),manualOoc:s.oocMode})?.isNonStory)return;
+    let check=graphRuleCheck(list,watch.body);
+    if(stage==='assembled')report.ruleAssembled=check.ruleCheck;
+    if(stage==='settings'){
+      report.ruleSettings=check.ruleCheck;
+      delete run.ruleWatch;
+      if(check.ruleCheck==='missing' && watch.issued && !run.ruleRestored) {
+        report.ruleRecovery=restoreRule(ctx,data,run,watch);
+        if(report.ruleRecovery==='restored')check=graphRuleCheck(list,watch.body);
+      }
+    }
+    Object.assign(report,check);
+    display(()=>paintReport());
+  }catch{ /* diagnostics must never interfere with generation */ }
+}
+
+function ruleDetail(rep) {
+  if(!rep.ruleOrigin)return '';
+  const status=x=>x==='system'?'系统消息':x==='assistant'?'助手消息':x==='missing'?'未找到完整规则':'未核实';
+  const start=rep.ruleOrigin==='native'?'已加入':rep.ruleOrigin==='script'?'脚本处理':'未观察到原生插入';
+  return '<div class="we-kv-row"><span class="we-kv-k">建图规则</span><span class="we-kv-v">'+
+    '初始 '+start+' · 提示词 '+status(rep.rulePrompt)+' · 酒馆组装 '+status(rep.ruleAssembled)+
+    ' · 请求参数 '+status(rep.ruleSettings)+
+    (rep.ruleRecovery==='restored'?' · 已在同一请求补回 1 次':
+     rep.ruleRecovery==='budget'?' · 未补回（余量不足或无法核实）':
+     rep.ruleRecovery==='partial'?' · 未补回（可能仍有规则片段）':
+     rep.ruleRecovery==='unverified'?' · 未补回（条件未确认）':'')+'</span></div>';
+}
+
 function injectDeltaRule(chat) {
   const c = core;
   if (!c?.buildDeltaRule) return;
-  // 已经注入过就不重复
-  if (Array.isArray(chat) && chat.some(m => msgText(m).includes('【本回合建图】'))) return;
+  // A title in a user quote or old reply cannot stand in for this turn's rule.
+  const body=c.buildDeltaRule();
+  if (chat.some(m => m?.is_system && m.name===c.DELTA_RULE_ID && msgText(m)===body)) return body;
 
-  const rule = { is_system: true, mes: c.buildDeltaRule(), name: 'world-engine:graph-rule' };
+  // ST and Luker map the host's narrator type to system in setOpenAIMessages.
+  // Only mark our own fixed instructions, never player or generated text.
+  const rule = { is_system: true, extra: { type: 'narrator' }, mes: body, name: c.DELTA_RULE_ID };
 
   // 插到最后一个 user 消息之前；找不到就追加到末尾
   let idx = -1;
@@ -1996,7 +2166,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
     applied: false,
     changed: false,
     candidateCount: 0,
-    graphRule: s.autoGraph,
+    graphRule: false,
     haroCoop: false,
   };
 
@@ -2087,7 +2257,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
           changed: plan.changed,
           applied: plan.applied,
           blocks: plan.blocks,
-          graphRule: Boolean(s.autoGraph && !policy.yieldDeltaRule),
+          graphRule: false,
           haroCoop: policy.coopActive,
         };
         pendingGenReport = { ...s.lastReport, blocks: [...plan.blocks] };
@@ -2129,12 +2299,19 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
     }catch(e){c.logger?.warn('simulate','注入失败',{name:e.name})}
 
     if (s.autoGraph && !policy.yieldDeltaRule) {
+      const size=chat.length;
+      const prepared=lastUserTextFromList(chat);
       const body = injectDeltaRule(chat);
-      if (body) issued.push({name:c.DELTA_RULE_ID, body, rule:true});
+      if (body) {
+        issued.push({name:c.DELTA_RULE_ID, body, rule:true,
+          proof:chat.length===size+1 && type==='normal' && run?.type==='normal' ? {prepared}:null});
+        s.lastReport.graphRule=true;
+        s.lastReport.ruleCheck='inserted';
+      }
     }
     if (owner){
       const input=ctxInfo().chat?.at(-1);
-      nativeInsertions.set(owner,{epoch,issued,run,state:curState,input,text:msgText(input)});
+      nativeInsertions.set(owner,{epoch,issued,run,state:curState,input,text:msgText(input),slot:input?.swipe_id});
     }
 
     paintReport();
@@ -2276,6 +2453,7 @@ function checkAdditional(data,run,ctx,encoding=false) {
 // A service request or another chat must never consume this cancellation.
 function stopBeforeSend(data){
   const run=promptRun,ctx=ctxInfo();
+  if (!data?.dryRun) observeRuleDelivery(data?.messages,'settings',data?.type,data);
   try{checkAdditional(data,run,ctx)}catch{
     if(run?.delivery)display(()=>core?.logger?.warn('interceptor','未完成追加记忆检查，请核对本轮发送情况'));
   }
@@ -2488,7 +2666,8 @@ function insertPromptSystem(messages, text, marker) {
 
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m?.role === 'system' && typeof m.content === 'string' && marker && m.content.startsWith(marker)) messages.splice(i, 1);
+    if (m?.role !== 'system' || typeof m.content !== 'string' || !marker) continue;
+    if (marker === '【本回合建图】' ? m.content === body : m.content.startsWith(marker)) messages.splice(i, 1);
   }
   if (!body) return false;
   let idx = -1;
@@ -2564,7 +2743,7 @@ async function runScriptModePromptStage(messages, eventData = null) {
   const report = {
     at: stamp(), type: 'script-mode', skipped: null, blocks: [],
     applied: false, changed: false, candidateCount: 0,
-    graphRule: Boolean(s.autoGraph && !policy.yieldDeltaRule),
+    graphRule: false,
     haroCoop: policy.coopActive,
   };
 
@@ -2624,15 +2803,19 @@ async function runScriptModePromptStage(messages, eventData = null) {
     }
   }catch(e){c.logger?.warn('simulate','发送前注入失败',{name:e.name})}
 
-  if (s.autoGraph && !policy.yieldDeltaRule) {
-    if (frame) issued.push({body:c.buildDeltaRule(), rule:true});
-    else insertPromptSystem(messages, c.buildDeltaRule(), '【本回合建图】');
+  const rule = s.autoGraph && !policy.yieldDeltaRule ? c.buildDeltaRule() : '';
+  if (rule) {
+    if (frame) issued.push({body:rule, rule:true});
+    else insertPromptSystem(messages, rule, '【本回合建图】');
   }
   if (frame) c.catgod.place(messages,frame,issued);
   addPersonalShots(c,s,curState,perspective,messages,frame,plan);
   remind(c,s,plan,perspective?.actorIds,messages,frame);
 
+  Object.assign(report, graphRuleCheck(messages, rule));
   s.lastReport = report;
+  try { bindRuleCheck(generation, messages, rule, report, 'script',
+    !frame && report.ruleCheck==='system' ? {} : null); } catch { /* diagnostics only */ }
   paintReport();
 }
 
@@ -2666,7 +2849,7 @@ async function onChatCompletionPromptReady(eventData) {
   const owner = ctxInfo()?.chatMetadata, epoch = simulationEpoch, run=promptRun;
   const pending = nativeInsertions.get(owner);
   if (!s.interceptorEnabled && !pending?.issued.length) return;
-
+  let observe;
   try {
     const c = await loadCore();
     if (run!==promptRun || (run && !run.matches(ctxInfo())) || epoch !== simulationEpoch || owner !== ctxInfo()?.chatMetadata) return;
@@ -2702,9 +2885,33 @@ async function onChatCompletionPromptReady(eventData) {
       diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: s.oocMode !== 'off' ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
       return;
     }
-    if (!s.interceptorEnabled) return;
+    const rule = s.autoGraph && !policy.yieldDeltaRule && pending?.epoch === epoch && pending.run === run
+      ? pending.issued.find(b => b.rule)?.body : null;
+    const active = run && run.type==='normal' && run.owner===owner && run.epoch===epoch && !run.stopping;
+    const watchOnly = active && !pending && !run.ruleWatch && s.autoGraph && !policy.yieldDeltaRule &&
+      !pendingGenReport && !eventData?.quiet && !eventData?.isQuiet;
+    const expected = rule || (watchOnly ? c.buildDeltaRule() : null);
+    const check = graphRuleCheck(messages, expected);
+    if (watchOnly && ctxInfo()?.chat?.at(-1)?.is_user && messages.some(m=>m?.role==='user' && !m.injected)) {
+      s.lastReport = {at:stamp(),type:'prompt-ready',blocks:[],changed:false,applied:false,candidateCount:0,...check};
+    }
+    if (rule && s.lastReport && s.lastReport.at === pendingGenReport?.at) Object.assign(s.lastReport, check);
+    if (!rule && pending?.run === run && pendingGenReport && s.lastReport?.at === pendingGenReport.at &&
+        (!s.autoGraph || policy.yieldDeltaRule)) {
+      s.lastReport.graphRule=false;
+      delete s.lastReport.ruleCheck;
+    }
+    if (active && expected && (rule || watchOnly)) {
+      const live=ctxInfo()?.chat?.at(-1);
+      const proof=rule && !frame && pending.input===live && pending.slot===live?.swipe_id &&
+        pending.text===msgText(live) && pending.state===activeState()
+        ? pending.issued.find(b=>b.rule)?.proof : null;
+      observe={body:expected,origin:rule?'native':'unobserved',proof};
+    }
+    if (!s.interceptorEnabled) { if (rule) paintReport(); return; }
     const curState = activeState();
     if (!curState) {
+      if (rule) paintReport();
       diagTraceSuite?.collector?.recordSkipCheck(run?.traceTicket, { stageKind: 'final_check', reason: 'no_graph', perspectiveKind: 'none', audience: 0 });
       return;
     }
@@ -2761,13 +2968,17 @@ async function onChatCompletionPromptReady(eventData) {
       changed,
       applied: (s.apply === true) && changed,
       blocks: mergedBlocks,
-      graphRule: Boolean(s.autoGraph && !policy.yieldDeltaRule),
+      graphRule: false, ...check,
       haroCoop: policy.coopActive,
     };
     paintReport();
   } catch (e) {
     if (s.lastReport) s.lastReport.skipped = '阶段二拦截异常：' + (e?.message || String(e));
     paintReport();
+  } finally {
+    if (observe && run===promptRun) {
+      try { bindRuleCheck(run,messages,observe.body,s.lastReport,observe.origin,observe.proof); } catch { /* diagnostics only */ }
+    }
   }
 }
 
@@ -3008,10 +3219,15 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
     const hasHaroMarkup = /<(?:ta_graph_delta|graph_op)\b/i.test(text);
     const wantOwn = s.autoGraph === true;
     const wantHaro = !edition?.ignore && policy.parseHaroDelta && hasHaroMarkup;
-    const original = loadChatState();
+    const source = graphSource(peekChatStore());
+    if (!source) return;
+    const original = source.state;
     const existing = cloneGraph(original);
     // Keep the graph identity for live readers, but never expose a pending draft.
     function commitGraph(next, report,accepted=false) {
+      // Recheck the live owner before mutating an object held by existing readers.
+      const live = graphSource(peekChatStore());
+      if (!live || live.store !== source.store || live.state !== source.state) return false;
       if (original && next === existing) {
         for (const key of Object.keys(original)) {
           if (!Object.prototype.hasOwnProperty.call(next, key)) delete original[key];
@@ -3019,7 +3235,8 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
         Object.assign(original, next);
         next = original;
       }
-      const saved=saveChatState(next, report);
+      const saved=saveChatState(next, report, null, source);
+      if (saved) source.state=next;
       if(saved&&receipt)receipt.committed=true;
       if(saved&&accepted&&report?.ok&&!nonStory&&(report.facts||report.grants||report.moves||report.flags))
         commands.pages.confirm(chatStore(),effectiveFloor,msg,edition);
@@ -3108,7 +3325,7 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
             : '检测到哈罗标记，当前有效正文未含建图所需的完整数据') :
           coop ? '哈罗协作中，本轮有效正文未含建图块' : '本轮没有 <ep_delta> 块';
         s.lastGraph = { at: stamp(), ok: false, reason, floor: effectiveFloor };
-        commitGraph(loadChatState(), s.lastGraph);
+        commitGraph(source.state, s.lastGraph);
         display(()=>{
           const detail=reason===heldGraphReason?heldDetail(edition):reason;
           observeGraph(peekChatStore(),{...s.lastGraph,reason:detail},!!edition?.ignore);
@@ -3572,6 +3789,11 @@ const TEMPLATE = `
           <button type="button" class="menu_button menu_button_small" id="we-expect-collapse">收起</button>
         </div>
         <div id="we-expect-hint" class="we-expect-hint"></div>
+        <div class="we-box" style="line-height:1.65">
+          <strong>比如，你想过怎样的生活？</strong>
+          <div>“想开一家面包店，偶尔去附近冒险，不想卷入王位争夺。”</div>
+          <div class="we-note">如果城里已有招租的铺子，推进时可以优先提到它。不会凭空送你一家店，也不会抹掉已经发生的事。</div>
+        </div>
         <div id="we-expect-protection-summary" class="we-note"></div>
         <div class="we-expect-panel-actions">
           <button type="button" class="menu_button menu_button_small" id="we-expect-goto-policy">定位本档保护设置 →</button>
@@ -3846,20 +4068,28 @@ const TEMPLATE = `
       </div>
       <div class="we-card">
         <details class="we-details" id="we-backfill-details">
-          <summary>旧存档增量回填（副 API · 断点续传）</summary>
+          <summary>补记剧情 · 按楼号补图与旧档回填</summary>
           <div class="we-details-body">
             <div class="we-banner-hint we-api-hint" style="display:none">
               <span>⚠️ 尚未配置副 API，无法执行旧存档回填（绝不会改用主线）。</span>
               <button type="button" class="menu_button menu_button_small we-btn-primary we-goto-api">去配置副 API →</button>
             </div>
             <div class="we-row">
-              <label for="we-bf-mode" class="we-label">扫描范围</label>
-              <select id="we-bf-mode" class="text_pole">
+              <label for="we-bf-mode" class="we-label">补图方式</label>
+              <select id="we-bf-mode" class="text_pole" style="min-width:0;max-width:100%">
+                <option value="floors" selected>按楼号补图</option>
                 <option value="smart">智能推荐（记忆总结块 + 最近 60 楼）</option>
                 <option value="recent">最近 N 楼（适合 200~300 楼补图）</option>
                 <option value="full">全量逐楼（仅建议 300 楼以内存档）</option>
               </select>
             </div>
+            <div id="we-bf-floor-wrap" class="we-field" style="display:grid;gap:8px;margin:10px 0">
+              <div class="we-note">有几楼剧情没记进图谱？填入聊天里的楼号，补记发生的事和谁知道这些事。不会改写原文或推进剧情。</div>
+              <label for="we-bf-floors"><strong>要补的楼号</strong> · 一次最多 50 楼</label>
+              <input id="we-bf-floors" type="text" class="text_pole" autocomplete="off" spellcheck="false" aria-describedby="we-bf-floor-help" placeholder="例如 619、621、623 或 619-623" style="width:100%;min-width:0;box-sizing:border-box">
+              <div id="we-bf-floor-help" class="we-note">每楼只读当前选中的 AI 正文，不带前后楼。预览免费，确认后每个可补的楼层最多调用一次副 API，可能收费。</div>
+            </div>
+            <div id="we-bf-legacy" style="display:none">
             <div class="we-grid-2">
               <div class="we-field" id="we-bf-recent-wrap" style="display:none">
                 <label for="we-bf-recent">最近扫描楼数（10~500）</label>
@@ -3874,6 +4104,7 @@ const TEMPLATE = `
               <input id="we-bf-use-baibai" type="checkbox" checked>
               <span>检测到柏宝书（ST-BaiBai-Book）摘录时优先读摘录回填（省 70%+ 额度）</span>
             </label>
+            </div>
             <div id="we-bf-warn" class="we-warn" style="display:none">⚠️ 当前聊天已超过 300 楼，全量逐楼消耗大且易塞入陈旧琐事，建议改用「智能推荐（总结 + 最近 60 楼）」。</div>
             <div class="we-row">
               <button type="button" id="we-bf-plan" class="menu_button">预估批次（0 调用）</button>
@@ -3883,13 +4114,13 @@ const TEMPLATE = `
             </div>
             <div id="we-bf-prog" style="display:none"></div>
             <div id="we-bf-receipt" role="status" aria-live="polite" style="white-space:pre-line"></div>
-            <div id="we-bf-out" class="we-box" style="white-space:pre-line"><div class="we-empty">（适合中途开启本插件的老存档；自动跳过已建图楼层，逐批更新图谱，随酒馆下一次正常保存。立即刷新或切档可能丢失本轮进度）</div></div>
+            <div id="we-bf-out" role="status" aria-live="polite" class="we-box" style="white-space:pre-line"><div class="we-empty">先预览楼号和预计请求次数。</div></div>
           </div>
         </details>
       </div>
       <div class="we-card">
         <h4>单楼建图</h4>
-        <p class="we-note">定稿后手改正文会保留原记录。要纠正这一楼，请先撤销建图。楼层编号与事实列表中的 # 一致。</p>
+        <p class="we-note">这一栏用来撤销或恢复原来的建图记录。正文从未建图，请用上方「按楼号补图」。定稿后手改正文会保留原记录。要纠正这一楼，请先撤销建图。楼层编号与事实列表中的 # 一致。</p>
         <div class="we-row">
           <label for="we-graph-floor">楼层</label>
           <input class="text_pole" id="we-graph-floor" type="number" inputmode="numeric" min="1" step="1" placeholder="输入楼层编号">
@@ -4348,7 +4579,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.4</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.5</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -4404,16 +4635,21 @@ function renderReportHtml(rep) {
     `<span class="we-chip">${escHtml(rep.at || '')}</span>`,
     `<span class="we-chip">类型 ${escHtml(rep.type || '?')}</span>`,
     rep.haroCoop ? '<span class="we-chip we-chip-accent">哈罗协作</span>' : '',
-    rep.graphRule ? '<span class="we-chip we-chip-ok">建图规则已注入</span>' : '',
+    rep.ruleRecovery==='restored' ? '<span class="we-chip we-chip-ok">建图规则已补回一次</span>' :
+    rep.ruleCheck==='system' ? '<span class="we-chip we-chip-ok">已见建图规则（系统）</span>' :
+    rep.ruleCheck==='assistant' ? '<span class="we-chip we-chip-warn">建图规则在助手消息中</span>' :
+    rep.ruleCheck==='missing' ? '<span class="we-chip we-chip-warn">未找到完整建图规则</span>' :
+    rep.ruleCheck==='inserted' ? '<span class="we-chip">已加入建图规则，未核对最终提示</span>' :
+    rep.graphRule ? '<span class="we-chip">建图已开启，未核对最终提示</span>' : '',
   ].filter(Boolean).join('');
 
   if (rep.skipped) {
-    return `<div class="we-report-head">${head}</div><div class="we-warn">跳过：${escHtml(rep.skipped)}</div>`;
+    return `<div class="we-report-head">${head}</div>${ruleDetail(rep)}<div class="we-warn">跳过：${escHtml(rep.skipped)}</div>`;
   }
 
   const meta = `<div class="we-kv-row"><span class="we-kv-k">当前视角</span><span class="we-kv-v">${escHtml(rep.speaker || '?')}（候选块 ${rep.candidateCount ?? 0}）</span></div>`;
   if (!rep.blocks || !rep.blocks.length) {
-    return `<div class="we-report-head">${head}</div>${meta}<div class="we-empty">没有识别到需要处理的注入块。</div>`;
+    return `<div class="we-report-head">${head}</div>${ruleDetail(rep)}${meta}<div class="we-empty">没有识别到需要处理的注入块。</div>`;
   }
 
   const items = rep.blocks.map(b => {
@@ -4429,7 +4665,7 @@ function renderReportHtml(rep) {
     return `<div class="we-report-item"><div class="we-report-line"><span>#${b.index} <span class="we-chip">${escHtml(b.reason + stageTag)}</span> · ${b.originalLength} 字</span>${statusChip}</div>${quotes}</div>`;
   }).join('');
 
-  return `<div class="we-report-head">${head}</div>${meta}${items}`;
+  return `<div class="we-report-head">${head}</div>${ruleDetail(rep)}${meta}${items}`;
 }
 
 const heldGraphReason='选稿与建图依据不一致，未沿用旧建图块';
@@ -7039,6 +7275,9 @@ function installHooks() {
       run.receiptBook=run.observe?.(entries);
       run.observe=null;
     });
+    es.on(et.GENERATE_AFTER_DATA||'generate_after_data',(data,dryRun)=>{
+      if (!dryRun && !data?.dryRun) observeRuleDelivery(data?.prompt,'assembled');
+    });
     es.on(et.CHAT_COMPLETION_SETTINGS_READY||'chat_completion_settings_ready',stopBeforeSend);
     const clear=()=>{promptRun=null;pendingGenReport=null;offstageTurn=null;};
     const clearAndExpect=()=>{clear();expectGenerating=false;checkExpectEntry();};
@@ -7102,6 +7341,7 @@ function installHooks() {
       latestStoryTrace = null;
       diagTraceSuite?.store?.invalidateScope('chat_switched');
       display(()=>{refs?.reflections?.clear();refs?.analysis?.clear();refs?.copyTools?.clear();refs?.graphTools?.clear()});
+      refs?.backfill?.clear?.();
       backfillApp?.invalidate();
       promptRun = null;pendingGenReport=null;bookTurn=null;retainedHistory=new WeakMap();
       offstageTurn=null;

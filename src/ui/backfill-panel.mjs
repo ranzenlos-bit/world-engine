@@ -1,5 +1,6 @@
 // The view receives counts, a storage indication and an opaque command only.
 const labels = {
+  numbers:'请填写楼号，例如 619、621、623 或 619-623。范围从小到大，最多 50 楼，输入不超过 512 字。',
   'no-chat':'请先打开聊天。',
   'no-state':'本聊天暂无回填断点。',
   'no-provider':'副 API 未配置，请先配置副 API。不会改用主线。',
@@ -22,15 +23,69 @@ const labels = {
 const unresolved = n => n ? '另有 ' + n + ' 楼正文无法确认，未写入断点。' : '';
 export function attachBackfill({ root, app, progress, refresh }) {
   const el = id => root.find('#we-bf-' + id);
-  const options = () => ({
+  const exact = () => el('mode').val() === 'floors';
+  const input = () => String(el('floors').val() || '').trim();
+  let ticket;
+  const why = {range:'本档没有这楼',done:'已建图或已检查',player:'玩家发言',other:'系统或非剧情消息',
+    selection:'无法确认选稿，或已有建图记录',empty:'没有可确认的剧情正文',size:'整楼超出副 API 输入上限，不会截断发送'};
+  const options = () => exact() ? {mode:'floors',floors:input()} : ({
     mode:String(el('mode').val() || 'smart'),
     recentFloors:Number(el('recent').val() || 80),
     maxBatches:Number(el('max-batches').val() || 10),
     preferBaiBaiDigest:el('use-baibai').prop('checked') !== false,
   });
   const invalid = () => el('out').text('请核对扫描范围、资料来源和批数。每次可选 1 到 50 批。');
+  function layout() {
+    const single=exact(), running=app.view().running;
+    el('floor-wrap').toggle(single);
+    el('legacy').toggle(!single);
+    el('reset').toggle(!single);
+    if(single)el('warn').hide();
+    el('plan').text(single?'免费预览':'预估批次（0 调用）');
+    el('run').toggle(!single||!!ticket||running).text(running?'执行中…':!single?'开始 / 继续回填':
+      ticket?'确认补图 · 最多 '+ticket.count+' 次':'确认补图');
+  }
+  function clear() {
+    ticket=null;
+    el('floors').val('');
+    if(!app.view().running){
+      el('out').empty();
+      el('receipt').empty();
+      el('prog').hide();
+    }
+    layout();
+  }
+  function changed() {
+    ticket=null;
+    if(app.view().running)return;
+    layout();
+    el('prog').hide();
+    el('out').text(exact()?'输入楼号后点「免费预览」，先看看哪些楼能补。':'');
+    if(!exact())estimate();
+  }
+  function review() {
+    if(app.view().running)return;
+    if(!exact())return estimate();
+    ticket=null;
+    const command=input() && app.prepare(options());
+    const plan=command?app.review(command):{error:'numbers'};
+    if(!plan||plan.error){
+      el('out').text(labels[plan?.error]||labels.unavailable);
+    }else{
+      const count=plan.plannedBatches;
+      if(count)ticket={command,value:input(),count};
+      el('out').text([
+        count?'可补 '+count+' 楼 · 最多请求副 API '+count+' 次':'没有可补的楼层，不会发出请求。',
+        ...plan.selected.map(x=>'#'+x.floor+' · '+x.characters+' 字'),
+        ...plan.skipped.map(x=>'跳过 #'+x.floor+' · '+(why[x.reason]||'无法确认')),
+        count?'只更新本档图谱。补完请等酒馆正常保存后再切档。':'',
+      ].filter(Boolean).join('\n'));
+    }
+    layout();
+  }
   const estimate = () => {
     if (app.view().running) return;
+    if(exact())return;
     const plan = app.preview(options());
     if (!plan) return invalid();
     el('recent-wrap').toggle(plan.mode === 'recent');
@@ -51,13 +106,14 @@ export function attachBackfill({ root, app, progress, refresh }) {
   function paint(v) {
     operation = v.operation;
     const { running, acceptedBatches:n, limit } = v;
-    el('run').prop('disabled', running).text(running ? '执行中…' : '开始 / 继续回填');
+    el('run').prop('disabled', running);
+    layout();
     el('stop').toggle(running).prop('disabled', v.status === 'stopping').text(v.status === 'stopping' ? '正在停止…' : '停止');
-    for (const id of ['mode','recent','max-batches','use-baibai','plan']) el(id).prop('disabled', running);
+    for (const id of ['mode','recent','max-batches','use-baibai','floors','plan']) el(id).prop('disabled', running);
     if (limit) el('prog').show().html(progress(n, limit, '已接收批次'));
     else el('prog').hide().empty();
     if (!operation) {
-      el('out').text('先预估批次不会调用副 API。回填只更新当前聊天，酒馆保存前请勿刷新。');
+      el('out').text(exact()?'输入楼号后点「免费预览」，先看看哪些楼能补。':'先预估批次不会调用副 API。回填只更新当前聊天，酒馆保存前请勿刷新。');
       el('receipt').empty();
       return;
     }
@@ -80,23 +136,27 @@ export function attachBackfill({ root, app, progress, refresh }) {
     }
   }
   function submit(kind) {
-    const command = app.prepare(options(), kind);
+    if(exact()&&(kind!=='run'||app.view().running||!ticket||ticket.value!==input()))return;
+    const command = exact()?ticket.command:app.prepare(options(),kind);
+    ticket=null;
     if (!command) return invalid();
     app.dispatch(command).then(status => {
-      if (status === 'no-chat' && !app.view().operation) el('out').text(labels[status]);
+      if (status==='stale'||(status==='no-chat'&&!app.view().operation)) el('out').text(labels[status]);
+      layout();
     });
   }
-  for (const id of ['mode','recent','max-batches','use-baibai']) el(id).on('change', estimate);
-  el('plan').on('click', estimate);
+  for (const id of ['mode','recent','max-batches','use-baibai']) el(id).on('change', changed);
+  el('floors').on('input', changed);
+  el('plan').on('click', review);
   el('run').on('click', () => submit('run'));
   el('stop').on('click', () => app.stop(operation));
   el('reset').on('click', () => submit('reset'));
   return {
-    estimate,
+    estimate,clear,
     open() {
       unsubscribe ||= app.subscribe(paint);
       paint(app.view());
     },
-    close() { unsubscribe?.(); unsubscribe = null; },
+    close() { ticket=null;unsubscribe?.(); unsubscribe = null; },
   };
 }

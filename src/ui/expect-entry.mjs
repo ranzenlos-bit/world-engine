@@ -2,7 +2,7 @@
 // Strict layering: ZERO imports from core, host, network, or storage layers.
 
 const NOTICE_ID = 'we-expect-notice';
-const BASE_HINT = '世界期望可完全留空。目前可以查看和调整本档的保护设置。';
+const BASE_HINT = '告诉后台推进你想做什么、偏爱什么、想避开什么。它会在本档已有的线索里挑选更合意的内容。可完全留空，继续按原设置玩。';
 
 const REASON_HINT = {
   'capacity': '提醒记录已满。为避免旧档重复弹出，后续只在面板提示。',
@@ -55,7 +55,7 @@ export function createExpectUi() {
       '  <strong class="we-expect-notice-title">世界期望</strong>',
       '  <button type="button" class="we-expect-notice-x" data-expect-action="close" aria-label="关闭提醒">✕</button>',
       '</div>',
-      '<p class="we-expect-notice-body">可在面板查看本档的保护设置，也可以稍后再看。</p>',
+      '<p class="we-expect-notice-body">想让世界多留意哪些线索？比如想开店、少打仗。可以稍后再填，不填也能玩。</p>',
       '<div class="we-expect-notice-actions">',
       '  <button type="button" class="menu_button menu_button_small we-btn-primary" data-expect-action="open">查看世界期望</button>',
       '  <button type="button" class="menu_button menu_button_small" data-expect-action="dismiss">先这样玩</button>',

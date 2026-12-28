@@ -4,6 +4,11 @@ const idle = Object.freeze({ status:'idle', running:false, operation:0, accepted
 const modes = ['smart','recent','full'];
 const fields = ['mode','maxBatches','recentFloors','preferBaiBaiDigest'];
 function parameters(input) {
+  if (input?.mode==='floors') {
+    if (Object.keys(input).some(k=>k!=='floors' && !fields.includes(k)) ||
+        typeof input.floors!=='string' || !input.floors.trim() || input.floors.length>512)return null;
+    return Object.freeze({mode:'floors',floors:input.floors,preferBaiBaiDigest:false,maxBatches:50});
+  }
   if (!input || Object.keys(input).some(k => !fields.includes(k))) return null;
   const { mode, maxBatches, recentFloors, preferBaiBaiDigest } = input;
   if (!modes.includes(mode) || !Number.isInteger(maxBatches) || maxBatches < 1 || maxBatches > 50 ||
@@ -46,9 +51,19 @@ export function createBackfill({ host, receive, run }) {
     const command = Object.freeze({ kind, operation:++serial });
     let frame;
     try { frame = host.capture(options, kind === 'reset'); }
-    catch { frame = { error:'unavailable' }; }
+    catch (e) { frame = { error:e instanceof RangeError && options.mode==='floors' ? 'numbers':'unavailable' }; }
     intents.set(command, { options, frame, owner:host.read(), prior:tasks.get(host.read()) });
     return command;
+  }
+  // Show counts from the exact immutable intent the player can confirm.
+  // Do not expose a source row, provider or prompt to the panel.
+  function review(command) {
+    const item=intents.get(command);
+    if(!item||item.options.mode!=='floors'||item.result)return null;
+    const {frame}=item;
+    if(frame.error)return {error:frame.error};
+    const {selected,skipped,plannedBatches}=frame.plan;
+    return Object.freeze({selected,skipped,plannedBatches});
   }
   function dispatch(command) {
     const item = intents.get(command);
@@ -139,5 +154,5 @@ export function createBackfill({ host, receive, run }) {
     for (const job of [...active]) job.cancel();
     notify();
   }
-  return Object.freeze({ preview, prepare, dispatch, stop, view, invalidate, subscribe });
+  return Object.freeze({ preview, prepare, review, dispatch, stop, view, invalidate, subscribe });
 }

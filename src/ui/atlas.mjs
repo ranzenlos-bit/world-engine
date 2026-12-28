@@ -35,7 +35,7 @@ const destinations=[
  ['bridge','一键安全推荐','we-quick-safe','套用安全配置或撤销上次更改','shield'],
  ['log','运行状态','we-status','日志、连接和最近建图','trace'],
  ['care','旧档安全副本','we-copy-details','新建或核对副本','guide'],
- ['care','旧档增量回填','we-backfill-details','先预览范围，只补图谱','guide'],
+ ['care','按楼号补图','we-backfill-details','漏记剧情 · 旧档增量回填','guide'],
  ['care','单楼建图','we-graph-floor','撤销、恢复与稿件确认','reset'],
  ['care','剧情纠正','we-fix-count','核对本档待确认的修正','mark'],
  ['sim','推进节奏和深度','we-sim','更换档位、设置间隔','advance'],
@@ -84,11 +84,13 @@ export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJourn
  function grouped(active){
    const rows=[
      ['查看世界',[['overview','世界手记'],['graph','人物簿'],['book','世界书'],['know','知情边界']]],
-     ['管理本档',[['sim','世界推进'],['care','图谱管理']]],
+     ['管理本档',[['sim','世界推进'],['care','图谱管理'],['we-backfill-details','按楼号补图'],['we-expect-open','世界期望']]],
      ['插件设置',[['api','副 API 与预算'],['bridge','引擎设置'],['log','日志与诊断']]]
    ];
    return '<div class="jr-settings-start">'+destButton(destinations.find(d=>d[2]==='we-quick-safe'))+'</div><div class="ww-tabs jr-catalog">'+rows.map(([heading,items])=>
-     '<h4>'+heading+'</h4><div>'+items.map(([id,name])=>b('tab:'+id,tabs.find(t=>t.id===id).icon+'<span>'+name+'</span>'+glyph('chevron'),'ww-dest '+(active.tab===id?'is-this':''))).join('')+'</div>'
+     '<h4>'+heading+'</h4><div>'+items.map(([id,name])=>id.startsWith('we-')?
+       b('dest:'+id,glyph(id==='we-backfill-details'?'guide':'mark')+'<span>'+name+'</span>'+glyph('chevron'),'ww-dest'):
+       b('tab:'+id,tabs.find(t=>t.id===id).icon+'<span>'+name+'</span>'+glyph('chevron'),'ww-dest '+(active.tab===id?'is-this':''))).join('')+'</div>'
    ).join('')+'</div>'+b('style',glyph('orbit')+'悬浮入口','ww-result jr-style');
  }
  function dismiss(){
@@ -151,6 +153,12 @@ export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJourn
    }
    setTab(item[0]);
    const el=q('#'+id);
+   if(id==='we-backfill-details'){
+     const mode=q('#we-bf-mode');
+     if(mode && !mode.disabled && mode.value!=='floors'){
+       mode.value='floors';mode.dispatchEvent(new Event('change',{bubbles:true}));
+     }
+   }
    if(id==='we-expect-open'||id==='we-reflections-open'){
      if(el?.getAttribute('aria-expanded')!=='true')el?.click();
      return;

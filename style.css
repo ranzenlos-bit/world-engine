@@ -413,7 +413,7 @@
   inset: 0;
   z-index: 8950;
   background: var(--we-overlay-bg);
-  backdrop-filter: blur(3px);
+  /* Avoid resampling the entire moving chat through both fixed layers. */
   display: none;
 }
 .we-overlay.we-show { display: block; }
@@ -429,8 +429,6 @@
   background-image: var(--we-bg-grad);
   border: 1px solid var(--we-border-strong);
   box-shadow: var(--we-shadow);
-  backdrop-filter: blur(var(--we-blur));
-  -webkit-backdrop-filter: blur(var(--we-blur));
   font-family: var(--we-font);
   font-size: 13px;
   line-height: 1.5;

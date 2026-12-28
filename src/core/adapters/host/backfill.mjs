@@ -50,11 +50,15 @@ function externalHistory(prefer) {
 // Runtime references never cross the command/query interface. The existing
 // row + swipe + epoch check stays bound for the WHOLE run, including renewals.
 export function backfillHost({ context, read, config, bind, revision, writable, save, previewing,
-  plan, story, emptyState, provider }) {
+  plan, story, emptyState, provider, selectedPage }) {
   function inputs(options) {
     const cfg = config();
     return {
       ...options, tagPatterns:cfg.tagPatterns,
+      ...(options.mode==='floors'?{
+        customStoryTags:cfg.customStoryTags,customExcludeTags:cfg.customExcludeTags,inputLimit:cfg.input,
+        checkFloor:(row,i)=>!!selectedPage?.(read(),context()?.chat,i,row),
+      }:{}),
       baibaiHistory:externalHistory(options.preferBaiBaiDigest),
       selectStory:raw => story(raw, cfg),
     };
@@ -78,6 +82,20 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
     };
     const dependencies = policy();
     const source = JSON.stringify(history?.baibaiHistory);
+    const exact=!reset&&options.mode==='floors';
+    // Revalidate selected swipes as well as the host row snapshot. No fact or
+    // draft of a different swipe can authorize this request.
+    const selections=new Map();
+    if(exact)history.checkFloor=(row,i)=>{
+      const page=selectedPage?.(store,ctx.chat,i,row);
+      if(!page)return false;
+      selections.set(i,page.key);
+      return true;
+    };
+    const stillSelected=()=>{
+      for(const [i,key] of selections)if(selectedPage(store,ctx.chat,i,ctx.chat[i])?.key!==key)return false;
+      return true;
+    };
     const initialHead = store.backfillHead;
     let expected = store.state, head = initialHead, rev = revision(store), content = graphText(expected);
     const valid = () => {
@@ -87,7 +105,7 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
           source === JSON.stringify(externalHistory(options.preferBaiBaiDigest))) &&
           dependencies === policy() && read() === store && chatKey(context()) === scope &&
           store.backfillHead === head && revision(store) === rev && store.state === expected &&
-          content === graphText(expected) && fixed();
+          content === graphText(expected) && stillSelected() && fixed();
       } catch { return false; }
     };
     const state = content ? JSON.parse(content) : emptyState();
@@ -97,7 +115,19 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
       const text = graphText(next);
       if (!supported(next) || !valid()) return false;
       if (expected && Object.hasOwn(expected, 'customAvatars')) next.customAvatars = expected.customAvatars;
-      if (!save(store, next, nextHead)) return false;
+      let fields;
+      if(exact){
+        const i=next.backfillMeta?.sources?.at(-1)?.anchor;
+        if(!selections.has(i))return false;
+        if(!store.storyEditions?.[i]){
+          const page=selectedPage(store,ctx.chat,i,ctx.chat[i]);
+          if(!page||page.key!==selections.get(i))return false;
+          // Track the selected row across reloads, without inventing a live
+          // ep_delta confirmation or touching the original message.
+          fields={storyEditions:{...store.storyEditions,[i]:page}};
+        }
+      }
+      if (!save(store, next, nextHead, fields)) return false;
       // No post-write re-binding to whatever the host happens to expose next.
       expected = next;
       head = nextHead;
