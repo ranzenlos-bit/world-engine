@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.6';
+const PLUGIN_VERSION = 'v0.12.7';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -597,18 +597,30 @@ async function loadBackfillPanel() {
       revision:store => (revisions.get(store) || 0) - (appearance.get(store) || 0),
       writable:canWriteBackfill,
       save:(store, next, head, fields) => saveChatState(next, undefined, { store, head, fields }),
-      selectedPage:(store,chat,i,row)=>{
+      selectedPage:(store,chat,i,row,reason)=>{
+        const skip=key=>{reason?.(key);return null};
         if(!store||!commands||!row||chat?.[i]!==row||!storySpeaker(row)||row.extra?.is_hidden||
            row.extra?.isSmallSys||row.extra?.world_engine_non_story||row.extra?.tool_invocations?.length||row.role==='tool'||
-           !commands.compat.selected(row)||commands.compat.temporary(row)||
-           commands.pages.local(store).fault)return null;
+           commands.pages.local(store).fault)return skip('selection');
+        if(!commands.compat.selected(row))return skip('swipe');
+        if(commands.compat.temporary(row))return skip('pending');
         const v=commands.pages.inspect(store,chat,i);
-        if(v.changed||v.blocked||v.stopped||v.transaction||v.pendingMvu||
-           v.page.muted||v.page.ignore||v.page.confirmed||v.page.embeddedGraph)return null;
-        return v.page;
+        if(v.blocked||v.stopped||v.transaction||v.pendingMvu)return skip('pending');
+        if(v.page.muted)return skip('muted');
+        if(v.page.embeddedGraph||v.page.ignore)return skip('held');
+        if(v.page.confirmed||v.last?.confirmed)return skip('confirmed');
+        if(v.last?.emptyOwner&&v.last.emptyOwner!==v.page.emptyOwner)return skip('changed');
+        if(v.changed){
+          // Only an explicit unhide of the identical, never recorded row
+          // may proceed without a reload. Never accept an unseen edit here.
+          const hidden=commands.pages.local(store).hiddenAtLoad?.get(row);
+          if(v.last||store.storyEditions?.[i]||v.rev||v.page.blocks.length||
+             hidden?.floor!==i||hidden.key!==v.page.key)return skip(v.last?'changed':'unseeded');
+        }
+        return {...v.page,archiveKey:commands.pages.archiveKey(row,v.page)};
       },
       provider:valid => buildProvider(c, false, false, null, valid),
-      plan:(chat,state,opts)=>c.planBackfill(selectedHistory(chat),state,
+      plan:(chat,state,opts)=>c.planBackfill(selectedHistory(chat,true),state,
         opts.mode==='floors'?{...opts,selectionText:c.selectionText,onlyPayload:c.onlyPayload}:opts), emptyState:c.emptyState,
       story:(text, cfg) => c.extractStoryDigest(text, { customStoryTags:cfg.customStoryTags,
         customExcludeTags:cfg.customExcludeTags, includeParallel:false, includeSnapshot:false }),
@@ -1421,6 +1433,33 @@ function readMemoryTimes(state,id,floor,views,line=null){
       memo.set(i,value);
       return value;
     };
+    // Backfill records have a recording position even if their date is
+    // unknown. Recheck the same current branch, selected body and visibility
+    // before allowing a read. This path cannot publish a clock observation.
+    const archived=new Map();
+    at.archive=(i,source)=>{
+      if(!Number.isSafeInteger(i)||i<0||i>through||mutedFloors.has(i)||!chat[i]||chat[i]!==raw[i])return null;
+      if(archived.has(i))return archived.get(i);
+      const m=chat[i],prev=raw[i-1];
+      if(m.is_system||m.role==='system'||serviceRow(m)||!commands.compat.selected(m)||
+         commands.compat.temporary(m)||c.parallelFloor(m)||m.extra?.world_engine_non_story)return null;
+      const undated={date:null,world:'',text:''};
+      if(m.is_user||m.role==='user'){
+        // A legacy batch can end at a player turn. It is never a date.
+        return source!=='floor'&&!c.isNonStoryUserInput(msgText(m),m.extra)?undated:null;
+      }
+      if(!storySpeaker(m)||c.isNonStoryReply(c.graphMarkup(msgText(m)),m.extra,{openingOnly:true})||
+         prev?.is_user&&c.isNonStoryUserInput(msgText(prev),prev.extra))return null;
+      const v=commands.pages.inspect(store,raw,i);
+      const saved=store.storyEditions?.[i];
+      if(v.blocked||v.stopped||v.transaction||v.pendingMvu||v.page.ignore||v.page.muted||v.page.embeddedGraph||
+         v.last?.archiveKey&&v.last.archiveKey!==commands.pages.archiveKey(m,v.page)||
+         !saved&&m.swipes?.length>1||v.changed&&!commands.pages.sameArchiveBody(m,v))return null;
+      const row=v.changed?null:at(i);
+      const evidence=row?{...row,selected:!!saved&&!!v.last?.archiveKey&&v.last.archiveKey===commands.pages.archiveKey(m,v.page)}:undated;
+      archived.set(i,evidence);
+      return evidence;
+    };
     const known=line?.known??c.knowledgeView(state,through);
     if(!line)return commands.chronology.memoryTimes(state,id,through,views,known,at);
     const page=commands.chronology.memoryPage(state,through,known,at,line);
@@ -1502,11 +1541,26 @@ function scheduledActions(c,state,env,floor,chat,track){
   });
 }
 
-function selectedHistory(chat){
+function selectedHistory(chat,forBackfill=false){
   const owner=ctxInfo()?.chatMetadata?.[CHAT_KEY],pages=owner?.storyEditions;
   const detached=owner?.storyTrips?.length?commands?.travel?.hidden(owner):null;
   // Preserve floor numbers while excluding historical discussions from story-only consumers.
   const skip=m=>m?.extra?.world_engine_non_story===true || core?.isDiscussionRecord(msgText(m),m?.extra);
+  if(forBackfill){
+    // Preserve indices, but never forward excluded text to either the
+    // single-floor selector or the legacy summary and batch readers.
+    const player=m=>m?.is_user||m?.role==='user';
+    const discussion=m=>!!m&&(skip(m)||(player(m)?core.isNonStoryUserInput(msgText(m),m.extra)
+      :core.isNonStoryReply(core.graphMarkup(msgText(m)),m.extra,{openingOnly:true})));
+    return chat.map((m,i)=>{
+      if(!m)return m;
+      const reason=detached?.(i)?'branch':pages?.[i]?.muted?'muted':
+        m.extra?.is_hidden?'hidden':m.is_system||m.role==='system'?'system':
+        serviceRow(m)?'service':discussion(m)?'discussion':
+        !player(m)&&player(chat[i-1])&&discussion(chat[i-1])?'paired':'';
+      return reason?{is_system:true,role:'system',mes:'',is_user:!!player(m),backfillSkip:reason}:m;
+    });
+  }
   const omitted=(m,i)=>detached?.(i)||pages?.[i]?.muted || serviceRow(m) || skip(m) ||
     (i>0 && m && !m.is_user && chat[i-1]?.is_user && skip(chat[i-1]));
   if(!chat.some(omitted))return chat;
@@ -2140,6 +2194,84 @@ function graphRuleCheck(messages, rule) {
 
 // Observe only the current foreground request. The host can also build
 // previews, tool calls or summaries while a story turn is still in flight.
+// Some hosts make a shallow filtered list in createGenerationParameters.
+// Bind ordered message objects AND their text, never just a prompt checksum.
+function samePreparedList(watch,list,data,ctx){
+  const cc=ctx.chatCompletionSettings;
+  if(!cc?.chat_completion_source||cc.chat_completion_source!==data.chat_completion_source||
+    typeof data.stream!=='boolean'||typeof data.model!=='string'||!data.model.trim()||
+    !Number.isSafeInteger(data.max_tokens)||data.max_tokens!==cc.openai_max_tokens)return false;
+  const snap=watch.assembled;
+  return !!snap&&snap.length===list.length&&snap.every(([m,role,body,name],i)=>
+    list[i]===m&&role===m.role&&body===m.content&&name===m.name);
+}
+
+// Only use template signals from system messages. An old player turn may
+// quote any of these tags, including a complete previous discussion.
+function recorderFrame(list) {
+  const sequence=['正文开始','历史开始','深度900分界','深度2分界','历史结束','正文结束'];
+  const at=[];
+  let slot=0, discussion=0, contract=0, protocols=0, closed=0, template=0;
+  let story=false, doneOnly=false, recorder=false;
+  for (const [i,m] of list.entries()) {
+    if((m?.role!=='system' && m?.role!=='developer') || typeof m.content!=='string') continue;
+    const text=m.content;
+    if(text.includes('<|命定_场外原生|>'))return null;
+    if(text.includes('<|命定_场外讨论|>')){
+      if(at.length)return null;
+      discussion++;
+    }
+    for(const x of text.matchAll(/<\|命定_(正文开始|历史开始|深度900分界|深度2分界|历史结束|正文结束)\|>/g)){
+      if(x[1]!==sequence[at.length])return null;
+      at.push(i);
+    }
+    if(at.length===1 && text.includes('<VOID_output_contract id="RECORDER_OUTPUT">'))contract++;
+    if(at.length<5)continue;
+    slot+=text.split('<|命定_运行规则区|>').length-1;
+    if(text.includes('</recorder_output>'))recorder=true;
+    if(text.includes('<VOID_after_format_protocols target="recorder_after_format">'))protocols++;
+    if(protocols && text.includes('</VOID_after_format_protocols>'))closed++;
+    if(closed && /<VOID_output_assembler>\s*<recorder_output>/.test(text) &&
+       /<\/recorder_body>\s*<recorder_after_format>/.test(text) &&
+       /<\/recorder_after_format>\s*<\/recorder_output>\s*<\/VOID_output_assembler>/.test(text)){
+      template++;
+      story=/<gametxt>[\s\S]*?<\/gametxt>\s*<\/recorder_body>/.test(text);
+      doneOnly=/<recorder_after_format>\s*<recorder_done\s*\/>\s*<\/recorder_after_format>/.test(text);
+    }
+  }
+  if(!recorder || slot!==1 || at.length!==sequence.length || discussion>1)return null;
+  const complete=contract===1 && protocols===1 && closed===1 && template===1;
+  return {at,discussion:!!discussion,sleep:complete && !!discussion && !story && doneOnly,
+    afterFormat:complete && story && !discussion};
+}
+
+// This merge folds the whole history, including its system injections, into
+// the player row. Keep only our own verified rule in leading system space.
+// Never rewrite a preset, a template, a quoted rule or a player message.
+function preserveRulePosition(list,watch){
+  if(!watch.issued||!Object.isExtensible(list)||Object.isSealed(list)||
+     !list.every(m=>m&&typeof m.content==='string'&&!m.tool_calls?.length&&!m.tool_call_id&&m.role!=='tool'))return;
+  const candidate=list.findIndex(m=>m.role==='system' && m.content===watch.body && (!m.name||m.name===core.DELTA_RULE_ID));
+  if(candidate<0 || list.some((m,i)=>i!==candidate && m.content.includes(watch.body)))return;
+  const old=watch.item=list[candidate];
+  const frame=recorderFrame(list);
+  if(!frame || frame.discussion)return;
+  const {at}=frame;
+  if(candidate<=at[1]||candidate>=at[4]||!list.slice(at[1]+1,at[4]).includes(watch.user))return;
+  const body=frame.afterFormat ? core.buildDeltaRule('recorder_after_format') : old.content;
+  const item=body===old.content?old:{...old,content:body};
+  const first=list.findIndex(m=>m.role!=='system');
+  const pos=Math.min(at[0],first<0?at[0]:first);
+  list.splice(candidate,1);
+  list.splice(pos,0,item);
+  watch.body=body;
+  watch.positioned=true;
+  watch.item=item;
+  if(SCRIPT_MODE)issuedReminders.set(item,body);
+  watch.report.rulePosition='outside';
+  if(frame.afterFormat)watch.report.ruleFormat='recorder_after_format';
+}
+
 function bindRuleCheck(run, list, body, report, origin, proof) {
   if (!run || run !== promptRun || run.type !== 'normal' || !body || !report || !Array.isArray(list)) return;
   const ctx = ctxInfo(), input = ctx?.chat?.at(-1);
@@ -2150,6 +2282,8 @@ function bindRuleCheck(run, list, body, report, origin, proof) {
   run.ruleWatch = {list, user, input, text:msgText(input), slot:input.swipe_id,
     length:ctx.chat.length, body, report, origin, state:activeState(),
     issued:!!proof, prepared:proof?.prepared, outgoing:user.content};
+  if(proof&&!report.memoryStop&&settings().autoGraph&&!currentBridgeContext(core).policy.yieldDeltaRule)
+    preserveRulePosition(list,run.ruleWatch);
   report.ruleOrigin = origin;
   report.rulePrompt = report.ruleCheck;
   display(()=>paintReport());
@@ -2182,7 +2316,7 @@ function restoreRule(ctx, data, run, watch) {
   const list=data.messages, input=watch.input;
   if(!watch.issued || run.ruleRestored || run.pendingStop || run.stopping ||
      watch.report.memoryStop || previewFixture || data.type!=='normal' || data.dryRun ||
-     (ctx.mainApi && ctx.mainApi!=='openai') || (list!==watch.list && list!==watch.assembled) ||
+     (ctx.mainApi && ctx.mainApi!=='openai') || (list!==watch.list && !samePreparedList(watch,list,data,ctx)) ||
      data.isQuiet || data.quiet || data.json_schema || data.jsonSchema || data.response_format?.type==='json_schema' || data.response_format?.type==='json_object' ||
      data.tools?.length || data.functions?.length || data.tool_choice ||
      watch.state!==activeState() || currentBridgeContext(core).policy.coopActive ||
@@ -2213,7 +2347,11 @@ function observeRuleDelivery(list, stage, type, data) {
     if(!ctx || !run.matches(ctx) || ctx.chatMetadata!==run.owner || nativeDisabled(ctx) ||
        ctx.chat===list || ctx.chat?.length!==watch.length || ctx.chat.at(-1)!==watch.input ||
        msgText(watch.input)!==watch.text || watch.input.swipe_id!==watch.slot) return;
-    if(list!==watch.list && !list.includes(watch.user))return;
+    const positioned=watch.positioned&&list.some(m=>m?.role==='system'&&m.content===watch.body);
+    const envelope=positioned&&list.some(m=>m?.role==='user'&&typeof m.content==='string'&&
+      m.content.includes('<Participant_input>')&&m.content.includes('</Participant_input>')&&
+      watch.outgoing?.trim?.()&&m.content.includes(watch.outgoing.trim()));
+    if(list!==watch.list && !list.includes(watch.user)&&!envelope)return;
     if(stage==='assembled' && watch.report.ruleAssembled)return;
     const s=settings(), report=watch.report;
     if(s.lastReport!==report || !s.autoGraph || matchesOffstage(watch.input) ||
@@ -2222,7 +2360,10 @@ function observeRuleDelivery(list, stage, type, data) {
        core.catgod.isAuxiliary(list,core.catgod.layout(list)) ||
        core.detectNonStoryMode?.({ctx,userInput:lastUserTextFromList(list),manualOoc:s.oocMode})?.isNonStory)return;
     let check=graphRuleCheck(list,watch.body);
-    if(stage==='assembled')report.ruleAssembled=check.ruleCheck;
+    if(stage==='assembled'){
+      watch.assembled=list.filter(m=>m&&typeof m==='object').map(m=>[m,m.role,m.content,m.name]);
+      report.ruleAssembled=check.ruleCheck;
+    }
     if(stage==='settings'){
       report.ruleSettings=check.ruleCheck;
       delete run.ruleWatch;
@@ -2232,6 +2373,8 @@ function observeRuleDelivery(list, stage, type, data) {
       }
     }
     Object.assign(report,check);
+    if(stage==='settings')run.graphCheck={user:watch.input,slot:watch.slot,text:watch.text,length:watch.length,
+      status:report.ruleRecovery==='restored'?'restored':check.ruleCheck};
     display(()=>paintReport());
   }catch{ /* diagnostics must never interfere with generation */ }
 }
@@ -2241,7 +2384,8 @@ function ruleDetail(rep) {
   const status=x=>x==='system'?'系统消息':x==='assistant'?'助手消息':x==='missing'?'未找到完整规则':'未核实';
   const start=rep.ruleOrigin==='native'?'已加入':rep.ruleOrigin==='script'?'脚本处理':'未观察到原生插入';
   return '<div class="we-kv-row"><span class="we-kv-k">建图规则</span><span class="we-kv-v">'+
-    '初始 '+start+' · 提示词 '+status(rep.rulePrompt)+' · 酒馆组装 '+status(rep.ruleAssembled)+
+    '初始 '+start+(rep.rulePosition==='outside'?' · 已将建图规则单独放在合并区外':'')+
+    (rep.ruleFormat==='recorder_after_format'?' · 建图块放在预设附加区末尾':'')+' · 提示词 '+status(rep.rulePrompt)+' · 酒馆组装 '+status(rep.ruleAssembled)+
     ' · 请求参数 '+status(rep.ruleSettings)+
     (rep.ruleRecovery==='restored'?' · 已在同一请求补回 1 次':
      rep.ruleRecovery==='budget'?' · 未补回（余量不足或无法核实）':
@@ -2314,12 +2458,52 @@ let offstageTurn = null;
 function rememberOffstage() {
   const ctx=ctxInfo(), input=ctx?.chat?.at(-1);
   offstageTurn={run:promptRun,matches:commands.captureVisit(ctx),owner:ctx?.chatMetadata,chatId:ctx?.chatId,epoch:simulationEpoch,
-    input,text:msgText(input),slot:input?.swipe_id};
+    input,text:msgText(input),slot:input?.swipe_id,length:ctx?.chat?.length};
 }
 function matchesOffstage(input) {
   const t=offstageTurn,ctx=ctxInfo();
   return !!t && t.matches(ctx) && t.run===promptRun && t.epoch===simulationEpoch && t.owner===ctx?.chatMetadata &&
     t.chatId===ctx?.chatId && input===t.input && input?.swipe_id===t.slot && msgText(input)===t.text;
+}
+
+// A host can prepare the same generation twice. Consuming 'once' changes
+// the setting for the next turn, never the decision on this live input.
+function offstageDecision(c,s,run,list,chatMode,assembled=false){
+  const ctx=ctxInfo();
+  if((run || (assembled && !SCRIPT_MODE)) && matchesOffstage(ctx?.chat?.at(-1)))return offstageTurn;
+  const mode=c.detectNonStoryMode?.({ctx,userInput:lastUserTextFromList(list),manualOoc:s.oocMode});
+  const discussion=assembled && !mode?.isNonStory && !chatMode &&
+    list.some(m=>m?.role==='system' && typeof m.content==='string' && m.content.includes('<|命定_场外讨论|>')) &&
+    recorderFrame(list)?.sleep;
+  if(!mode?.isNonStory && !chatMode && !discussion)return null;
+  rememberOffstage();
+  const turn=offstageTurn;
+  turn.manual=s.oocMode!=='off';
+  turn.reason=mode?.reason || (discussion?'预设讨论模式':'小猫场外聊天');
+  if(s.oocMode==='once'){
+    s.oocMode='off';
+    persistSettings();
+    display(()=>{refs?.syncOocUi?.();refs?.paintStatus?.()});
+  }
+  return turn;
+}
+
+// Only withdraw an unambiguous copy of the directive this turn inserted.
+// A late mode signal must not erase a quotation, a preset or a foreign rule.
+function withdrawTurnRule(messages,run,pending){
+  const watch=run?.ruleWatch;
+  const input=ctxInfo()?.chat?.at(-1);
+  const row=watch?.item;
+  if(row && messages.includes(row) && row.role==='system' && row.content===watch.body){
+    messages.splice(messages.indexOf(row),1);
+  }else if(run && pending?.run===run && pending.epoch===simulationEpoch && pending.input===input &&
+      pending.text===msgText(input) && pending.slot===input?.swipe_id && pending.state===activeState()){
+    const rule=pending.issued.find(b=>b.rule && b.proof);
+    const matches=rule && messages.filter(m=>m?.role==='system' && m.content===rule.body &&
+      (!m.name||m.name===core.DELTA_RULE_ID) && !m.tool_call_id && !m.tool_calls?.length);
+    if(matches?.length===1)messages.splice(messages.indexOf(matches[0]),1);
+  }
+  if(run){delete run.ruleWatch;delete run.graphCheck;}
 }
 
 function lastUserTextFromList(list) {
@@ -2392,23 +2576,12 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
     pendingGenReport = { ...baseReport, blocks: [] };
 
     // 0.5 场外/特殊模式全休眠（闲聊/轻对话/设定挖掘/剧情回顾/拷打OOC）
-    const modeCheck = c.detectNonStoryMode?.({
-      ctx: ctxInfo(),
-      userInput: lastUserTextFromList(chat),
-      manualOoc: s.oocMode,
-    });
-    if (modeCheck?.isNonStory || catgodChat(c)) {
-      rememberOffstage();
-      const wasManualOoc = s.oocMode !== 'off';
-      s.lastReport.skipped = `已休眠（${modeCheck?.reason || '小猫场外聊天'}）`;
+    const sleep=offstageDecision(c,s,run,chat,catgodChat(c));
+    if (sleep) {
+      s.lastReport.skipped = `已休眠（${sleep.reason}）`;
       s.lastReport.graphRule = false;
       pendingGenReport.skipped = s.lastReport.skipped;
-      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: wasManualOoc ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
-      if (s.oocMode === 'once') {
-        s.oocMode = 'off';
-        persistSettings();
-        try { refs?.paintStatus?.(); } catch { /* ignore */ }
-      }
+      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: sleep.manual ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
       paintReport();
       return;
     }
@@ -2507,18 +2680,24 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
 
     if (s.autoGraph && !policy.yieldDeltaRule) {
       const size=chat.length;
+      const prior=owner&&nativeInsertions.get(owner);
       const prepared=lastUserTextFromList(chat);
       const body = injectDeltaRule(chat);
       if (body) {
         issued.push({name:c.DELTA_RULE_ID, body, rule:true,
-          proof:chat.length===size+1 && type==='normal' && run?.type==='normal' ? {prepared}:null});
+          proof:chat.length===size+1 && type==='normal' && run?.type==='normal' ? {prepared}:
+            type==='normal'&&run&&prior?.run===run&&prior.epoch===epoch&&prior.list===chat&&
+            prior.input===ctxInfo()?.chat?.at(-1)&&prior.text===msgText(prior.input)&&
+            prior.slot===prior.input?.swipe_id&&prior.state===curState&&prior.ruleRow&&chat.includes(prior.ruleRow)
+              ? prior.issued.find(b=>b.rule&&b.body===body)?.proof : null});
         s.lastReport.graphRule=true;
         s.lastReport.ruleCheck='inserted';
       }
     }
     if (owner){
       const input=ctxInfo().chat?.at(-1);
-      nativeInsertions.set(owner,{epoch,issued,run,state:curState,input,text:msgText(input),slot:input?.swipe_id});
+      nativeInsertions.set(owner,{epoch,issued,run,state:curState,input,text:msgText(input),slot:input?.swipe_id,
+        list:chat,ruleRow:chat.find(m=>m?.is_system&&m.name===c.DELTA_RULE_ID)});
     }
 
     paintReport();
@@ -2740,6 +2919,67 @@ function finalMemory(c,s,state,perspective,messages,policy,run) {
 }
 
 const issuedReminders=new WeakMap();
+// Native placement moves (and consumes) the raw history rows. On a
+// repeated ready event only the exact rows still present may be reconsidered.
+// No prompt, player text or provenance flags are added to host messages.
+const movedCatgod=new WeakMap();
+// A retained history row may outlive this generation. Keep chat and turn
+// references in the short-lived map, never in the lifetime identity mark.
+let catgodScopes=new WeakMap();
+// Retain only object identities when a pass withdraws every row. A third
+// pass on the old request must not rebuild it from the newly opened chat.
+// Keys never keep the prompt, user, or chat alive after the turn ends.
+const catgodRequests=new WeakMap();
+function registerCatgod(rows,messages,frame){
+  if(!rows.length)return;
+  const ctx=ctxInfo(),user=messages.findLast(m=>m?.role==='user'&&!m.injected);
+  const input=ctx.chat?.at(-1);
+  const scope={epoch:simulationEpoch,run:promptRun,state:activeState(),input,text:msgText(input),
+    slot:input?.swipe_id,visit:commands.captureVisit(ctx),user,outgoing:user?.content};
+  const key=new WeakSet([messages[frame.anchor]]);
+  if(user){key.add(user);catgodRequests.set(user,key);}
+  catgodRequests.set(messages,key);
+  catgodScopes.set(key,scope);
+  for(const {row,item} of rows)movedCatgod.set(row,{item,content:row.content,key});
+}
+
+function takePromptRows(messages){
+  const previous=[];
+  for(let i=messages.length-1;i>=0;i--){
+    const m=messages[i];
+    if(m?.role!=='system'||!m.content)continue;
+    const moved=movedCatgod.get(m);
+    if(moved?.content!==m.content&&issuedReminders.get(m)!==m.content)continue;
+    // All our new rows are plain role/content pairs. A repurposed row might
+    // carry a tool call, an attachment or another extension's own metadata.
+    if(Reflect.ownKeys(m).length!==2)continue;
+    messages.splice(i,1);
+    if(moved&&!previous.includes(moved))previous.unshift(moved);
+  }
+  // The host may filter the list into a new array, or reuse a completely
+  // rebuilt array. For a shallow copy require both original header and user.
+  const direct=catgodRequests.get(messages);
+  let key=direct&&messages.some(m=>direct.has(m))?direct:previous[0]?.key;
+  const user=messages.findLast(m=>m?.role==='user'&&!m.injected);
+  if(!key){
+    const copy=catgodRequests.get(user);
+    if(copy&&messages.some(m=>m!==user&&copy.has(m)))key=copy;
+  }
+  if(key&&key!==direct)catgodRequests.set(messages,key);
+  if(key&&user&&!catgodRequests.has(user))catgodRequests.set(user,key);
+  return {key,rows:previous};
+}
+
+function repeatCatgod({key,rows},messages,ctx,run,epoch){
+  if(!key||run?.stopping)return null;
+  const scope=catgodScopes.get(key);
+  if(!scope||rows.some(x=>x.key!==key)||scope.run!==run||scope.epoch!==epoch||
+     !scope.visit(ctx)||scope.state!==activeState()||
+     scope.input!==ctx.chat?.at(-1)||scope.slot!==scope.input?.swipe_id||scope.text!==msgText(scope.input)||
+     !scope.user||scope.user!==messages.findLast(m=>m?.role==='user'&&!m.injected)||
+     scope.outgoing!==scope.user.content)return null;
+  return {...scope,repeated:true,issued:rows.map(x=>x.item)};
+}
 const feedbackUsage=new WeakMap();
 // Use only the remaining scene budget. Never replace existing echoes or add a
 // second copy when the host already supplied the material.
@@ -2785,9 +3025,7 @@ function addPersonalShots(c,s,state,perspective,messages,frame,plan) {
   if(!line)return;
   const boundary=state.living?.boundary;
   if(boundary?.env && c.restriction(line,{...boundary,p}))return;
-  if(frame){const active=c.catgod.layout(messages);if(active)c.catgod.place(messages,active,[{body:line}])}
-  else insertPromptSystem(messages,line,null);
-  const added=messages.find(m=>m?.role==='system'&&m.content===line);
+  const added=placeReminder(c,messages,frame,line);
   if(added){
     issuedReminders.set(added,line);plan.shotSize=line.length;
     run.delivery.watch=commands.memory.watchPrompt(messages);
@@ -2812,15 +3050,10 @@ function remind(c,s,plan,ids,messages,frame){
     option?.body||(past&&(!stage?.scene||stage.scene.clean(past))?past:''),stage?.scene);
   const body=raw&&s.apply?correctionsFor(store?.state,ids)?.revise(raw)??raw:raw;
   if(!body)return;
-  const before=messages.length;
-  if(frame){const active=c.catgod.layout(messages);if(active)c.catgod.place(messages,active,[{body}])}
-  else insertPromptSystem(messages,body,null);
-  if(messages.length>before){
-    const added=messages.find(m=>m?.role==='system' && m.content===body);
-    if(added){
-      issuedReminders.set(added,body);
-      if(option&&body===c.SCENE_ECHO_MARK+option.body)stage.offer={body,row:{...option.row}};
-    }
+  const added=placeReminder(c,messages,frame,body);
+  if(added){
+    issuedReminders.set(added,body);
+    if(option&&body===c.SCENE_ECHO_MARK+option.body)stage.offer={body,row:{...option.row}};
   }
 }
 
@@ -2904,7 +3137,13 @@ function insertPromptSystem(messages, text, marker) {
   const msg = { role: 'system', content: body };
   if (idx >= 0) messages.splice(idx, 0, msg);
   else messages.push(msg);
-  return true;
+  return msg;
+}
+
+function placeReminder(c,messages,frame,body){
+  if(!frame)return insertPromptSystem(messages,body,null);
+  const active=c.catgod.layout(messages);
+  return active&&c.catgod.place(messages,active,[{body}])[0]?.row;
 }
 
 /**
@@ -2929,9 +3168,7 @@ function offerOutline(c,s,messages,frame,run,eventData){
     if(!line||messages.some(m=>m?.role==='system'&&m.content===line))return;
     const cap=Number(peekChatStore()?.livingPrefs?.budget)||({compact:2000,standard:6000,detailed:12000})[s.echoDensity]||6000;
     if((run.feedback?.used||0)+line.length>cap)return;
-    if(frame)c.catgod.place(messages,frame,[{body:line}]);
-    else insertPromptSystem(messages,line,null);
-    const added=messages.find(m=>m?.role==='system'&&m.content===line);
+    const added=placeReminder(c,messages,frame,line);
     if(added)issuedReminders.set(added,line);
   }catch{/* A missing or incompatible outline must not interrupt the user's message. */}
 }
@@ -2941,7 +3178,7 @@ function outlineBackground(custom){
   if(!expectSuite?.outline?.enabled())return custom;
   return ['本档有玩家大纲。不要在后台代替玩家完成会面、回应或关键剧情。只写独立行动和可逆准备，关键决定留给前台。',custom].filter(Boolean).join('\n');
 }
-async function runScriptModePromptStage(messages, eventData = null) {
+async function runScriptModePromptStage(messages,eventData,previous) {
   const s = settings();
   // Even with every prompt feature off, simulation still consumes replies.
   const monitorOnly = !s.interceptorEnabled && !s.autoGraph && !s.worldFeedInject && !s.sceneEchoInject;
@@ -2961,24 +3198,14 @@ async function runScriptModePromptStage(messages, eventData = null) {
   }
 
   // 0.5 场外/特殊模式全休眠
-  const modeCheck = c.detectNonStoryMode?.({
-    ctx: ctxInfo(),
-    userInput: lastUserTextFromList(messages),
-    manualOoc: s.oocMode,
-  });
-  if (modeCheck?.isNonStory || catgodChat(c, frame)) {
-    rememberOffstage();
-    const wasManualOoc = s.oocMode !== 'off';
+  const sleep=offstageDecision(c,s,run,messages,catgodChat(c, frame),true);
+  if (sleep) {
+    withdrawTurnRule(messages,run);
     s.lastReport = {
-      at: stamp(), type: 'script-mode', skipped: `已休眠（${modeCheck?.reason || '小猫场外聊天'}）`,
+      at: stamp(), type: 'script-mode', skipped: `已休眠（${sleep.reason}）`,
       blocks: [], applied: false, changed: false, candidateCount: 0, graphRule: false, haroCoop: false,
     };
-    diagTraceSuite?.collector?.recordEntry(generation?.traceTicket, { mode: wasManualOoc ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
-    if (s.oocMode === 'once') {
-      s.oocMode = 'off';
-      persistSettings();
-      try { refs?.paintStatus?.(); } catch { /* ignore */ }
-    }
+    diagTraceSuite?.collector?.recordEntry(generation?.traceTicket, { mode: sleep.manual ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
     paintReport();
     return;
   }
@@ -3044,7 +3271,7 @@ async function runScriptModePromptStage(messages, eventData = null) {
     }
   }
 
-  if(report.memoryStop){
+  if(report.memoryStop || (previous.key && (!frame||!repeatCatgod(previous,messages,ctxInfo(),run,epoch)))){
     report.graphRule=false;
     s.lastReport=report;
     paintReport();
@@ -3066,7 +3293,7 @@ async function runScriptModePromptStage(messages, eventData = null) {
     if (frame) issued.push({body:rule, rule:true});
     else insertPromptSystem(messages, rule, '【本回合建图】');
   }
-  if (frame) c.catgod.place(messages,frame,issued);
+  if(frame)registerCatgod(c.catgod.place(messages,frame,issued),messages,frame);
   addPersonalShots(c,s,curState,perspective,messages,frame,plan);
   remind(c,s,plan,perspective?.actorIds,messages,frame);
   offerOutline(c,s,messages,frame,run,eventData);
@@ -3088,12 +3315,14 @@ async function onChatCompletionPromptReady(eventData) {
   if (eventData?.dryRun === true) return;
   const messages = eventData?.chat;
   if (!isolatePrompt(messages)) return;
-  // A host may reuse the outgoing array after an edit. Withdraw the exact
-  // object we supplied and check permissions again, even if disabled now.
-  for(let i=messages.length-1;i>=0;i--){
-    const m=messages[i];
-    if(m?.content && issuedReminders.get(m)===m.content)messages.splice(i,1);
-  }
+  // A re-used outbound list must start without our previous additions, even
+  // when the new pass exits early (chat, tools, disabled, or stale owner).
+  const previous=takePromptRows(messages);
+  if(previous.key && promptRun?.ruleWatch?.list===messages)delete promptRun.ruleWatch;
+  // An expired callback must not consume another turn's one-shot switch,
+  // delivery receipt, native insertion, or response diagnostics.
+  if(previous.key&&!repeatCatgod(previous,messages,ctxInfo(),promptRun,simulationEpoch))return;
+  if(previous.rows.some(r=>r.item.rule) && promptRun)delete promptRun.graphCheck;
   const s = settings();
   if(promptRun){delete promptRun.receipt;delete promptRun.delivery;}
   if(promptRun?.type==='normal'&&expectSuite?.outline?.follows()&&s.interceptorEnabled&&s.sceneEchoInject){
@@ -3105,14 +3334,14 @@ async function onChatCompletionPromptReady(eventData) {
   if (SCRIPT_MODE) {
     const scriptRun=promptRun;
     if(scriptRun)delete scriptRun.feedback;
-    try { await runScriptModePromptStage(messages, eventData);finalFeedback(messages,scriptRun); } catch (e) {
+    try { await runScriptModePromptStage(messages,eventData,previous);finalFeedback(messages,scriptRun); } catch (e) {
       if (s.lastReport) s.lastReport.skipped = '脚本版拦截异常：' + (e?.message || String(e));
       paintReport();
     }
     return;
   }
   const owner = ctxInfo()?.chatMetadata, epoch = simulationEpoch, run=promptRun;
-  const pending = nativeInsertions.get(owner);
+  const pending=nativeInsertions.get(owner)||repeatCatgod(previous,messages,ctxInfo(),run,epoch);
   if (!s.interceptorEnabled && !pending?.issued.length) return;
   let observe;
   try {
@@ -3122,24 +3351,37 @@ async function onChatCompletionPromptReady(eventData) {
     const aux = c.isAuxiliaryToolRequest?.({ type: eventData?.type || run?.type, eventData, messages })?.isAux ||
       c.catgod.isAuxiliary(messages,frame);
     const chatMode = !aux && frame && catgodChat(c, frame);
-    const offstage = !aux && (matchesOffstage(ctxInfo()?.chat?.at(-1)) || chatMode ||
-      c.detectNonStoryMode?.({ ctx: ctxInfo(), userInput: lastUserTextFromList(messages), manualOoc: s.oocMode })?.isNonStory);
+    const offstage = !aux && offstageDecision(c,s,run,messages,chatMode,true);
     const { policy } = currentBridgeContext(c);
-    if(offstage)rememberOffstage();
+    const eligible=pending?.epoch===simulationEpoch && pending.run===run && pending.state===activeState() &&
+      pending.input===ctxInfo().chat?.at(-1) && pending.slot===pending.input?.swipe_id && pending.text===msgText(pending.input);
     if(pending?.epoch===simulationEpoch){
       const disabled=item=>!item.rule&&(item.name===c.SCENE_ECHO_ID?!s.sceneEchoInject:!s.worldFeedInject);
-      const invalid=aux||offstage||pending.run!==run||pending.state!==activeState()||pending.input!==ctxInfo().chat?.at(-1)||pending.text!==msgText(pending.input);
-      for(let i=messages.length-1;i>=0;i--){
+      const invalid=aux||offstage||!eligible;
+      if(!pending.repeated)for(let i=messages.length-1;i>=0;i--){
         const m=messages[i];
         if(m?.role==='system'&&pending.issued.some(b=>!b.rule&&b.body===m.content&&(invalid||disabled(b))))messages.splice(i,1);
       }
       pending.issued=pending.issued.filter(item=>item.rule||!invalid&&!disabled(item));
       if(invalid&&run)delete run.feedback;
-    }
-    if (frame && pending?.epoch === simulationEpoch) {
-      c.catgod.place(messages,frame,pending.issued,{
-        native:true, skip:aux || offstage, allowRule:s.autoGraph && !policy.yieldDeltaRule,
-      });
+      if(frame){
+        // Keep only already-issued world material still visible under the
+        // current perspective. Never reuse a stale summary after a change.
+        if(pending.repeated && !invalid && pending.issued.some(item=>!item.rule)){
+          let echo='',feed='';
+          try{
+            const state=activeState();
+            const visible=worldBlocks(c,s,state,state&&frontPerspective(c,s,state));
+            echo=visible.echo.trim();
+            feed=c.buildWorldFeed(visible.feed);
+          }catch{ /* omit on failure */ }
+          pending.issued=pending.issued.filter(x=>x.rule||x.body===(x.name===c.SCENE_ECHO_ID?echo:feed));
+        }
+        const rows=c.catgod.place(messages,frame,pending.issued,{
+          native:!pending.repeated, skip:!!invalid, allowRule:s.autoGraph&&!policy.yieldDeltaRule,
+        });
+        registerCatgod(rows,messages,frame);
+      }
     }
     if (pending && nativeInsertions.get(owner) === pending && !aux) nativeInsertions.delete(owner);
     if (aux) {
@@ -3147,15 +3389,29 @@ async function onChatCompletionPromptReady(eventData) {
       return;
     }
     if (offstage) {
-      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: s.oocMode !== 'off' ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
+      withdrawTurnRule(messages,run,frame?null:pending);
+      s.lastReport={at:stamp(),type:run?.type||'normal',skipped:`已休眠（${offstage.reason}）`,
+        blocks:[],applied:false,changed:false,candidateCount:0,graphRule:false,haroCoop:false};
+      diagTraceSuite?.collector?.recordEntry(run?.traceTicket, { mode: offstage.manual ? 'manual_ooc' : 'ooc_discussion', reason: 'ooc_discussion', skipped: true });
+      paintReport();
       return;
     }
-    const rule = s.autoGraph && !policy.yieldDeltaRule && pending?.epoch === epoch && pending.run === run
+    const rule = s.autoGraph && !policy.yieldDeltaRule && pending?.epoch === epoch && pending.run === run &&
+      (!pending.repeated || frame)
       ? pending.issued.find(b => b.rule)?.body : null;
     const active = run && run.type==='normal' && run.owner===owner && run.epoch===epoch && !run.stopping;
     const watchOnly = active && !pending && !run.ruleWatch && s.autoGraph && !policy.yieldDeltaRule &&
       !pendingGenReport && !eventData?.quiet && !eventData?.isQuiet;
-    const expected = rule || (watchOnly ? c.buildDeltaRule() : null);
+    // A second prompt-ready pass also rebuilds the mask report. Retain the
+    // original proof only on the very same live list, input and rule object.
+    const prior=active && !pending && !frame && s.autoGraph && !policy.yieldDeltaRule && run.ruleWatch;
+    const repeat=prior && prior.issued && prior.list===messages && prior.report===s.lastReport &&
+      prior.item?.role==='system' && prior.item.content===prior.body && messages.includes(prior.item) &&
+      prior.input===ctxInfo()?.chat?.at(-1) && prior.slot===prior.input.swipe_id &&
+      prior.text===msgText(prior.input) && prior.state===activeState() &&
+      messages.includes(prior.user) && prior.outgoing===prior.user.content;
+    const expected = rule || (repeat ? prior.body : watchOnly ? c.buildDeltaRule() : null);
+    if(repeat)observe={repeat:prior};
     const check = graphRuleCheck(messages, expected);
     if (watchOnly && ctxInfo()?.chat?.at(-1)?.is_user && messages.some(m=>m?.role==='user' && !m.injected)) {
       s.lastReport = {at:stamp(),type:'prompt-ready',blocks:[],changed:false,applied:false,candidateCount:0,...check};
@@ -3246,7 +3502,16 @@ async function onChatCompletionPromptReady(eventData) {
     paintReport();
   } finally {
     if (observe && run===promptRun) {
-      try { bindRuleCheck(run,messages,observe.body,s.lastReport,observe.origin,observe.proof); } catch { /* diagnostics only */ }
+      try {
+        if(observe.repeat){
+          const watch=observe.repeat;
+          for(const key of ['ruleOrigin','rulePrompt','rulePosition','ruleFormat','ruleAssembled']){
+            if(watch.report[key])s.lastReport[key]=watch.report[key];
+          }
+          watch.report=s.lastReport;
+          paintReport();
+        }else bindRuleCheck(run,messages,observe.body,s.lastReport,observe.origin,observe.proof);
+      } catch { /* diagnostics only */ }
     }
   }
 }
@@ -3270,6 +3535,44 @@ function extractDeltaForMessage(msg, c, text) {
 
 // Only the host's final MESSAGE_RECEIVED can advance the cursor. Editing and
 // swipe events may rebuild the graph but never spend a new turn.
+// ST 1.19 unlocks the streaming UI (GENERATION_ENDED) before emitting
+// MESSAGE_RECEIVED. Hold only the receipt for an ALREADY appended answer.
+// Never keep a writable prompt, an abort controller, or a blanket "next turn".
+let endedReply=null;
+function keepEndedReply(run) {
+  if(!run || run.type!=='normal' || run.stopping || run.pendingStop || !currentBoot())return;
+  const ctx=ctxInfo(),chat=ctx?.chat;
+  if(!Array.isArray(chat) || chat.length<2 || !run.matches(ctx) || run.owner!==ctx.chatMetadata ||
+      run.chatId!==ctx.chatId || run.epoch!==simulationEpoch || nativeDisabled(ctx))return;
+  const idx=chat.length-1,row=chat[idx],input=chat[idx-1];
+  if(row===run.received || !storySpeaker(row) || !input?.is_user || input.is_system || !msgText(row))return;
+  const offstage=matchesOffstage(input) && offstageTurn.length===idx;
+  const graph=run.graphCheck,feedback=run.receipt;
+  const graphCheck=!offstage && graph?.length===idx && graph.user===input && graph.slot===input.swipe_id &&
+    graph.text===msgText(input) ? graph : null;
+  const receipt=!offstage && feedback?.next===idx && feedback.input===input &&
+    feedback.text===msgText(input) ? feedback : null;
+  const book=!offstage && run.receiptBook && run.prefix?.length===idx && run.prefix[idx-1]?.[0]===input;
+  if(!offstage && !graphCheck && !receipt && !book)return;
+  // Preserve only the evidence used by the usual receipt checks. Book entries
+  // still require the entire prefix, variables, scope and book key to match.
+  const {matches,owner,chatId,epoch}=run;
+  endedReply={idx,row,answer:msgText(row),slot:row.swipe_id,input,text:msgText(input),inputSlot:input.swipe_id,
+    matches,owner,chatId,epoch,offstage,graphCheck,receipt,
+    ...(book?{receiptBook:run.receiptBook,prefix:run.prefix,variables:run.variables,before:run.before,bookKey:run.bookKey}:{})};
+}
+function takeEndedReply(ctx,idx,m,kind) {
+  const proof=endedReply;
+  if(!proof || proof.idx!==idx)return null;
+  endedReply=null;
+  const user=ctx.chat[idx-1];
+  return (!kind || kind==='normal') && proof.epoch===simulationEpoch && proof.matches(ctx) &&
+    proof.owner===ctx.chatMetadata && proof.chatId===ctx.chatId && ctx.chat.length===idx+1 &&
+    proof.row===m && proof.answer===msgText(m) && proof.slot===m.swipe_id &&
+    proof.input===user && user?.is_user && !user.is_system && proof.text===msgText(user) &&
+    proof.inputSlot===user.swipe_id ? proof : null;
+}
+
 const receiptReports=new WeakMap();
 function noteReceipt(store,idx,reason){
   receiptReports.set(store,'最近回复 #'+idx+' · '+reason);
@@ -3281,7 +3584,8 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   const ctx=ctxInfo();
   // A reply can arrive after an in-place host switch and before CHAT_CHANGED.
   // Do not initialize the new store, consume a turn or apply the old graph.
-  if (!studioFinal && promptRun && !promptRun.matches(ctx)) return;
+  const origin=promptRun || endedReply;
+  if (!studioFinal && origin && !origin.matches(ctx)) return;
   const chat=ctx?.chat, store=chatStore(), s=settings();
   if (!Array.isArray(chat) || !store) return;
   const idx=Number(messageId);
@@ -3294,8 +3598,10 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
       serviceReceipts.set(m,{owner:ctx.chatMetadata,slot:m.swipe_id??0});
     return;
   }
-  const run=promptRun;
-  if(!studioFinal&&run?.receiptBook&&run.owner===ctx.chatMetadata&&run.chatId===ctx.chatId&&
+  const run=promptRun || (!studioFinal && takeEndedReply(ctx,idx,m,kind));
+  if(promptRun && !studioFinal && idx===chat.length-1)promptRun.received=m;
+  const wasOffstage=idx===chat.length-1 && (run?.offstage || matchesOffstage(chat[idx-1]));
+  if(!studioFinal&&!wasOffstage&&run?.receiptBook&&run.owner===ctx.chatMetadata&&run.chatId===ctx.chatId&&
       run.epoch===simulationEpoch&&idx===chat.length-1&&idx===run.prefix.length&&
       run.prefix.every(([row,text,slot],i)=>chat[i]===row&&msgText(row)===text&&row.swipe_id===slot)&&
       run.variables===variableKey(ctx)&&run.before===JSON.stringify(scopeInput(core,ctx))&&
@@ -3335,7 +3641,7 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   // Edits and explicit replacement events have their own rollback handling.
   if(store.continuation?.version===1&&idx<=store.continuation.through&&idx<=q.through&&
       !['swipe','regenerate','continue'].includes(kind))return;
-  const offstage=(idx===chat.length-1 && matchesOffstage(prev)) ||
+  const offstage=wasOffstage ||
     c.isNonStoryReply(text,m.extra) ||
     (prev?.is_user && c.isNonStoryUserInput(msgText(prev),prev.extra));
   const pages=commands.pages,rec=pages.local(store),view=pages.inspect(store,chat,idx);
@@ -3390,8 +3696,11 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   if(!text||formatted||/^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text)||unusable)return;
   // Keep local receipt work separate from paid dispatch. An edit can arrive
   // between the host's receipt, graph publication and clock publication.
-  const feedbackReceipt=promptRun?.matches(ctxInfo())&&promptRun.epoch===simulationEpoch?promptRun.receipt:null;
-  const receipt={committed:false};
+  const sameTurn=run && (!promptRun || promptRun===run) && run.matches(ctxInfo()) && run.epoch===simulationEpoch;
+  const feedbackReceipt=sameTurn?run.receipt:null;
+  const delivery=sameTurn?run.graphCheck:null;
+  const receipt={committed:false,check:delivery&&delivery.length===idx&&delivery.user===chat[idx-1]&&
+    delivery.slot===chat[idx-1]?.swipe_id&&delivery.text===msgText(chat[idx-1]) ? delivery.status:null};
   async function finishLocal(selected,version,current){
     let jump=receipt.jump;
     if(!jump&&first&&timed&&digest&&!receipt.committed&&!version.page.ignore&&!version.page.muted&&ctx.groupId==null&&current()){
@@ -3615,7 +3924,12 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
         commitGraph(source.state, s.lastGraph);
         display(()=>{
           const detail=reason===heldGraphReason?heldDetail(edition):reason;
-          observeGraph(peekChatStore(),{...s.lastGraph,reason:detail},!!edition?.ignore);
+          const explanation=reason==='本轮没有 <ep_delta> 块'?
+            ({system:'本轮请求参数里有完整建图规则，已收到的回复里没有建图块。',
+              restored:'本轮请求中补回了规则，已收到的回复里没有建图块。',
+              assistant:'建图规则落在助手消息里，回复未带建图块。',
+              missing:'本轮请求参数未找到完整建图规则。'})[receipt?.check]||'未核实本轮的请求参数，不能确定规则是否送达。':'';
+          observeGraph(peekChatStore(),{...s.lastGraph,reason:explanation||detail},!!edition?.ignore);
           diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: false, acceptedCount: 0, skippedReason: detail });
         });
         paintGraphReport();
@@ -3861,6 +4175,7 @@ function refreshTime(store,chat,i,view){
 }
 
 async function onRevision(messageId,kind='edit',moved=null) {
+  if(endedReply && kind!=='notice' && Number(messageId)<=endedReply.idx)endedReply=null;
   if (!currentBoot() || nativeDisabled()) return;
   display(()=>refs?.reflections?.clear());
   const ctx=ctxInfo(),store=chatStore(),index=Number(messageId),chat=ctx?.chat;
@@ -3909,6 +4224,32 @@ async function onRevision(messageId,kind='edit',moved=null) {
   }
   const pending=rec.receiving;
   const firstTimed=!moved&&!request&&!prior&&pending?.floor===index&&pending.epoch===simulationEpoch;
+  // A paid single-floor repair has no live delta to reapply. With the
+  // same selected words, a variable-only correction may revise an existing
+  // time span, but must never withdraw that repair or replay the receipt.
+  if(!moved&&!request&&!firstTimed&&!rec.fault&&!rec.busy.has(index)&&
+     store.storyEditions?.[index]&&!view.blocked&&!view.page.ignore&&!view.page.muted&&
+     !view.page.embeddedGraph&&!prior?.cut&&storySpeaker(m)&&commands.compat.selected(m)&&
+     !commands.compat.temporary(m)&&pages.sameArchiveBody(m,view)&&
+     commands.chronology.repairedBody(store.state,index,last)&&
+     !(store.storyTrips?.length&&commands.travel.hidden(store)(index))&&
+     !core.isNonStoryReply(msgText(m),m.extra)&&
+     !(chat[index-1]?.is_user&&core.isNonStoryUserInput(msgText(chat[index-1]),chat[index-1].extra))){
+    const zone=core.clockInputs(m).zone;
+    if(!zone||!prior?.world||prior.pinned||zone===prior.world){
+      simulationEpoch++;
+      revisions.set(store,(revisions.get(store)||0)+1);
+      try{
+        if(!writableField(store.storyEditions,index))throw Error('read-only edition');
+        if(commands.clock.needsRefresh(store,chat,index)&&!refreshTime(store,chat,index,view))throw Error('clock');
+        if(last.untimed!=null&&store.state?.clock?.timeline?.rows?.[index]==null)view.page.untimed=last.untimed;
+        view.page.archiveKey=pages.archiveKey(m,view.page);
+        pages.save(store,index,view.page,m);
+        display(()=>{refs?.paintSim?.();refs?.refresh?.()});
+      }catch{rec.fault=true;}
+      return;
+    }
+  }
   if((view.displayOnly||view.keepEdit||view.page.muted&&last?.muted&&view.page.slot===last.slot)&&!moved&&!rec.fault&&!rec.busy.has(index)&&
      !commands.clock.needsRefresh(store,chat,index)){
     // Fence all old writes, including an add/remove cycle. If the initial
@@ -3960,6 +4301,7 @@ async function onRevision(messageId,kind='edit',moved=null) {
 }
 
 async function onMessagesDeleted() {
+  endedReply=null;
   if (!currentBoot() || nativeDisabled()) return;
   graphNotices.delete(peekChatStore());
   display(()=>refs?.reflections?.clear());
@@ -3989,6 +4331,7 @@ async function onMessagesDeleted() {
 // Only a later real user turn confirms the original in this case. Do not
 // turn a delayed confirmation into a retroactive model request.
 async function onNextUser(id){
+  endedReply=null;
   if (!currentBoot() || nativeDisabled()) return;
   display(()=>refs?.reflections?.clear());
   const store=chatStore(),chat=ctxInfo()?.chat;
@@ -4951,7 +5294,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.6</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.7</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -5666,6 +6009,7 @@ async function buildPanel() {
     corrections:bindCorrections($root),
     graphTools:graphTools.bindGraphTools($root,{latest:latestGraphFloor,prepare:prepareGraphChange}),
     // 惰性包装：paintStatus / paintSim / paintArcs / paintProvider / paintBridge 是下面的 const
+    syncOocUi,
     paintStatus: () => paintStatus(),
     paintProvider: () => paintProvider(),
     paintBridge: () => paintBridge(),
@@ -7613,6 +7957,7 @@ function installHooks() {
   // prompt itself, and never reuse the type after a stop, new run or chat switch.
   if (et.GENERATION_STARTED) {
     es.on(et.GENERATION_STARTED, (type, _options, dryRun) => {
+      if(!dryRun){endedReply=null;catgodScopes=new WeakMap();}
       const ctx=ctxInfo();
       if (!currentBoot() || nativeDisabled(ctx)) {
         if (!dryRun) {
@@ -7667,13 +8012,15 @@ function installHooks() {
       if (!dryRun && !data?.dryRun) observeRuleDelivery(data?.prompt,'assembled');
     });
     es.on(et.CHAT_COMPLETION_SETTINGS_READY||'chat_completion_settings_ready',stopBeforeSend);
-    const clear=()=>{promptRun=null;pendingGenReport=null;offstageTurn=null;};
+    const clear=()=>{promptRun=null;pendingGenReport=null;offstageTurn=null;catgodScopes=new WeakMap();};
     const clearAndExpect=()=>{clear();expectGenerating=false;checkExpectEntry();};
     const onGenStopped=()=>{
+      endedReply=null;
       if(promptRun?.traceTicket)diagTraceSuite?.store?.finishStoryPhase(promptRun.traceTicket,{outcome:'skipped',reason:'stop_requested',stopRequested:true});
       clearAndExpect();
     };
     const onGenEnded=()=>{
+      try { keepEndedReply(promptRun); } catch { endedReply=null; }
       if(promptRun?.traceTicket)diagTraceSuite?.store?.finishStoryPhase(promptRun.traceTicket,{outcome:'completed',reason:'none',stopRequested:false});
       clearAndExpect();
     };
@@ -7734,7 +8081,7 @@ function installHooks() {
       refs?.backfill?.clear?.();
       backfillApp?.invalidate();
       promptRun = null;pendingGenReport=null;bookTurn=null;retainedHistory=new WeakMap();
-      offstageTurn=null;
+      offstageTurn=null;endedReply=null;catgodScopes=new WeakMap();
       // Release the previous chat even when the new chat must remain untouched.
       invalidateBooks();
       if (!currentBoot() || nativeDisabled()) return;

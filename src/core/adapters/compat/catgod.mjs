@@ -88,9 +88,12 @@ export function place(messages, frame, issued, {native = false, skip = false, al
     if (!rule && /<<<\|\s*catgodml\s*\||\|(?:小猫之神|用户|友人|模型|model|\/?delete)\|/i.test(body)) continue;
     const exists = messages.slice(frame.anchor + 1, frame.start).some(m => system(m) && text(m) === content);
     if (!skip && (!rule || allowRule) && !exists) {
-      insert.push({role:'system',content});
+      insert.push({row:{role:'system',content},item:{name,body,rule}});
     }
   }
   for (const i of remove.sort((a,b) => b-a)) messages.splice(i,1);
-  if (insert.length) messages.splice(frame.anchor + 1,0,...insert);
+  // Hand exact identities to the owner. An equal pre-existing instruction
+  // is not ours and must not be registered for withdrawal on the next pass.
+  if (insert.length) messages.splice(frame.anchor + 1,0,...insert.map(x=>x.row));
+  return insert;
 }

@@ -1,3 +1,5 @@
+import {preserveArchiveOrigins} from '../domain/memory-time.mjs';
+
 // Application entry point. The panel gets scalar views and opaque intents
 // only. A request closes over its own session, never a panel or DOM node.
 const idle = Object.freeze({ status:'idle', running:false, operation:0, acceptedBatches:0, callsUsed:0 });
@@ -103,6 +105,7 @@ export function createBackfill({ host, receive, run }) {
           if (!valid()) return 'stale';
           const commitBatch = receive({ operation, valid, fence, publish:frame.publish });
           if (reset) {
+            preserveArchiveOrigins(frame.state);
             delete frame.state.backfillMeta;
             const receipt = await commitBatch({ index:0, state:frame.state });
             if (!receipt.accepted) return receipt.reason;

@@ -25,7 +25,7 @@ const STATUS_LABELS = Object.freeze({
   pending: '待后台回执',
   partial: '部分完成',
   failed: '未完成',
-  stale: '已失效（切档）',
+  stale: '已失效',
   unknown: '状态未知',
 });
 
@@ -57,7 +57,7 @@ const REASON_LABELS = Object.freeze({
   chat_switched: '存档已切换',
   revision_withdrawn: '已撤销建图',
   stop_requested: '已请求停止',
-  superseded: '已被新稿替代',
+  superseded: '本档状态已变化',
   unlinked: '未能关联具体操作',
   aux_request: '辅助工具请求透明放行',
   evicted: '旧记录已按上限淘汰',
@@ -147,7 +147,7 @@ export function listOperationOptions(safeTrace, selectIds = null) {
     const stableId = Array.isArray(selectIds) && Number.isSafeInteger(selectIds[i]) ? selectIds[i] : op.operation;
     options.push({
       value: stableId,
-      label: `第 ${op.operation} 次操作 · ${kindLabel} · ${statusLabel}`,
+      label: `第 ${op.operation} 次操作 · ${kindLabel} · ${statusLabel}${op.historical ? '（历史）' : ''}`,
     });
   }
   return options;
@@ -175,7 +175,7 @@ export function selectOperationById(safeTrace, selectIds = null, selectedId = nu
   if (!Number.isSafeInteger(selectedId) || selectedId <= 0) {
     const lastIdx = ops.length - 1;
     const lastId = Array.isArray(selectIds) && Number.isSafeInteger(selectIds[lastIdx]) ? selectIds[lastIdx] : ops[lastIdx].operation;
-    return { status: 'default', op: ops[lastIdx], selectId: lastId, isHistorical: false };
+    return { status: 'default', op: ops[lastIdx], selectId: lastId, isHistorical: ops[lastIdx].historical === true };
   }
   const idx = Array.isArray(selectIds)
     ? selectIds.indexOf(selectedId)
@@ -187,7 +187,7 @@ export function selectOperationById(safeTrace, selectIds = null, selectedId = nu
     status: 'selected',
     op: ops[idx],
     selectId: selectedId,
-    isHistorical: idx < ops.length - 1,
+    isHistorical: ops[idx].historical === true || idx < ops.length - 1,
   };
 }
 

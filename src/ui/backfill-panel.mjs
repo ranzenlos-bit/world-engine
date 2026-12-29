@@ -26,8 +26,16 @@ export function attachBackfill({ root, app, progress, refresh }) {
   const exact = () => el('mode').val() === 'floors';
   const input = () => String(el('floors').val() || '').trim();
   let ticket;
-  const why = {range:'本档没有这楼',done:'已建图或已检查',player:'玩家发言',other:'系统或非剧情消息',
-    selection:'无法确认选稿，或已有建图记录',empty:'没有可确认的剧情正文',size:'整楼超出副 API 输入上限，不会截断发送'};
+  const why = new Map(Object.entries({
+    range:'本档没有这楼',player:'玩家发言',empty:'没有可确认的剧情正文',size:'整楼超出副 API 输入上限，不会截断发送',
+    other:'系统或非剧情消息',system:'酒馆标为系统或隐藏。若是剧情，取消隐藏后再预览',hidden:'本楼已隐藏，取消隐藏后再预览',
+    service:'工具或辅助消息',discussion:'本楼是场外讨论',paired:'上一条玩家发言是场外讨论',branch:'属于另一条时间线',
+    muted:'本楼建图已撤销',pending:'选稿尚未完成或已经停止',swipe:'当前显示的正文和所选稿不一致，请先确认选稿',
+    held:'建图依据有冲突，请先在图谱管理里核对',changed:'正文或选稿已变化，请先核对当前稿',
+    unseeded:'还没有可核对的选稿，重载聊天后再预览',selection:'暂时无法确认选稿',
+    confirmed:'本楼已接收建图结果，可能只更新了位置或关系',recorded:'本楼已有图谱记录',
+    checked:'已检查过，可能没有提取到新事件',done:'已建图或已检查',
+  }));
   const options = () => exact() ? {mode:'floors',floors:input()} : ({
     mode:String(el('mode').val() || 'smart'),
     recentFloors:Number(el('recent').val() || 80),
@@ -77,7 +85,7 @@ export function attachBackfill({ root, app, progress, refresh }) {
       el('out').text([
         count?'可补 '+count+' 楼 · 最多请求副 API '+count+' 次':'没有可补的楼层，不会发出请求。',
         ...plan.selected.map(x=>'#'+x.floor+' · '+x.characters+' 字'),
-        ...plan.skipped.map(x=>'跳过 #'+x.floor+' · '+(why[x.reason]||'无法确认')),
+        ...plan.skipped.map(x=>'跳过 #'+x.floor+' · '+(why.get(x.detail)||why.get(x.reason)||'无法确认')),
         count?'只更新本档图谱。补完请等酒馆正常保存后再切档。':'',
       ].filter(Boolean).join('\n'));
     }

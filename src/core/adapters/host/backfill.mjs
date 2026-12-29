@@ -57,7 +57,7 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
       ...options, tagPatterns:cfg.tagPatterns,
       ...(options.mode==='floors'?{
         customStoryTags:cfg.customStoryTags,customExcludeTags:cfg.customExcludeTags,inputLimit:cfg.input,
-        checkFloor:(row,i)=>!!selectedPage?.(read(),context()?.chat,i,row),
+        checkFloor:(row,i,note)=>!!selectedPage?.(read(),context()?.chat,i,row,note),
       }:{}),
       baibaiHistory:externalHistory(options.preferBaiBaiDigest),
       selectStory:raw => story(raw, cfg),
@@ -74,7 +74,11 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
     if (!supported(store.state) || (store.backfillHead != null &&
         !/^[a-f0-9]{32}$/.test(store.backfillHead))) return { error:'unsupported' };
     const fixed = bind(store);
-    const marks = ctx.chat.map(m => m?.extra?.world_engine_non_story === true);
+    // These flags can change without a text edit or swipe. A queued
+    // preview no longer describes the same story when either one changes.
+    const mode=m=>(m?.extra?.world_engine_non_story===true?1:0)|
+      (m?.extra?.destined_discussion?.mode==='discussion'?2:0);
+    const marks=ctx.chat.map(mode);
     const history = reset ? null : inputs(options);
     const policy = () => {
       const cfg = reset ? null : config();
@@ -86,22 +90,24 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
     // Revalidate selected swipes as well as the host row snapshot. No fact or
     // draft of a different swipe can authorize this request.
     const selections=new Map();
-    if(exact)history.checkFloor=(row,i)=>{
-      const page=selectedPage?.(store,ctx.chat,i,row);
+    if(exact)history.checkFloor=(row,i,note)=>{
+      const page=selectedPage?.(store,ctx.chat,i,row,note);
       if(!page)return false;
-      selections.set(i,page.key);
+      selections.set(i,{key:page.key,archiveKey:page.archiveKey});
       return true;
     };
     const stillSelected=()=>{
-      for(const [i,key] of selections)if(selectedPage(store,ctx.chat,i,ctx.chat[i])?.key!==key)return false;
+      for(const [i,expected] of selections){
+        const page=selectedPage(store,ctx.chat,i,ctx.chat[i]);
+        if(!page||page.key!==expected.key||page.archiveKey!==expected.archiveKey)return false;
+      }
       return true;
     };
     const initialHead = store.backfillHead;
     let expected = store.state, head = initialHead, rev = revision(store), content = graphText(expected);
     const valid = () => {
       try {
-        return fixed() && !previewing() && marks.every((flag,i) =>
-          flag === (ctx.chat[i]?.extra?.world_engine_non_story === true)) && (reset ||
+        return fixed() && !previewing() && marks.every((flag,i)=>flag===mode(ctx.chat[i])) && (reset ||
           source === JSON.stringify(externalHistory(options.preferBaiBaiDigest))) &&
           dependencies === policy() && read() === store && chatKey(context()) === scope &&
           store.backfillHead === head && revision(store) === rev && store.state === expected &&
@@ -119,13 +125,13 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
       if(exact){
         const i=next.backfillMeta?.sources?.at(-1)?.anchor;
         if(!selections.has(i))return false;
-        if(!store.storyEditions?.[i]){
-          const page=selectedPage(store,ctx.chat,i,ctx.chat[i]);
-          if(!page||page.key!==selections.get(i))return false;
-          // Track the selected row across reloads, without inventing a live
-          // ep_delta confirmation or touching the original message.
-          fields={storyEditions:{...store.storyEditions,[i]:page}};
-        }
+        const page=selectedPage(store,ctx.chat,i,ctx.chat[i]),proof=selections.get(i);
+        if(!page||page.key!==proof.key||page.archiveKey!==proof.archiveKey)return false;
+        // Preserve holds, time markers and revision history. A backfill
+        // receipt is expressly not a live ep_delta confirmation.
+        const old=store.storyEditions?.[i];
+        const accepted=old&&typeof old==='object'?{...old,archiveKey:proof.archiveKey}:page;
+        fields={storyEditions:{...store.storyEditions,[i]:accepted}};
       }
       if (!save(store, next, nextHead, fields)) return false;
       // No post-write re-binding to whatever the host happens to expose next.

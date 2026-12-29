@@ -85,6 +85,11 @@ export function createEditions(compat,readText,parse) {
         !extra?.is_hidden&&!extra?.isSmallSys&&!extra?.tool_invocations?.length){
       const projected=hasStatusTail(text)?null:displayText(text);
       if(projected)now.displayKey=displayStamp(m,now,projected,backup);
+      // The host can append its renderer tail after an explicitly empty
+      // graph block. This binds the original speaker/slot, never an effect.
+      if(!rev&&now.blocks.length===1&&!now.embeddedGraph&&
+         /<ep_delta>\s*\{\s*"f"\s*:\s*\[\s*\]\s*\}\s*<\/ep_delta>/u.test(text))
+        now.emptyOwner=owner(m,now);
     }
     return now;
   }
@@ -133,7 +138,9 @@ export function createEditions(compat,readText,parse) {
     // An editor event has different provenance from a swipe or a late renderer.
     // A different object reusing a row number must take the strict revision path.
     const sameRow=local(store).positions?.get(m)===i;
-    const tail=matching&&sameRow&&!now.embeddedGraph&&!transaction&&!inconsistent&&!rev?.stopped&&!rev?.mvuPending&&
+    const emptyMatch=!!last?.emptyOwner&&last.emptyOwner===now.emptyOwner&&
+      !last.confirmed&&!last.holds?.length&&last.blocks?.length===1&&last.blocks[0]===now.blocks[0];
+    const tail=(matching||emptyMatch)&&sameRow&&!now.embeddedGraph&&!transaction&&!inconsistent&&!rev?.stopped&&!rev?.mvuPending&&
       !last.blocked&&!last.ignore&&!last.muted&&last.displayKey&&tailKey(m,now,readText(m));
     const manual=kind==='edit'&&matching&&sameRow&&!hasStatusTail(readText(m))&&
       !last.blocked&&!last.ignore&&!now.embeddedGraph&&
@@ -158,6 +165,11 @@ export function createEditions(compat,readText,parse) {
     // detailed body history. The same verified answer is still usable.
     if(matching&&!changed&&!last.ignore&&!blocked)page.ignore=false;
     if(matching&&(!changed||displayOnly||keepEdit)&&!blocked&&!page.ignore)page.confirmed=last.confirmed;
+    if(typeof last?.archiveKey==='string'&&last.archiveKey&&!blocked&&!page.ignore&&(!changed||displayOnly)){
+      const key=archiveKey(m,now);
+      if(key&&(last.archiveKey===key||displayOnly&&last.archiveKey.split('/')[0]===key.split('/')[0]))
+        page.archiveKey=key;
+    }
     const holds=Array.isArray(last?.holds)?last.holds:[];
     if(holds.length){
       page.holds=holds;
@@ -172,9 +184,31 @@ export function createEditions(compat,readText,parse) {
       history:changed&&last&&!last.blocked&&!displayOnly&&!keepEdit?[...history.slice(-7),{
         slot:last.slot,page:last.page,blocks:last.blocks,ignore:last.ignore}]:history}};
   }
+  // The archive reads selected words, not late card variables. A content
+  // receipt is scoped to a single unchanged speaker, generation and swipe.
+  // It can only keep already accepted results, never grant new knowledge.
+  function archiveKey(m,page){
+    const who=owner(m,{...page,variable:''});
+    return who&&who+'/'+stamp(JSON.stringify([page.page,page.blocks,stamp(readText(m))]));
+  }
+  function sameArchiveBody(m,v){
+    const {last,page}=v;
+    if(!last||!v.changed||v.rev||last.blocked||last.ignore||last.muted||last.holds?.length||
+       last.confirmed||page.confirmed||!Array.isArray(last.blocks))return false;
+    if(last.archiveKey)return (!page.blocks.length||!!(page.emptyOwner&&last.emptyOwner))&&last.archiveKey===archiveKey(m,page);
+    if(page.blocks.length||last.blocks.length)return false;
+    if(!last.displayKey||last.variable===page.variable)return false;
+    // Legacy detailed pages can replay the comparison with their original
+    // variable stamp. A compact page needs its own body+slot proof.
+    if(last.body)return last.body===selectedBody(page);
+    if(last.slot!=null&&(last.slot!==page.slot||last.page!==page.page))return false;
+    const shown=displayText(readText(m));
+    return !!shown&&last.displayKey===displayStamp(m,page,shown,null,last.variable??'');
+  }
   function seed(store,chat) {
     const cache=local(store);
     cache.positions=new WeakMap();
+    cache.hiddenAtLoad=new WeakMap();
     cache.seen.clear();cache.busy.clear();delete cache.waiting;delete cache.live;
     const legacy=new Map();
     // A proven old record can participate without any startup write. Never
@@ -188,7 +222,18 @@ export function createEditions(compat,readText,parse) {
     // progress, write new records or enqueue work from an existing transcript.
     for(let i=0;i<chat.length;i++){
       const m=chat[i];
-      if(!m||m.is_user||m.is_system)continue;
+      if(!m||m.is_user)continue;
+      if(m.is_system){
+        // A host hide can be undone in place. This is not an edition,
+        // a graph receipt or permission to read a still hidden message.
+        if(m.is_system===true&&!store.storyEditions?.[i]&&
+           !['user','system','tool','function','developer'].includes(m.role)&&
+           !compat.revision(m)&&!compat.temporary(m)&&compat.selected(m)){
+          const page=read(m);
+          if(!page.blocks.length&&!page.embeddedGraph)cache.hiddenAtLoad.set(m,{floor:i,key:page.key});
+        }
+        continue;
+      }
       cache.positions.set(m,i);
       const saved=store.storyEditions?.[i];
       if(saved){
@@ -226,7 +271,15 @@ export function createEditions(compat,readText,parse) {
       if(!entry||typeof entry==='string'||entry.blocked||entry.mvuReady||entry.holds?.length)continue;
       if(!Array.isArray(entry.blocks)||entry.ignore&&!entry.blocks.length)continue;
       const displayKey=!entry.ignore&&entry.displayKey;
-      if(entry.untimed!=null){
+      if((entry.archiveKey||entry.emptyOwner&&displayKey)&&!entry.ignore&&!entry.confirmed){
+        // The slot/body comparison is still required by decideEdition.
+        // Re-compressing a compact record must not replace that proof.
+        if(entry.body&&!entry.page)continue;
+        entries[k]={key:entry.key,blocks:entry.blocks,body:selectedBody(entry),displayKey,
+          ...(entry.archiveKey?{archiveKey:entry.archiveKey}:{}),
+          ...(entry.emptyOwner?{emptyOwner:entry.emptyOwner}:{}),
+          ...(entry.untimed!=null?{untimed:entry.untimed}:{})};
+      }else if(entry.untimed!=null){
         if(entry.history)entries[k]={key:entry.key,blocks:entry.blocks,untimed:entry.untimed,displayKey};
       }else {
         const body=!entry.ignore&&entry.variable&&entry.slot&&entry.page?selectedBody(entry):null;
@@ -252,5 +305,5 @@ export function createEditions(compat,readText,parse) {
     const data=runtime.get(store);
     return !!(data?.fault||data?.waiting||data?.busy.size||compat.staging(chat));
   }
-  return {seed,inspect,save,trim,previous,local,waiting,unsettled,read,confirm,owner};
+  return {seed,inspect,save,trim,previous,local,waiting,unsettled,read,confirm,owner,sameArchiveBody,archiveKey};
 }

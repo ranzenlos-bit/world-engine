@@ -31,21 +31,67 @@ function lag(a,b){
   return days??labels;
 }
 
+// Old saves have checkpoints but no attribution per fact. Keep that
+// uncertainty even after reset. Merely scanning a floor must not hide an
+// independently recorded event, especially for overlapping digest ranges.
+const importedFact=f=>['ep_delta','ep_delta:item','ep_delta:identity'].includes(f?.origin);
+const singleAt=(r,i)=>r?.kind==='floors'&&r.anchor===i&&!r.reduced&&
+  Array.isArray(r.floors)&&r.floors.length===1&&r.floors[0]===i;
+function legacySources(state){
+  const meta=state?.backfillMeta,old=new Map(),done=new Set(list(meta?.doneFloors));
+  const unmapped=new Set(done);
+  for(const row of list(meta?.sources)){
+    for(const n of list(row?.floors))unmapped.delete(n);
+    if(!dated(row?.anchor)||row.attributed===true||row.effects===false)continue;
+    const n=row.anchor,start=row.floors?.[0];
+    const kind=row.kind==='summary'?'summary':row.kind==='baibai_digest'?'baibai_digest':
+      singleAt(row,n)&&done.has(n)&&row.effects===true?'legacy-floor':'legacy';
+    // Multiple old sources at one position cannot prove a one-floor repair.
+    old.set(n,old.has(n)?{kind:'legacy'}:{kind,start:dated(start)&&start<n?start:null});
+  }
+  for(const n of unmapped)if(dated(n)&&!old.has(n))old.set(n,{kind:'legacy'});
+  return old;
+}
+// Progress alone does not prove that this fact came from the selected text.
+export function repairedBody(state,i,last){
+  const meta=state?.backfillMeta;
+  const single=list(meta?.doneFloors).includes(i)&&list(meta?.sources).find(r=>singleAt(r,i));
+  if(last?.archiveKey&&single?.attributed===true)return true;
+  // Upgrading the body check on the first correction does not upgrade
+  // an old checkpoint to per-fact attribution. Validate its original
+  // evidence again on every subsequent correction.
+  return list(state?.facts).some(f=>f?.floor===i&&!f.retracted&&!f.pendingHistory&&(
+    (last?.archiveKey&&importedFact(f)&&f.backfillSource==='floor')||
+    (f.origin==='ep_delta'&&(f.backfillSource==='legacy-floor'||
+      !f.backfillSource&&single&&!single.attributed&&single.effects===true))));
+}
+export function preserveArchiveOrigins(state){
+  const old=legacySources(state);
+  if(!old.size)return;
+  for(const f of list(state.facts)){
+    if(!importedFact(f)||f.backfillSource||!old.has(f.floor))continue;
+    const {kind,start}=old.get(f.floor);
+    f.backfillSource=kind;
+    if(start!=null)f.backfillStart=start;
+  }
+}
+
 // at(floor) returns only the selected, effective row in this branch.
 // A date label is deliberately day precision. An end clock is not an event timestamp.
-export function memoryTimes(state,id,through,views,knowledge,at){
+export function memoryTimes(state,id,through,views,knowledge,at,legacy=legacySources(state)){
   const hits=list(state?.facts).filter(f=>f?.id===id);
   if(hits.length!==1||!dated(through))return null;
   const f=hits[0],inRange=n=>dated(n)&&n<=through;
   if(!inRange(f.floor)||f.pendingHistory||f.retracted||
      state.facts.some(x=>x?.supersedesFactId===id&&!x.retracted&&!x.isFalse&&!x.pendingHistory&&inRange(x.floor)))return null;
-  const backfilled=n=>list(state.backfillMeta?.doneFloors).includes(n)||
-    list(state.backfillMeta?.sources).some(r=>r?.anchor===n);
-  const backfill=f.backfillSource||backfilled(f.floor);
-  if(backfill||!['ep_delta','sim','haro_delta'].includes(f.origin))return null;
-  const basis=at(f.floor);
+  const priorSource=legacy.get(f.floor);
+  const archive=importedFact(f)&&(f.backfillSource||priorSource?.kind);
+  if(!archive&&!['ep_delta','sim','haro_delta'].includes(f.origin))return null;
+  const basis=archive&&at.archive?at.archive(f.floor,archive):at(f.floor);
   if(!basis||f.world&&basis.world!==f.world)return null;
-  const happened=episode(f,basis)?basis.date:null;
+  // Only an explicitly single-floor import, in an unchanged selected
+  // edition and matching an actual event, can use the foreground date.
+  const happened=(!archive||archive==='floor'&&basis.selected)&&episode(f,basis)?basis.date:null;
   const target=new Map(),early=new Map();
   const eligible=g=>g?.factId===id&&views.has(g.actorId)&&inRange(g.knownAtFloor)&&g.knownAtFloor>=f.floor&&
     !g.historical&&(g.sourceGrantFloor==null||inRange(g.sourceGrantFloor)&&g.sourceGrantFloor<=g.knownAtFloor);
@@ -57,8 +103,11 @@ export function memoryTimes(state,id,through,views,knowledge,at){
   }
   const reads=new Map();
   function receipt(g){
-    if(!g||!knowledge.forGrant(g)||backfilled(g.knownAtFloor))return null;
+    if(!g||!knowledge.forGrant(g))return null;
     const floor=g.knownAtFloor;
+    if(archive&&floor===f.floor){
+      if(!happened||!['ACTOR','WITNESS'].includes(g.sourceType)||g.transit||g.deliveryId)return null;
+    }else if(floor!==f.floor&&legacy.has(floor))return null;
     const row=at(floor);
     if(!row?.date||row.world!==basis.world)return null;
     if(g.deliveryId||g.transit){
@@ -80,7 +129,9 @@ export function memoryTimes(state,id,through,views,knowledge,at){
     const prior=first&&first.knownAtFloor<g.knownAtFloor?receipt(first):null;
     reads.set(actor,{current,prior});
   }
-  return {floor:f.floor,happened,settled:f.origin==='sim'?basis.date:null,reads};
+  const start=f.backfillStart??priorSource?.start;
+  return {floor:f.floor,happened,settled:f.origin==='sim'?basis.date:null,reads,
+    ...(archive?{archive,world:basis.world,start:dated(start)&&start<f.floor?start:null}:{})};
 }
 
 // A page of stable references into this branch, not an extra store of text.
@@ -99,7 +150,7 @@ export function memoryPage(state,through,known,at,{ids,people,person,event,query
     const g=view?.grant,actor=g?.actorId;
     if(retired.has(f.id)||person&&person!==actor)return;
     const secret=f.isSecret||f.isPublic===false||f.requiresAbilities?.length;
-    const text=secret&&!person?'':view?.content||f.content;
+    const text=secret&&!person?'':view?view.content:f.content;
     const name=actor?people.get(actor)?.name:'';
     if(term&&![name,text].some(x=>typeof x==='string'&&x.toLowerCase().includes(term)))return;
     rows.push({id:f.id,actor,view,floor:g?g.knownAtFloor:f.floor,
@@ -123,13 +174,21 @@ export function memoryPage(state,through,known,at,{ids,people,person,event,query
   rows.sort((a,b)=>b.floor-a.floor||Number(!!a.actor)-Number(!!b.actor));
   const size=8,pages=Math.ceil(rows.length/size);
   page=Math.max(0,Math.min(page,pages-1));
+  const legacy=legacySources(state);
   const items=rows.slice(page*size,page*size+size).map(r=>{
     const views=new Map();
     if(r.actor)views.set(r.actor,r.view);
-    const dates=memoryTimes(state,r.id,through,views,known,at);
+    const dates=memoryTimes(state,r.id,through,views,known,at,legacy);
     const received=dates?.reads.get(r.actor)?.current;
     const stamp=r.actor?received?.date:dates?.happened||dates?.settled;
     const base={id:r.id,actor:r.actor,floor:r.floor,origin:r.origin};
+    // The record can be valid while its event/receipt date is unknown.
+    // Use only the view already allowed above. Never brighten an invalid
+    // delivery or replace someone's version with the underlying secret.
+    if(dates?.archive&&r.floor===dates.floor&&(!r.actor||!r.view.grant.deliveryId&&!r.view.grant.transit)){
+      return {...base,archive:dates.archive,start:dates.start,world:dates.world,kind:r.kind,
+        date:stamp?.label,secret:r.secret,name:r.name,text:r.text,original:r.view?.original};
+    }
     const basis=at(r.floor);
     // Avoid resurrecting a rejected receipt or text from a changed edition.
     if(!basis||!dates||r.actor&&(!received&&(basis.date||r.view.grant.transit||r.view.grant.deliveryId)||

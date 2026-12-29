@@ -56,6 +56,11 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
     try { return Boolean(host?.isSameScope?.(scopeToken)); } catch { return false; }
   };
 
+  const isSameVisit = scopeToken => {
+    if (!scopeToken) return false;
+    try { return host?.isSameVisit?.(scopeToken) === true; } catch { return false; }
+  };
+
   const captureScope = () => {
     try { return host?.captureScope?.() || null; } catch { return null; }
   };
@@ -73,7 +78,10 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
     for (let i = 0; i < operations.length; i++) {
       const op = operations[i];
       const st = deriveOperationStatus(op).status;
-      if (st === 'active' || st === 'pending') continue;
+      // An obsolete generation may never emit its end event. Protect every
+      // unsettled request, including those on stale or earlier attempts.
+      if (st === 'pending' || op.attempts.some(att => countPendingRequests(att) > 0)) continue;
+      if (st === 'active' && (isSameScope(op.scopeToken) || !isSameVisit(op.scopeToken))) continue;
       operations.splice(i, 1);
       for (const att of op.attempts) {
         attemptByTicketId.delete(att.ticketId);
@@ -448,7 +456,19 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
   }
 
   function currentScopeOperations() {
-    return operations.filter(op => op.scopeGen === scopeGen && isSameScope(op.scopeToken));
+    const visible = [];
+    for (const op of operations) {
+      if (op.scopeGen !== scopeGen) continue;
+      if (isSameScope(op.scopeToken)) visible.push(op);
+      else if (isSameVisit(op.scopeToken)) {
+        // Keep completed evidence read-only. Never revive a ticket or mutate
+        // requests that still need to settle on their original attempt.
+        const attempts = op.attempts.map(att => att.terminal && !att.stale
+          ? att : { ...att, stale: true, staleReason: 'superseded' });
+        visible.push({ ...op, historical: true, attempts });
+      }
+    }
+    return visible;
   }
 
   function exportScopedView() {

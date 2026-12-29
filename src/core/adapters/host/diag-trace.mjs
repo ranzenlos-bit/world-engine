@@ -29,8 +29,14 @@ export function createDiagTraceHost({ context, getEpoch, readSettings }) {
     });
   }
 
+  // A revision ends write access to a ticket, but stays in the same chat visit.
+  function isSameVisit(token) {
+    const ctx = safeCall(context, null);
+    return !!ctx && token?.matches?.(ctx) === true;
+  }
+
   function isSameScope(token) {
-    return token?.matches?.(safeCall(context, null)) === true && safeCall(getEpoch, 0) === token.epoch;
+    return isSameVisit(token) && safeCall(getEpoch, 0) === token.epoch;
   }
 
   function readSafeConfig() {
@@ -47,6 +53,7 @@ export function createDiagTraceHost({ context, getEpoch, readSettings }) {
 
   return {
     captureScope,
+    isSameVisit,
     isSameScope,
     readSafeConfig,
   };

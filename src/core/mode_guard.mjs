@@ -457,7 +457,7 @@ const NON_STORY_REPLY_RE = /(?:今天不走草稿本|本轮不推进剧情|转�
 /**
  * 事后判断一条历史 AI 回复是否属于场外/拷打/假设讨论/剧情回顾楼层。
  */
-export function isNonStoryReply(rawText, msgExtra = null) {
+export function isNonStoryReply(rawText, msgExtra = null, options = null) {
   if (msgExtra?.world_engine_non_story === true || isDiscussionRecord(rawText,msgExtra)) return true;
   const txt = String(rawText || '');
   if (!txt.trim()) return false;
@@ -466,7 +466,9 @@ export function isNonStoryReply(rawText, msgExtra = null) {
     return re.test(txt);
   });
   if (hasWhitelistStory) return false;
-  return NON_STORY_REPLY_RE.test(txt);
+  // Old stories may quote a mode instruction. Only an opening cue
+  // without a story wrapper can exclude such a floor during recovery.
+  return options?.openingOnly ? txt.trimStart().search(NON_STORY_REPLY_RE)===0 : NON_STORY_REPLY_RE.test(txt);
 }
 
 /**

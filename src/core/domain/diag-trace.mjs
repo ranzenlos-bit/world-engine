@@ -272,6 +272,7 @@ export function projectPublicTrace(internalSnapshot) {
 
     return {
       operation: opIdx + 1,
+      ...(op.historical === true ? { historical: true } : {}),
       kind: normalizeOpKind(op.kind),
       status: opStatus.status,
       reason: opStatus.reason,

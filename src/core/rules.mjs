@@ -9,8 +9,11 @@ export const DELTA_RULE_ID = 'world-engine:graph-rule';
  * 建图规则。放在系统位置、紧邻本轮用户输入之前。
  * 只描述格式与边界，不重复世界观设定。
  */
-export function buildDeltaRule() {
+export function buildDeltaRule(format = '') {
+  // Only for a verified story template with a single Recorder response root.
+  const recorder = format === 'recorder_after_format';
   return [
+    recorder ? '【本回合建图】本轮剧情在 <recorder_after_format> 最后写一个 <ep_delta> 块，记录本轮新事实和明确时长。' :
     '【本回合建图】写完正文后，另起一行输出一个 <ep_delta> 块，记录本回合新发生的事实和明确经过的时长。',
     '（只在数据块内用简洁的现代中文记录事实。保留原作称呼，正文沿用角色卡和预设的风格。示例名仅为占位符。）',
     '',
@@ -48,9 +51,11 @@ export function buildDeltaRule() {
     '',
     '八、边界',
     '只记录本回合实际发生的事。概括、猜测、计划、选项、内心活动都不算发生。',
+    recorder ? '仅按当前轮判断，历史讨论不延续。若本轮只有场外讨论、纠错、假设、回顾或主持人发言则跳过。' :
     '本轮只有场外讨论、纠错、假设、剧情回顾或预设主持人的发言时，即使主持人和角色同名也不建图（输出 {"f":[]} 或不输出块）。',
     '不在场的角色不要写进 w，也不要凭空给授权。',
     '块内只写 JSON，不写解释，不加注释。',
+    recorder ? '保留其他附加项，紧接其后另起一行写块，再闭合 </recorder_after_format> 和根节点。' :
     '如果本轮回复还包含其他系统或角色卡标签，请将 <ep_delta> 放在整条回复最末尾单独成段，不要破坏已有标签结构。',
     '',
     '九、示例',

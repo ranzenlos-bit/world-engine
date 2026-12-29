@@ -165,9 +165,9 @@ function planSelectedFloors(list,state,options,maxBatches) {
   const {selectionText,onlyPayload}=options;
   if(!numbers)throw new RangeError('Invalid floor selection');
   if(typeof selectionText!=='function'||typeof onlyPayload!=='function')throw Error('Missing story selector');
-  const done=new Set(state?.backfillMeta?.doneFloors || []);
+  const done=new Set(state?.backfillMeta?.doneFloors || []),recorded=new Set();
   for(const f of state?.facts||[]){
-    if(f.origin!=='sim'&&f.backfillSource!=='summary'&&Number.isSafeInteger(f.floor))done.add(f.floor);
+    if(f.origin!=='sim'&&f.backfillSource!=='summary'&&Number.isSafeInteger(f.floor))recorded.add(f.floor);
   }
   const tags=Array.isArray(options.tagPatterns)?options.tagPatterns:String(options.tagPatterns||'').split(/[,，\n]/);
   const excludes=['summary','memory','记忆回溯','历史摘要','epistemic_long_term_memory','private_memory',
@@ -176,12 +176,13 @@ function planSelectedFloors(list,state,options,maxBatches) {
   const historyBefore=Number.isSafeInteger(state?.historyBefore)?Math.min(state.historyBefore,list.length):
     ((state?.facts?.length||state?.grants?.length||state?.backfillMeta)?0:list.length);
   for(const floor of numbers){
-    const row=list[floor],skip=reason=>skipped.push(Object.freeze({floor,reason}));
+    const row=list[floor],skip=(reason,detail)=>skipped.push(Object.freeze({floor,reason,...(detail?{detail}:{})}));
     if(!row){skip('range');continue}
     if(row.is_user||row.role==='user'){skip('player');continue}
-    if(row.is_system||row.role==='system'||auxiliary(row)){skip('other');continue}
-    if(done.has(floor)){skip('done');continue}
-    if(options.checkFloor&&!options.checkFloor(row,floor)){skip('selection');continue}
+    if(row.is_system||row.role==='system'||auxiliary(row)){skip('other',row.backfillSkip);continue}
+    if(recorded.has(floor)||done.has(floor)){skip('done',recorded.has(floor)?'recorded':'checked');continue}
+    let detail;
+    if(options.checkFloor&&!options.checkFloor(row,floor,k=>{detail=k})){skip('selection',detail);continue}
     const raw=withoutDraft(String(row.mes??row.content??''));
     if(!raw||onlyPayload(raw)){skip('empty');continue}
     const body=selectionText({...row,mes:raw},{customStoryTags:options.customStoryTags,customExcludeTags:excludes});
@@ -497,7 +498,7 @@ function recordBatchDone(state, batch, applied) {
   if (!meta.sources) meta.sources = [];
   meta.sourceVersion = 1;
   meta.sources.push({
-    kind: batch.kind || 'floors', anchor:batch.anchorFloor,
+    kind: batch.kind || 'floors', anchor:batch.anchorFloor, attributed:true,
     floors:[...(batch.floors || [])], ...(batch.nodeIds ? { nodes:[...batch.nodeIds] } : {}),
     ...(batch.hash ? { hash:batch.hash } : {}), effects,
   });
@@ -567,8 +568,17 @@ export async function runBackfill(options = {}) {
         floor: Number.isFinite(batch.anchorFloor) ? batch.anchorFloor : null,
         day: draft.clock?.day ?? 0,
       });
-      if (batch.kind === 'summary') {
-        for (let i = accepted.facts.length; i < draft.facts.length; i++) draft.facts[i].backfillSource = 'summary';
+      // The progress cursor can be reset, overlap another import, or shrink
+      // after a withdrawal. Record provenance only on genuinely new facts.
+      // A batch anchor is not the date of the event or of its witnesses.
+      const existed=new Set(accepted.facts.map(f=>f.id));
+      const source=batch.kind==='summary'?'summary':batch.kind==='baibai_digest'?'baibai_digest':
+        batch.exact&&batch.floors?.length===1?'floor':'batch';
+      for(const fact of draft.facts){
+        if(existed.has(fact.id))continue;
+        fact.backfillSource=source;
+        const start=batch.floors?.[0];
+        if(Number.isSafeInteger(start)&&start>=0&&start<fact.floor)fact.backfillStart=start;
       }
       recordBatchDone(draft, batch, applied);
       buildCanonical(draft);

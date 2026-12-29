@@ -3438,7 +3438,8 @@
 .we-observe .ob-issue{padding-top:8px;font-size:14px;color:#ffc8ae}
 .we-observe .ob-line-help{font-size:13px;color:#c6dce5;margin-top:14px}
 .we-observe .ob-paper{min-width:0;padding:20px 24px;background:radial-gradient(ellipse at 50% 35%,#fff5d9,#ecd7ae),#f7e6c6;color:#402d20;outline:1px solid #98703b6b;outline-offset:-6px}
-.we-observe .ob-line-views select{min-width:0;flex:1;max-width:100%;min-height:42px;margin:0;padding:5px 10px;font:15px/1.5 var(--ww-body);background:#fff8e6;color:#402d20;border:1px solid #a38151;border-radius:5px}
+.folio-shell .we-observe .ob-paper .ob-line-views select,.folio-shell .we-observe .ob-paper .ob-line-views select option{color-scheme:light;background:#fff8e6!important;color:#402d20!important;-webkit-text-fill-color:#402d20}
+.we-observe .ob-line-views select{min-width:0;flex:1;max-width:100%;min-height:42px;margin:0;padding:5px 10px;font:15px/1.5 var(--ww-body);border:1px solid #a38151;border-radius:5px}
 .we-observe .ob-line-count{margin:10px 0 4px;color:#6e5133;font-size:12px}
 .we-observe .ob-steps{margin:0;padding:0;list-style:none}
 .we-observe .ob-steps li{margin:0;padding:0 0 0 23px;position:relative;list-style:none;--ob-ink:#8e481e}

@@ -750,7 +750,7 @@ export function applyDelta(state, delta, meta = {}) {
 
 // Only host-confirmed edits, swipes and deletions invalidate checkpoints.
 // A new receipt or a duplicate message event is not evidence of an edit.
-function rewindCheckpoints(meta, hit) {
+function rewindCheckpoints(meta, hit, facts) {
   if (!meta || typeof meta !== 'object') return false;
   const remove = new Set(), nodes = new Set();
   let changed = false;
@@ -767,11 +767,19 @@ function rewindCheckpoints(meta, hit) {
       if ((anchor && row.effects) || row.kind === 'baibai_digest') {
         // Results from a batch are currently anchored to one floor. If that
         // anchor was rolled back, the original range needs checking again.
+        // Older digest imports can leave a surviving fact at their
+        // anchor even when a different covered floor is withdrawn.
+        if(row.kind==='baibai_digest'&&!row.attributed&&row.effects!==false&&!anchor){
+          for(const f of facts||[])if(f.floor===row.anchor&&f.origin==='ep_delta'&&!f.backfillSource)
+            f.backfillSource='legacy';
+        }
         for (const n of row.floors) remove.add(n);
         if (Array.isArray(row.nodes)) for (const id of row.nodes) nodes.add(id);
         return false;
       }
+      const length=row.floors.length;
       row.floors = row.floors.filter(n => !hit(n));
+      if(row.floors.length<length)row.reduced=true;
       return !!row.floors.length;
     });
   }
@@ -837,7 +845,7 @@ export function rollbackFloor(state, targetFloor, options = {}) {
 
   if (!options.timeOnly && Number.isSafeInteger(state.historyBefore) && targetFloor < state.historyBefore)
     state.historyBefore = Math.max(0,targetFloor);
-  const checkpointsChanged = options.keepCheckpoints !== true && rewindCheckpoints(state.backfillMeta, hit);
+  const checkpointsChanged = options.keepCheckpoints !== true && rewindCheckpoints(state.backfillMeta, hit, state.facts);
   const mw=state.macroWorld;
   let macroChanged=!options.timeOnly&&rewindLiving(state,hit,{from:targetFloor,tail:!exact});
   if (mw) {

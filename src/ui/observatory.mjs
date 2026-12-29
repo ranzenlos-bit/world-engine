@@ -154,14 +154,20 @@ const dial='<svg class="ob-dial" viewBox="-106 -106 212 212" fill="none" stroke=
  '<ellipse rx="102" ry="33" transform="rotate(-31)" stroke="#84c7c6"/><circle cx="79" cy="-20" r="5" fill="#e9c57a"/><circle r="32" fill="#12283a"/><path fill="#ffdc98" d="M0-26 5-5 26 0 5 5 0 26-5 5-26 0-5-5Z"/></svg>';
 const openLine=label=>btn('timeline','<span>✧　'+label+'</span><small>事件与获知　›</small>','class="ob-open-line"');
 function lineEntry(r,i){
+ const archive=r.archive==='baibai_digest'?'柏宝书摘录':r.archive==='summary'?'摘要回填':
+   r.archive==='batch'?'批量回填':r.archive?'剧情补记':'';
  const title=r.unverified?'记录待核对':r.actor?(r.delivery?'收到消息':witnessLabel(r)):
+   archive?r.kind==='RUMOR_FALSE'?archive+' · 传闻':archive:
    r.origin==='sim'?'后台记录':r.kind==='RUMOR_FALSE'?'传闻记录':r.date?'事件发生':'事件记录';
- const date=r.date||(r.actor?'获知日期待核对':'日期待核对');
+ const date=r.date||(archive?(r.actor?'获知日期未定':'事发日期未定'):(r.actor?'获知日期待核对':'日期待核对'));
+ const position=r.start!=null?'第 '+r.start+' 至 '+r.floor+' 楼':
+   archive&&r.archive!=='floor'?'记于 '+floorName(r.floor):floorName(r.floor);
  const sub=r.unverified?'这条记录的来源或日期无法核实。':r.text?short(r.text,64):'秘密记录 · 点开核对';
  const who=r.name?escape(short(r.name,18))+' · ':'';
  return '<li class="'+(r.actor?'ob-heard':'ob-occurred')+'">'+btn('read-step',
-   '<span class="ob-step-meta">'+escape(date)+'<span>'+floorName(r.floor)+'</span></span>'+
+   '<span class="ob-step-meta">'+escape(date)+'<span>'+escape(position)+'</span></span>'+
    '<strong>'+who+title+'</strong><span class="ob-step-text">'+escape(sub)+'</span>'+
+   (r.actor&&archive?'<small>'+archive+'</small>':'')+
    (r.world&&r.world!=='当前世界'?'<small>'+escape(short(r.world,24))+'</small>':''),
    'data-pos="'+i+'"'+(r.unverified?' disabled':''))+'</li>';
 }
@@ -201,7 +207,7 @@ function ledger(m,o,query,read){
  const body=total?'<ol class="ob-steps">'+data.items.map(lineEntry).join('')+'</ol>':
    '<div class="ob-no-step">'+(!data?'当前无法读取时间记录。':person?'这个人还没有能核对的获知记录。':query?'没有找到相关记录。':'还没有可回看的记录。')+'</div>';
  const html='<section class="we-observe ob-reader" aria-label="剧情时间轴"><div class="ob-line-side">'+lead+timeline(m)+'</div>'+
-    '<div class="ob-paper">'+filters+'<div class="ob-line-count" aria-live="polite">'+(l.event?'这件事 · ':'')+total+' 条记录　·　楼号是出处，日期另行核对</div>'+body+pager+'</div></section>';
+    '<div class="ob-paper">'+filters+'<div class="ob-line-count" aria-live="polite">'+(l.event?'这件事 · ':'')+total+' 条记录　·　楼号是记录位置，补记日期以剧情为准</div>'+body+pager+'</div></section>';
  return {html,filters:'<span>使用上方搜索框查找时间轴记录。</span>',count:total};
 }
 
