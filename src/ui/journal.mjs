@@ -36,7 +36,31 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
   const q=s=>root.querySelector(s), feed=q('.jr-stream'),rail=q('.jr-side'),top=q('.jr-banner');
   const body=root.closest('.we-body');
   let filter='all',limit=9,selected=-1,peopleLimit=5,cache=null,timer,stamp=0,at=0,query='',searching=false;
-  const face=p=>`<span aria-hidden="true" class="jr-face hue-${p.index%5}"><span>${esc(nameMark(p.title))}</span></span>`;
+  // Keep image sources out of the searchable model and its equality check.
+  // Late database results and custom changes update only the visible frames.
+  let portraits;
+  const face=p=>`<span aria-hidden="true" class="jr-face hue-${p.index%5}" data-jr-face="${p.index}"><span>${esc(nameMark(p.title))}</span></span>`;
+  function paintFaces(){
+    for(const box of root.querySelectorAll('[data-jr-face]')){
+      const person=cache.people[Number(box.dataset.jrFace)];
+      const url=person && portraits?.get(person.title);
+      const prior=box.querySelector('img');
+      if(prior && prior.getAttribute('src')===url)continue;
+      prior?.remove();
+      box.classList.remove('jr-illustrated');
+      if(!url)continue;
+      const img=box.ownerDocument.createElement('img');
+      img.alt='';
+      img.referrerPolicy='no-referrer';
+      img.decoding='async';
+      img.addEventListener('load',()=>{
+        if(img.parentNode===box)box.classList.add('jr-illustrated');
+      },{once:true});
+      img.addEventListener('error',()=>img.remove(),{once:true});
+      box.append(img);
+      img.src=url;
+    }
+  }
   const action=(a,text,cls='',attrs='')=>`<button type="button" class="${cls}" data-jr="${a}" ${attrs}>${text}</button>`;
   const chip=p=>action('person:'+p.index,face(p)+'<span>'+esc(p.title)+'</span>'+icon('chevron'),'jr-link');
   const tag=r=>r.type==='rumor'?'传闻 · 未证实':r.links.length?'人物近况':r.type==='cause'?'相关记录':'世界变化';
@@ -80,7 +104,7 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
       lead.innerHTML=`<article class="jr-entry voy-page jr-${focus.type}"><div class="voy-kicker">${dateLine}<span>${line(focus)}　·　${tag(focus)}</span></div>
         <p tabindex="-1">${esc(focus.text)}</p>${links(focus)}${proof(focus)}</article>${stepper}`;
     }else{
-      lead.innerHTML=dateLine+'<h2>世界手记</h2><div class="jr-latest">'+(blocked?'正在核对当前剧情':term?'没有匹配的见闻':'记录每个人的见闻，让故事在视线之外继续。')+'</div>'+
+      lead.innerHTML=dateLine+'<h2>世界手记</h2><div class="jr-latest">'+(blocked?'正在核对当前剧情':term?'没有匹配的见闻':'先照常聊天，或把之前的故事接进来。')+'</div>'+
          (!rows.length?'<div class="way-first"><button type="button" data-ww="guide:'+(blocked?'help':'start')+'">'+icon('guide')+(blocked?'查看排查方法':'第一次玩')+'</button>'+
            (blocked?'':'<button type="button" data-ww="guide:resume">接入旧档'+arrow+'</button>')+'</div>':'');
     }
@@ -94,7 +118,7 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
       return `<article class="jr-entry jr-${r.type}"><i aria-hidden="true"></i><div class="jr-meta"><span>${line(r)}</span> · ${tag(r)}</div>${article}${links(r)}${proof(r)}</article>`;
     }).join('');
     const empty=term?'<div class="jr-empty"><p>当前分类中没有匹配的公开见闻。</p>'+action('reset','清除筛选','jr-link')+'</div>':
-      '<div class="jr-empty">'+icon('guide')+'<h4>'+(blocked?'暂时无法核对这段剧情':'手记还没有公开见闻')+'</h4><p>'+(blocked?'当本档的选稿和世界范围可以确认时，手记会继续显示。':'先照常聊一轮。人物和事件有了记录就能去星图查看，场外有公开变化时，这里才会出现见闻。')+'</p>'+action('roster','打开人物簿'+arrow,'jr-link')+'</div>';
+      '<div class="jr-empty">'+icon('guide')+'<h4>'+(blocked?'暂时无法核对这段剧情':'手记还没有公开见闻')+'</h4><p>'+(blocked?'当本档的选稿和世界范围可以确认时，手记会继续显示。':'这里记下可以公开的场外变化。想找正文里的人，可以先翻人物簿。')+'</p>'+'<div class="leaf-first-tools">'+action('roster','打开人物簿'+arrow,'jr-link')+'<button type="button" data-ww="next:we-status">没建图？查看最近结果'+arrow+'</button></div></div>';
     const result=filters+(entries?'<div class="jr-ledger">'+entries+'</div>':focus?'<p class="voy-end">当前见闻已在卷首展开</p>':empty)+
       (current.length>Math.max(limit,at+1)?action('more','继续往前读'+arrow,'jr-back'):'');
     // Preserve the real input while typing so the mobile keyboard and IME stay open.
@@ -109,9 +133,10 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
       side.slice(0,peopleLimit).map(p=>action('person:'+p.index,face(p)+'<span><b>'+esc(p.title)+'</b><small>'+line(p.history[0])+'</small></span>'+arrow,'jr-name')).join('')+'</div>'+
       (side.length>peopleLimit?action('people','更多人物','jr-back'):''):'')+
       (people.length?action('roster',icon('guide')+'查看人物簿'+arrow,'voy-roster'):'');
+    paintFaces();
   }
   function clear(){
-    stamp++;clearTimeout(timer);selected=-1;filter='all';limit=9;cache=null;peopleLimit=5;
+    stamp++;clearTimeout(timer);selected=-1;filter='all';limit=9;cache=null;peopleLimit=5;portraits=null;
     lead.textContent=feed.textContent=rail.textContent='';at=0;query='';searching=false;
     previous=bookmark=null;from=0;onExit?.();
     root.classList.remove('jr-reading','way-begin');
@@ -128,7 +153,8 @@ export function bindJournal({root,read,art,icon,openRoster,shown,follow,onExit})
       const day=!data.blocked&&Number.isSafeInteger(s?.day)&&s.day>0?s.day:null;
       const phase=/^[\u4e00-\u9fff]{1,6}$/u.test(s?.phase||'')?s.phase:'';
       const next={...data,day,phase};
-      if(JSON.stringify(next)===JSON.stringify(cache))return;
+      portraits=data.people.length?raw?.portraits:null;
+      if(JSON.stringify(next)===JSON.stringify(cache)){paintFaces();return}
       selected=-1;at=0;bookmark=null;onExit?.();cache=next;draw();
     },18);
   }

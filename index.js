@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.7';
+const PLUGIN_VERSION = 'v0.12.8';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -1919,7 +1919,7 @@ function composeOperations(c,[service,host,app,advance,imports,fillApp,account,r
     const block=c.graphMarkup(raw).match(/<ep_delta>[\s\S]*?<\/ep_delta\s*>/i);
     return block&&c.parseDelta(block[0]);
   });
-  return { travel:rewind.createTravel(c,withdrawal.withdraw,publishChanges), captureVisit:host.captureVisit, chronology,outlineTime,bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
+  return { travel:rewind.createTravel(c,withdrawal.withdraw,publishChanges), captureVisit:host.captureVisit, capturePromptOpening:host.capturePromptOpening, chronology,outlineTime,bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
 }
 
 // Only non-business diagnostics can be published outside a successful commit.
@@ -2444,6 +2444,62 @@ let pendingGenReport = null;
 // the exact blocks issued for this chat, never a user-supplied label or old state.
 const nativeInsertions = new WeakMap();
 let promptRun = null;
+function beginPromptRun(type,ctx,opening=true) {
+  const opKind = type === 'swipe' ? 'swipe' : (type === 'regenerate' ? 'regenerate' : (type === 'quiet' ? 'tool' : 'story'));
+  const reattempt = type === 'swipe' || type === 'regenerate';
+  const isolated = type === 'quiet';
+  const floorHint = Array.isArray(ctx?.chat) ? ctx.chat.length : null;
+  const groupKey = reattempt && floorHint !== null ? `floor:${Math.max(0, floorHint - 1)}` : '';
+  const traceTicket = diagTraceSuite?.store?.beginOperation({
+    kind: opKind,
+    groupKey,
+    floorHint,
+    reattempt,
+    isolated,
+    config: diagTraceSuite?.host?.readSafeConfig?.(),
+  }) || null;
+  promptRun={type,matches:commands?.captureVisit(ctx) ?? (()=>false),owner:ctx?.chatMetadata,chatId:ctx?.chatId,epoch:simulationEpoch,traceTicket};
+  if (!isolated && traceTicket) {
+    latestStoryTrace = { matches: promptRun.matches, epoch: simulationEpoch, ticket: traceTicket };
+  }
+  if(opening && type==='normal' && commands && !previewFixture)
+    promptRun.opening=commands.capturePromptOpening(ctx,promptRun.owner,CHAT_KEY,revisions);
+}
+
+// The one exception to exact metadata ownership is before the first prompt
+// hook. Never rebind an in-flight operation, world-book observation or receipt.
+// A parallel generateRaw can emit PROMPT_READY without a type before the
+// main turn. It must not receive this chat's material or consume the opening.
+function skipUnboundPrompt(data,messages) {
+  const run=promptRun;
+  if(!run?.opening)return false;
+  const ctx=ctxInfo();
+  if(ctx?.chatMetadata===run.owner)return false;
+  if(!SCRIPT_MODE || !core || (data.type && data.type!=='normal') || data.quiet || data.isQuiet)return true;
+  if(core.isAuxiliaryToolRequest?.({type:run.type,eventData:data,messages})?.isAux ||
+     core.catgod.isAuxiliary(messages,core.catgod.layout(messages)))return true;
+  const user=messages.findLast(m=>m?.role==='user');
+  if(!user||user.injected||typeof user.content!=='string')return true;
+  const input=ctx?.chat?.at(-1);
+  const text=msgText(input).replace(/\r/g,'').trim();
+  const sent=user.content.replace(/\r/g,'').trim();
+  return !text || !(sent===text || input?.name && sent===input.name+': '+text);
+}
+
+function claimOpening(normal) {
+  const run=promptRun, same=run?.opening;
+  if(!same)return;
+  run.opening=null;
+  const ctx=ctxInfo();
+  if(!normal||!ctx||run.owner===ctx.chatMetadata||run.type!=='normal'||
+     run.epoch!==simulationEpoch||run.stopping||run.pendingStop||run.observed||
+     run.tables||run.receiptBook||run.used||pendingGenReport||offstageTurn||
+     previewFixture||!currentBoot()||nativeDisabled(ctx)||!same(ctx))return;
+  if(run.traceTicket)diagTraceSuite?.store?.finishStoryPhase(run.traceTicket);
+  // Take a new, strict visit. Carry no work or diagnostic ticket from the old one.
+  beginPromptRun('normal',ctx,false);
+}
+
 function catgodChat(c, frame) {
   try {
     const ctx = ctxInfo();
@@ -2542,6 +2598,7 @@ function isolatePrompt(list) {
 async function weGenerateInterceptor(chat, contextSize, abort, type) {
   if (skipPromptHook()) return;
   if (!isolatePrompt(chat)) return;
+  claimOpening(!SCRIPT_MODE && type==='normal');
   const s = settings();
   // Even with every prompt feature off, simulation still consumes replies.
   const monitorOnly = !s.interceptorEnabled && !s.autoGraph && !s.worldFeedInject && !s.sceneEchoInject;
@@ -3322,6 +3379,8 @@ async function onChatCompletionPromptReady(eventData) {
   // An expired callback must not consume another turn's one-shot switch,
   // delivery receipt, native insertion, or response diagnostics.
   if(previous.key&&!repeatCatgod(previous,messages,ctxInfo(),promptRun,simulationEpoch))return;
+  if(skipUnboundPrompt(eventData,messages))return;
+  claimOpening(SCRIPT_MODE && (!eventData?.type || eventData.type==='normal') && !eventData?.quiet && !eventData?.isQuiet);
   if(previous.rows.some(r=>r.item.rule) && promptRun)delete promptRun.graphCheck;
   const s = settings();
   if(promptRun){delete promptRun.receipt;delete promptRun.delivery;}
@@ -4334,7 +4393,13 @@ async function onNextUser(id){
   endedReply=null;
   if (!currentBoot() || nativeDisabled()) return;
   display(()=>refs?.reflections?.clear());
-  const store=chatStore(),chat=ctxInfo()?.chat;
+  // Pin the newly sent row before other listeners can edit it. Only our own
+  // synchronous initialization of a previously empty store may add an anchor.
+  const run=promptRun, ctx=ctxInfo();
+  const pin=run?.opening && Number(id)===ctx?.chat?.length-1 && run.opening(ctx);
+  const store=chatStore(),chat=ctx?.chat;
+  if(run?.opening)run.opening=pin && store===peekChatStore()
+    ? commands.capturePromptOpening(ctx,ctx.chatMetadata,CHAT_KEY,revisions,false) : null;
   if(!store||!chat?.[id]?.is_user||serviceRow(chat[id])||commands.compat.temporary(chat[id]))return;
   const rec=commands.pages.local(store),i=rec.waiting?.floor;
   if(!Number.isInteger(i)||i>=Number(id)||!chat[i])return;
@@ -5294,7 +5359,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.7</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.8</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -5691,6 +5756,42 @@ async function buildPanel() {
     doc: typeof document !== 'undefined' ? document : null,
   });
 
+  // Journal titles may include a public place. Only use an unambiguous
+  // actor from the current view, under the same rules as the star-map jump.
+  function journalActor(state,title) {
+    const matches=(state?.actors||[]).filter(a=>a.name &&
+      (a.name===title || title.startsWith(a.name+' · ')));
+    return matches.length===1 && matches[0].id ? matches[0] : null;
+  }
+  let warming=false;
+  function warmPortraits(){
+    if(warming)return;
+    warming=true;
+    // The shared read may already be pending for the other surface. Re-read
+    // the live view on completion, never paint a saved actor or old chat.
+    avatarUi.preloadIndexedDbAvatars().then(count=>{
+      if(!count || !currentBoot() || !uiPanel)return;
+      uiPanel.refreshJournal?.();
+      if(browserSub==='canvas')paintBrowser();
+    }).catch(()=>{ /* portraits are optional */ });
+  }
+  function journalPortraits(data,state){
+    const urls=new Map();
+    try{
+      const people=[...data.people,...data.others];
+      if(!people.length)return urls;
+      const resolver=getAvatarResolver(state);
+      warmPortraits();
+      for(const {title} of people){
+        if(urls.has(title)){urls.set(title,null);continue}
+        const actor=journalActor(state,title);
+        const url=actor && resolver.getAvatar(actor);
+        urls.set(title,typeof url==='string' && avatarUi.isSafeAvatarUrl(url)?url.trim():null);
+      }
+    }catch{ /* keep the public text and name marks if a source fails */ }
+    return urls;
+  }
+
   // Failed images in the list and avatar editor use the same label as the chart.
   $root[0]?.addEventListener?.('error', e => {
     const img = e.target;
@@ -5813,9 +5914,7 @@ async function buildPanel() {
     const avResolver = st ? getAvatarResolver(st) : null;
 
     if (browserSub === 'canvas') {
-      avatarUi.preloadIndexedDbAvatars?.(() => {
-        try { if (browserSub === 'canvas') paintBrowser(); } catch { /* ignore */ }
-      });
+      warmPortraits();
       graphUi.renderGraphCanvas($browserList[0], st, {
         ...(typeof focusActorId==='string'?{focusActorId,mode:'relations',selectedId:null,fromJournal:true}:{}),
         owner: peekChatStore() || st,
@@ -5978,8 +6077,9 @@ async function buildPanel() {
     journal:()=>{
       const data=readPublicRecord();
       if(data.blocked||data.empty)return data;
-      const {day,phase}=peekChatStore()?.state?.clock||{};
-      return {...data,clock:{day,phase}};
+      const state=peekChatStore()?.state;
+      const {day,phase}=state?.clock||{};
+      return {...data,clock:{day,phase},portraits:journalPortraits(data,state)};
     },
     followJournal:(person,destination)=>{
       // Revalidate against this visit before leaving the public view. No
@@ -5990,10 +6090,8 @@ async function buildPanel() {
       const matches=[...view.people,...view.others].filter(r=>r.title===person.title&&
         r.text===head.text&&r.floor===head.floor);
       if(matches.length!==1)return false;
-      const actors=(activeState()?.actors||[]).filter(a=>a.name&&
-        (a.name===person.title||person.title.startsWith(a.name+' · ')));
-      if(actors.length!==1||!actors[0].id)return false;
-      const a=actors[0];
+      const a=journalActor(activeState(),person.title);
+      if(!a)return false;
       $root.find('#we-browser-search').val(destination==='sky'?'':a.name);
       browserSub=destination==='sky'?'canvas':'actors';
       $root.find('#we-browser-tabs .we-subtab').each((_,el)=>jQuery(el).toggleClass('we-active',el.dataset.sub===browserSub));
@@ -7968,29 +8066,12 @@ function installHooks() {
         return;
       }
       if(!dryRun){pendingGenReport=null;bookTurn=null;offstageTurn=null;expectGenerating=true;expectEntry?.invalidate('generating');}
-      if (!dryRun) {
-        const opKind = type === 'swipe' ? 'swipe' : (type === 'regenerate' ? 'regenerate' : (type === 'quiet' ? 'tool' : 'story'));
-        const reattempt = type === 'swipe' || type === 'regenerate';
-        const isolated = type === 'quiet';
-        const floorHint = Array.isArray(ctx?.chat) ? ctx.chat.length : null;
-        const groupKey = reattempt && floorHint !== null ? `floor:${Math.max(0, floorHint - 1)}` : '';
-        const traceTicket = diagTraceSuite?.store?.beginOperation({
-          kind: opKind,
-          groupKey,
-          floorHint,
-          reattempt,
-          isolated,
-          config: diagTraceSuite?.host?.readSafeConfig?.(),
-        }) || null;
-        promptRun={type,matches:commands?.captureVisit(ctx) ?? (()=>false),owner:ctx?.chatMetadata,chatId:ctx?.chatId,epoch:simulationEpoch,traceTicket};
-        if (!isolated && traceTicket) {
-          latestStoryTrace = { matches: promptRun.matches, epoch: simulationEpoch, ticket: traceTicket };
-        }
-      }
+      if (!dryRun) beginPromptRun(type,ctx);
     });
     es.makeFirst?.(et.WORLDINFO_ENTRIES_LOADED||'worldinfo_entries_loaded',data=>{
       const run=promptRun,ctx=ctxInfo();
       if(!commands||run?.type!=='normal'||!run.matches(ctx)||run.epoch!==simulationEpoch)return;
+      run.opening=null;
       if(run.observed){run.observe=null;run.receiptBook=null;return}
       run.observed=true;
       const {bound,keyAtPrefix}=bookContext();
@@ -8004,6 +8085,7 @@ function installHooks() {
     es.on(et.WORLD_INFO_ACTIVATED||'world_info_activated', entries=>{
       const run=promptRun;
       if(!run || run.used || !commands || !run.matches(ctxInfo()) || run.epoch!==simulationEpoch)return;
+      run.opening=null;
       run.tables=commands.memory.captureTables(entries,bindAdvance);
       run.receiptBook=run.observe?.(entries);
       run.observe=null;

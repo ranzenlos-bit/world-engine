@@ -2731,6 +2731,9 @@
 .jr-shell .jr-pages button svg{width:15px;height:15px;flex:none}
 .jr-face{--face:#86ded7;display:inline-grid;place-items:center;border-radius:50%;position:relative;flex:none;width:29px;height:29px;background:radial-gradient(ellipse at 40% 12%,color-mix(in srgb,var(--face) 35%,#172033),#121b31);border:1px solid color-mix(in srgb,var(--face) 52%,#131d34);color:var(--face);font:600 14px/1 var(--jr-serif)}
 .jr-face.hue-1{--face:#f3cf9a}.jr-face.hue-2{--face:#dabff1}.jr-face.hue-3{--face:#e7aeb4}.jr-face.hue-4{--face:#a6c8fc}
+.jr-face>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:inherit;opacity:0;pointer-events:none}
+.jr-face.jr-illustrated>img{opacity:1}
+.jr-face.jr-illustrated>span{visibility:hidden}
 .jr-side{padding-left:clamp(14px,3cqi,32px);border-left:1px solid var(--jr-line)}
 .jr-side .jr-section{margin-bottom:10px}
 .jr-shell .jr-side .jr-name{display:flex;gap:15px;width:100%;padding:16px 0;border-bottom:1px solid var(--jr-line);color:var(--jr-ink)}
@@ -3577,3 +3580,350 @@
  .folio-shell .we-body .way-choice .way-pick small{font-size:12px}
  .folio-shell .we-body .way-begin .voy-lead h2{margin:7px 0;font-size:25px}
 }
+
+/* Reading desk and shared directory. Keep tab and form nodes owned by the host. */
+.folio-shell .we-nav > :is(.we-tab,.ww-star-slot,.voy-index,.voy-safety,.leaf-direction){order:initial!important}
+.folio-shell .we-nav .voy-index{font-size:12px;letter-spacing:.12em;color:#d3b67b;padding:12px 13px 5px}
+.folio-shell .we-nav .voy-guard,.folio-shell .we-nav .we-tab,.folio-shell .we-nav .ww-map{padding-block:7px;min-height:40px}
+.folio-shell .we-nav .leaf-direction .ww-icon{color:#e7c98d}
+.folio-shell .we-head :is(.leaf-turn,.leaf-catalog),.folio-shell .leaf-key button,.folio-shell .leaf-first-tools button,.folio-shell .way-context .leaf-related{
+ display:inline-flex;flex:none;align-items:center;justify-content:center;gap:7px;min-height:38px;margin:0;padding:0 10px;
+ background:transparent;border:0;border-radius:6px;box-shadow:none;white-space:nowrap;color:#f1d296;font:500 14px/1.45 var(--ww-body);cursor:pointer}
+.folio-shell .we-head .leaf-catalog{color:#c0d5da}
+.folio-shell .we-head .leaf-turn{padding:0 10px 0 0;color:#a1dccc}
+.folio-shell .we-head .leaf-back{display:flex;align-items:center;min-width:0}
+.folio-shell .we-head .leaf-back:not([hidden]):after{content:"";height:16px;width:1px;background:#e3c18940;margin-right:6px}
+.folio-shell .leaf-turn svg,.folio-shell .leaf-catalog svg{height:17px;width:17px}
+.folio-shell .leaf-turn:hover,.folio-shell .leaf-catalog:hover,.folio-shell .way-context .leaf-related:hover,.folio-shell .leaf-key button:hover{background:#efce8915;text-decoration:underline;text-underline-offset:4px}
+.folio-shell .we-head .leaf-back[hidden],.folio-shell.ww-compact .we-head .leaf-catalog,
+.folio-shell.ww-compact .we-head.leaf-away .we-head-brand,.folio-shell.ww-compact .we-head .leaf-back:after,.folio-shell .way-context .leaf-related[hidden]{display:none!important}
+.folio-shell.ww-tiny .we-head .leaf-turn{font-size:12px;gap:2px;padding-right:1px}
+.folio-shell .we-pane .way-context{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding-block:7px;min-width:0}
+.folio-shell .way-context .leaf-intro{flex:1 1 275px}
+.folio-shell .way-context .leaf-related,.folio-shell .leaf-first-tools button{padding:0;color:var(--jr-gold);font-size:14px}
+.folio-shell .leaf-related svg,.folio-shell .leaf-key button svg,.folio-shell .leaf-first-tools button svg{width:14px;height:14px}
+.folio-shell .leaf-first-tools{display:flex;flex-wrap:wrap;gap:4px 18px}
+.folio-shell :is(.leaf-filter,.leaf-story,.leaf-back,.leaf-key,.way-context,.jr-catalog,.leaf-first-tools) button:focus-visible{outline:2px solid #91d8c6;outline-offset:-3px}
+.folio-shell .we-body .jr-front.leaf-cover{grid-template-columns:minmax(0,1fr);background:#0e2431}
+.folio-shell .we-body .leaf-cover .we-hero-actions{
+ grid-column:1/-1;grid-template-columns:repeat(4,minmax(0,1fr));padding:0 var(--edge);isolation:isolate;
+ background:radial-gradient(ellipse at top,#31526085,transparent 82%),linear-gradient(0deg,#102735,#102433);
+ border-top:1px solid #d8b67573;border-bottom:1px solid #d8b6752c}
+.folio-shell .leaf-cover .we-hero-actions>:is(.leaf-echo,.way-clock){display:block;min-width:0}
+.folio-shell .we-body .leaf-cover .we-hero-actions :is(.menu_button,.leaf-bell,.way-clock-btn){
+ display:flex;align-items:center;justify-content:center;gap:clamp(8px,1.15cqi,17px);flex-direction:row;
+ cursor:pointer;min-width:0;min-height:87px;padding:8px 4px;width:100%;margin:0;background:none!important;
+ border-radius:0;box-shadow:none!important;border:0;text-align:left;white-space:normal;letter-spacing:0;color:var(--jr-ink)}
+.folio-shell .we-body .leaf-cover .we-hero-actions button:is(:hover,[aria-expanded="true"]){background:linear-gradient(#dfbf7515,#dfbf7509)!important;box-shadow:inset 0 -2px #d5b374!important}
+.folio-shell .we-body .leaf-cover .we-hero-actions :is(b,small){text-align:left;white-space:normal;letter-spacing:0}
+.folio-shell .we-body .leaf-cover .we-hero-actions b{color:#f7e8c9;font:600 clamp(16px,1.8cqi,19px)/1.55 var(--jr-serif)}
+.folio-shell .we-body .leaf-cover .we-hero-actions small{color:#b6cfd3;font:13px/1.6 var(--ww-body)}
+.folio-shell .leaf-symbol,.folio-shell .we-body .leaf-cover .we-hero-actions button svg.leaf-symbol{flex:none;display:block;width:clamp(39px,5.6cqi,58px);height:auto;aspect-ratio:1;margin:0}
+.folio-shell .we-body .leaf-cover .way-status{display:flex;grid-column:1/-1;align-items:center;justify-content:flex-start;flex-direction:row;gap:16px;padding:1px var(--edge);background:#0b1c28}
+.folio-shell .we-body .leaf-cover .way-status .we-hero-top{order:-1;position:static;display:flex;background:none;padding:0}
+.folio-shell .we-body .leaf-cover .way-status .we-hero-title{font:12px/1.5 var(--ww-body);color:#b2d7cb}
+.folio-shell .leaf-cover .leaf-key{margin-left:auto}
+.folio-shell .leaf-cover .leaf-key button{font-size:13px;padding:0;min-height:36px;color:#e9d09f}
+.folio-shell .jr-journal .folio-book{border-radius:5px;background:linear-gradient(105deg,#25403f,#17343b);border-color:#466158;border-left:2px solid #cca964;padding:12px 18px;gap:8px 15px}
+.folio-shell .jr-journal .folio-book .folio-bookmark{color:#eac381}
+.folio-shell .jr-journal .folio-book button{border-radius:6px}
+.folio-shell .we-body .jr-journal .jr-pages{padding-top:22px}
+@container(max-width:755px){
+ .folio-shell .we-body .leaf-cover .we-hero-actions{grid-template-columns:1fr 1fr;padding-inline:var(--edge)}
+ .folio-shell .we-body .leaf-cover .we-hero-actions>:nth-child(3){border-left:none!important}
+ .folio-shell .we-body .leaf-cover .we-hero-actions>:nth-child(n+3){border-top:1px solid #d8b67529}
+ .folio-shell .we-body .leaf-cover .we-hero-actions :is(.menu_button,.leaf-bell,.way-clock-btn){min-height:68px;justify-content:flex-start;padding:6px 3px;gap:10px}
+ .folio-shell .we-body .leaf-cover .we-hero-actions>:nth-child(even){padding-left:clamp(9px,3cqi,20px)}
+ .folio-shell .we-body .leaf-cover .we-hero-actions b{font-size:16px}
+ .folio-shell .we-body .leaf-cover .we-hero-actions button svg.leaf-symbol{width:clamp(35px,10cqi,47px)}
+ .folio-shell .we-body .leaf-cover .we-hero-actions small{font-size:12px}
+ .folio-shell .we-body .leaf-cover .way-status{gap:11px;flex-wrap:wrap}
+ .folio-shell .we-body .leaf-cover .way-status #we-ooc-quick{font-size:12px}
+}
+@container(max-width:470px){
+ .folio-shell .leaf-key button svg{display:none}
+ .folio-shell .we-body .leaf-cover .way-status{gap:8px}
+ .folio-shell .jr-journal .folio-book .folio-book-copy{grid-column:1/-1}
+ .folio-shell .jr-journal .folio-book .folio-book-copy small{font-size:12px}
+ .folio-shell .we-body .jr-journal .jr-pages{padding-top:16px}
+}
+@container(max-width:354px){
+ .folio-shell .we-body .leaf-cover .we-hero-actions button svg.leaf-symbol{width:29px}
+ .folio-shell .we-body .leaf-cover .we-hero-actions :is(.menu_button,.leaf-bell,.way-clock-btn){gap:5px}
+ .folio-shell .we-body .leaf-cover .we-hero-actions b{font-size:15px}
+ .folio-shell .we-body .leaf-cover .way-status{justify-content:space-between;gap:2px 6px;flex-wrap:wrap}
+ .folio-shell .we-body .leaf-cover .way-status :is(.we-hero-title,#we-ooc-quick){font-size:11px}
+}
+@container(max-width:289px){
+ .folio-shell .we-body .leaf-cover .we-hero-actions button svg.leaf-symbol{display:none}
+}
+@media(prefers-reduced-motion:no-preference){
+ .folio-shell .leaf-symbol{transition:transform .22s ease}
+ .folio-shell button:is(:hover,:focus-visible)>.leaf-symbol{transform:translateY(-2px) rotate(-5deg)}
+}
+
+.folio-shell .ww-sheet[data-view=all] .ww-dialog{width:min(94%,880px);max-height:min(96%,800px)}
+.folio-shell .ww-sheet[data-view=concepts] .ww-dialog{width:min(100%,600px);max-height:96%}
+.folio-shell.ww-compact .ww-sheet[data-view=all] .ww-dialog{width:100%;max-height:97%}
+.folio-shell .ww-sheet[data-view] .ww-dialog{background:#112737;border:1px solid #b39a674d}
+.folio-shell .ww-sheet .ww-dialog-header{padding:9px 16px 9px 20px;background:#0f202d}
+.folio-shell .ww-sheet .ww-dialog-header h3{font:600 20px/1.55 var(--jr-serif);color:#f7dfa8;letter-spacing:.1em}
+.folio-shell .ww-sheet .ww-dialog-content{container-type:inline-size;scroll-padding-top:74px}
+.folio-shell .ww-sheet .ww-finder{background:#112737;padding-block:9px}
+.folio-shell .ww-finder input.ww-query{min-height:44px;border-radius:9px;background:#0b1c29;border:1px solid #48606d;color:#f8f0db}
+.folio-shell .ww-finder input.ww-query::placeholder{color:#a2bcc4}
+.folio-shell .ww-dialog .leaf-filter{display:flex;gap:5px;padding:0 0 6px}
+.folio-shell .ww-dialog .leaf-filter button{border:0;border-radius:6px;padding:6px 12px;min-height:39px;flex:auto;background:transparent;color:#c9dadd;box-shadow:none;font:500 14px var(--ww-body);cursor:pointer}
+.folio-shell .ww-dialog .leaf-filter button:is([aria-pressed=true],:hover){background:#2d504f;color:#fff1cc}
+.folio-shell .ww-dialog .leaf-filter[hidden],.folio-shell .ww-dialog .leaf-group[hidden]{display:none!important}
+.folio-shell .ww-dialog .jr-settings-start .ww-result{padding:10px 13px;margin:4px 0;border-radius:7px;background:#193e41;border:1px solid #4e776b}
+.folio-shell .ww-dialog .jr-settings-start small{font:13px/1.5 var(--ww-body);color:#c9ddd9}
+.folio-shell .ww-dialog .ww-tabs.jr-catalog{display:grid;grid-template-columns:1fr 1fr;gap:5px 30px}
+.folio-shell .ww-dialog .ww-tabs.jr-catalog .leaf-group:only-child,.folio-shell .ww-dialog .ww-tabs.jr-catalog:has([hidden]) .leaf-group{grid-column:1/-1}
+.folio-shell .ww-dialog .leaf-group h4{display:flex;align-items:center;gap:9px;font:600 16px/1.5 var(--jr-serif);color:#f2d396;letter-spacing:.12em;margin:17px 0 2px}
+.folio-shell .ww-dialog .leaf-group h4:after{content:'';flex:1;background:linear-gradient(90deg,#e7c9805c,transparent);height:1px}
+.folio-shell .ww-dialog .leaf-group h4 .ww-icon{width:18px;height:18px}
+.folio-shell .ww-dialog .leaf-group>div{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px}
+.folio-shell .ww-dialog .ww-tabs.jr-catalog button.ww-dest{padding:10px 6px;gap:0;min-height:62px}
+.folio-shell .ww-dialog .ww-tabs.jr-catalog button.ww-dest b{display:block;font:500 15px/1.48 var(--ww-body)}
+.folio-shell .ww-dialog .ww-tabs.jr-catalog button.ww-dest small{display:block;color:#acc4cb;font:13px/1.5 var(--ww-body);margin-top:3px;letter-spacing:0}
+.folio-shell .ww-dialog .ww-results .ww-result{border-radius:0;padding:13px 9px;align-items:center;cursor:pointer}
+.folio-shell .ww-dialog .ww-result:is(:hover,:focus-visible),.folio-shell .ww-tabs.jr-catalog button.ww-dest:hover{background:#234353}
+.folio-shell .ww-dialog .ww-result b{color:#f4e8ce;font-size:15px}
+.folio-shell .ww-dialog .ww-result small{color:#bfd2d7;font:13px/1.55 var(--ww-body)}
+.folio-shell .ww-sheet[data-view=concepts] .ww-dialog-content{padding:0}
+.folio-shell .leaf-story>p{font:15px/1.65 var(--ww-body);margin:0;padding:16px 24px;color:#e3eeef}
+.folio-shell .leaf-story>p:last-child{color:#b9d1d4;font-size:13px}
+.folio-shell .leaf-story .leaf-example{display:flex;align-items:center;gap:17px;width:100%;border:none;border-radius:0;border-bottom:1px solid #b39e746e;box-shadow:none;background:#f7ecd0;color:#362b20;cursor:pointer;padding:15px 22px;text-align:left}
+.folio-shell .leaf-story .leaf-example:is(:hover,:focus-visible){background:#fff6df}
+.folio-shell .leaf-story .leaf-example .leaf-symbol{background:#173546;border-radius:50%;width:50px}
+.folio-shell .leaf-story .leaf-example b,.folio-shell .leaf-story .leaf-example small,.folio-shell .leaf-story .leaf-example em{display:block;color:#20615b;font:600 13px/1.6 var(--ww-body)}
+.folio-shell .leaf-story .leaf-example b{font:600 17px/1.55 var(--jr-serif);color:#28251d}
+.folio-shell .leaf-story .leaf-example small{font:14px/1.6 var(--ww-body);color:#5f513c}
+.folio-shell .leaf-story .leaf-example .ww-icon{flex:none;width:17px;margin-left:auto}
+@container(max-width:624px){
+ .folio-shell .ww-dialog .ww-tabs.jr-catalog{grid-template-columns:minmax(0,1fr);gap:0}
+ .folio-shell .ww-dialog .leaf-filter button{padding-inline:2px}
+ .folio-shell .ww-dialog .ww-tabs.jr-catalog button.ww-dest{padding:9px 3px}
+ .folio-shell .ww-dialog .ww-tabs.jr-catalog button.ww-dest small{font-size:12px}
+ .folio-shell .leaf-story .leaf-example{padding:12px 14px;gap:11px}
+ .folio-shell .leaf-story .leaf-example .leaf-symbol{width:38px}
+ .folio-shell .leaf-story .leaf-example .ww-icon{display:none}
+}
+@container(max-width:290px){
+ .folio-shell .ww-dialog .leaf-group>div{gap:0 4px}
+ .folio-shell .ww-dialog .ww-tabs.jr-catalog button.ww-dest .ww-icon{display:none}
+ .folio-shell .ww-dialog .ww-tabs.jr-catalog button.ww-dest b{font-size:14px}
+ .folio-shell .ww-dialog .leaf-filter button{font-size:12px}
+}
+
+.folio-shell .leaf-story>p:first-child{
+ background:radial-gradient(ellipse at right,#38555c,transparent 65%),linear-gradient(115deg,#132738,#1a3743);padding-block:16px}
+.folio-shell .leaf-story>p>b{display:block;letter-spacing:.15em;color:#ebcc8c;font:600 13px/1.8 var(--jr-serif);margin-bottom:2px}
+.folio-shell .leaf-story>p>b:before{content:'✦';margin-right:6px}
+.folio-shell .jr-journal .leaf-desk{min-width:0}
+@container(min-width:760px){
+ .folio-shell .jr-journal:not(.jr-reading) .leaf-desk{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(250px,1fr);grid-template-rows:max-content 1fr;gap:20px clamp(22px,4cqi,42px);align-items:start;padding:25px var(--edge) 45px}
+ .folio-shell .jr-journal:not(.jr-reading) .leaf-desk .jr-pages{display:contents}
+ .folio-shell .jr-journal:not(.jr-reading) .leaf-desk .jr-stream{grid-area:1/1/3/2;min-width:0}
+ .folio-shell .jr-journal:not(.jr-reading) .leaf-desk .jr-side{grid-area:2/2;min-width:0;align-self:start;border:0;padding:0}
+ .folio-shell .jr-journal:not(.jr-reading) .leaf-desk .folio-book{grid-area:1/2;display:grid;grid-template-columns:1.22fr 1fr;align-self:start;gap:10px 8px;padding:15px;margin:0;background:linear-gradient(110deg,#253d3c,#16313a);border-radius:4px 16px 4px 4px}
+ .folio-shell .leaf-desk .folio-book .folio-bookmark{display:none}
+ .folio-shell .leaf-desk .folio-book .folio-book-copy{grid-column:1/-1}
+ .folio-shell .leaf-desk .folio-book .folio-book-copy strong:before{content:"✧";padding-right:7px}
+ .folio-shell .leaf-desk .folio-book small{font-size:13px;margin-top:4px}
+ .folio-shell .leaf-desk .folio-book button{padding:5px 3px;font-size:14px}
+}
+@container(max-width:470px){
+ .folio-shell .we-body .leaf-cover .way-status .leaf-help{font-size:0;gap:0;min-width:54px}
+ .folio-shell .we-body .leaf-cover .way-status .leaf-help:before{display:inline;content:'看示例';font:13px var(--ww-body)}
+ .folio-shell .jr-journal:not(.way-begin) .leaf-desk .folio-book{display:flex;align-items:center;gap:6px;padding:5px 9px;justify-content:space-between;flex-wrap:wrap}
+ .folio-shell .jr-journal:not(.way-begin) .leaf-desk .folio-book-copy{width:auto;display:block;margin-right:auto}
+ .folio-shell .jr-journal:not(.way-begin) .leaf-desk .folio-book-copy small{display:none}
+ .folio-shell .jr-journal:not(.way-begin) .leaf-desk .folio-book-copy strong{font-size:15px;letter-spacing:0}
+ .folio-shell .jr-journal:not(.way-begin) .leaf-desk .folio-book button{font-size:13px;padding:5px 7px;min-height:37px}
+}
+@container(max-width:350px){
+ .folio-shell .jr-journal:not(.way-begin) .leaf-desk .folio-book button{font-size:12px;padding-inline:4px}
+ .folio-shell .we-body .leaf-cover .we-hero-actions small{letter-spacing:-.035em}
+}
+@container(max-width:319px){
+ .folio-shell .jr-journal:not(.way-begin) .leaf-desk .folio-book{display:grid;grid-template-columns:1.25fr 1fr}
+}
+
+/* Keep guidance next to the controls it describes. */
+.folio-shell .ink-desk,.folio-shell .ink-sheet,.folio-shell .ink-notes {min-width:0}
+.folio-shell .ink-desk {display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-items:start}
+.folio-shell :is(#we-expect-panel,#we-reflections-box) {--ink-green:#9cded3;--ink-sun:#f4d497;background:linear-gradient(155deg,#1a3542,#11232f 380px);border:1px solid #94795988;border-radius:15px;padding:clamp(12px,2vw,22px);color:#e4edf0}
+.folio-shell :is(.we-expect-panel-head,.we-ref-row) strong {display:inline-flex;align-items:center;gap:9px;color:#ffe9bc;font-weight:600;letter-spacing:.06em;font-size:19px;font-family:Georgia,"Songti SC","Source Han Serif SC",serif}
+.folio-shell :is(.we-expect-panel-head,.we-ref-row,.ink-cap) .leaf-symbol {width:38px;height:38px;flex:0 0 38px}
+.folio-shell #we-expect-panel .ink-start {background:none;border:0;padding:0;margin:10px 0 16px}
+.folio-shell .ink-start .way-choice {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;margin:0;border-bottom:1px solid #d3bc8b45}
+.folio-shell .ink-start .way-pick {display:block;height:auto;padding:12px;text-align:left;background:transparent;color:#c6d6da;border:0;border-radius:8px 8px 0 0}
+.folio-shell .ink-start .way-pick strong {display:block;font-size:16px;color:inherit}
+.folio-shell .ink-start .way-pick small {display:block;color:inherit;font-size:12px;margin-top:3px;white-space:normal}
+.folio-shell .ink-start .way-pick[aria-pressed=true] {background:linear-gradient(0deg,#d4a96123,transparent);box-shadow:inset 0 -2px #edc887;color:var(--ink-sun)}
+.folio-shell .ink-notes {padding:15px;border:1px solid #8caaae44;border-radius:9px;background:#08141d44;line-height:1.7}
+.folio-shell .ink-notes>strong {color:var(--ink-sun);font-size:15px}
+.folio-shell .ink-notes .we-expect-hint {font-size:13px;line-height:1.7;margin-block:7px}
+.folio-shell .ink-notes .way-example {margin:6px 0 12px;border-bottom:1px solid #73979740;padding-bottom:10px}
+.folio-shell #we-expect-panel .ink-sheet .we-expect-modes {margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.folio-shell #we-expect-panel .we-expect-modes button.menu_button {display:block;text-align:left;line-height:1.5;min-width:0;height:auto;width:100%;padding:9px;background:#0c202c;border:1px solid #58717f;color:#c7d8de;font-size:14px}
+.folio-shell #we-expect-panel .we-expect-modes button.menu_button[aria-pressed=true] {background:#1f4446;border-color:#74c5b9;color:#d3fff7}
+.folio-shell .we-expect-modes small {display:block;font-size:11.5px;font-weight:400;color:inherit;white-space:normal}
+.folio-shell #we-expect-panel .ink-tip,.folio-shell #we-reflections-box>p {font-size:13px;line-height:1.65;color:#bfd1d7;margin:9px 0}
+.folio-shell #we-expect-panel .ink-sheet :is(textarea,select,input) {font-size:16px;min-width:0}
+.folio-shell #we-expect-panel .ink-sheet #we-outline {margin-top:13px}
+.folio-shell #we-expect-panel .ink-sheet #we-outline[open] {margin:0;padding:0;border:none;background:transparent}
+.folio-shell #we-expect-panel .ink-sheet #we-outline[open] summary {padding:6px 0}
+.folio-shell .ink-sheet #we-expect-edit-root[hidden],.folio-shell #we-reflections-box .ink-reset[hidden] {display:none!important}
+.folio-shell .ink-sheet .ink-gate {background:#0b1c26a8;border:1px solid #54738173;border-radius:8px;padding:10px}
+.folio-shell .ink-gate p {font-size:13px;line-height:1.6;margin:0 0 5px;color:#c2d8db}
+.folio-shell .ink-gate>div {display:flex;flex-wrap:wrap;gap:4px 14px}
+.folio-shell .ink-gate button {display:flex;align-items:center;gap:5px;flex:1 1 109px;justify-content:space-between;white-space:normal;font-size:13px;min-height:40px;color:#e9eff2;border:0;padding:0;background:none}
+.folio-shell .ink-gate button svg,.folio-shell .ink-look button svg {width:14px;height:14px}
+.folio-shell .ink-gate .ink-on {color:#9fdfd2}
+.folio-shell .ink-gate .ink-off {color:#ffd399}
+.folio-shell .ink-gate button span,.folio-shell .ink-echo-note strong {display:none}
+.folio-shell:has(#we-enabled:checked) .ink-guard .ink-on,.folio-shell:has(#we-enabled:not(:checked)) .ink-guard .ink-off,
+.folio-shell:has(#we-scene-echo:checked) .ink-check-echo .ink-on,.folio-shell:has(#we-scene-echo:not(:checked)) .ink-check-echo .ink-off,
+.folio-shell:has(#we-enabled:not(:checked)) .ink-echo-note strong {display:block}
+.folio-shell #we-reflections-box .ink-look {display:flex;gap:4px 12px;flex-wrap:wrap;align-items:center;padding:10px 13px;margin:10px 0 5px 0;border-left:2px solid #e7be77;background:#483e2c55}
+.folio-shell #we-reflections-box .ink-look strong {color:#ffdfac;font-size:14px}
+.folio-shell #we-reflections-box .ink-look p {margin:2px 0 0;font-size:13px;color:#e2dfd5}
+.folio-shell #we-reflections-box .ink-look .way-text {margin:0 0 0 auto;min-height:36px;color:#a2ecdf}
+.folio-shell #we-reflections-box .we-ref-tabs {display:flex;gap:5px;flex-wrap:wrap;overflow:visible}
+.folio-shell #we-reflections-box .we-ref-tabs button {flex:1 1 78px;min-width:0;min-height:40px;width:auto;padding:6px 4px;font-size:13px}
+.folio-shell #we-reflections-box .we-ref-tabs button[aria-pressed=true] {background:#244844;color:#d2fff4;border:1px solid #7ac0b4}
+.folio-shell #we-reflections-box .ink-question {margin:14px 0 6px;color:#ffdfad;font-size:16px;font-family:Georgia,"Songti SC",serif}
+.folio-shell #we-reflections-box .ink-search {display:flex;flex-wrap:wrap;gap:5px}
+.folio-shell #we-reflections-box .ink-search input {min-width:0;width:100%;flex:1 1 190px;font-size:16px}
+.folio-shell #we-reflections-box .ink-reset {background:none;color:#a9ebe0;font-size:13px;padding:4px 9px;border:none;min-height:40px}
+.folio-shell #we-reflections-body article {background:#0e202b;border-left:2px solid #668f94;padding:12px 15px;margin:8px 0;overflow-wrap:anywhere}
+.folio-shell #we-reflections-body article header {display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline}
+.folio-shell #we-reflections-body article small {color:#99dcd0}
+.folio-shell #we-reflections-body article header b {color:#ffdda9}
+.folio-shell .ink-echo {margin:12px 0;border-radius:10px;border:1px solid #51877c;padding:12px;background:linear-gradient(120deg,#1c3d41,#122936)}
+.folio-shell .ink-cap {display:flex;gap:10px;align-items:center;margin-bottom:7px}
+.folio-shell .ink-cap strong {color:#ffe3ac;font-size:17px;font-family:Georgia,"Songti SC",serif}
+.folio-shell .ink-cap small {display:block;color:#cae0e0;font-size:13px;line-height:1.55}
+.folio-shell .ink-echo .we-setting-row {margin:0;min-width:0;padding:10px 0}
+.folio-shell .ink-echo-note,.folio-shell .ink-digest {font-size:13px;line-height:1.6;color:#bed4da}
+.folio-shell .ink-echo-note strong {color:#ffd59d;font-weight:500}
+.folio-shell .ink-digest strong {color:#f6dbac;display:block;font-size:15px}
+@container (min-width:800px){
+ .folio-shell .ink-desk {grid-template-columns:minmax(0,1.8fr) minmax(236px,1fr);gap:20px}
+ .folio-shell #we-reflections-body {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+ .folio-shell #we-reflections-body article {margin:0}
+}
+@container (max-width:530px){
+ .folio-shell #we-reflections-box .ink-search input {flex-basis:100%}
+ .folio-shell #we-reflections-box .ink-search button {flex:1}
+ .folio-shell .ink-start .way-pick {padding:10px 5px}
+ .folio-shell #we-expect-panel .we-expect-modes button.menu_button {padding:8px 5px}
+}
+
+.folio-shell .ink-sheet .ink-saved {display:block;color:#f1d7a5;letter-spacing:.04em;padding-top:13px;margin:16px 0 9px;border-top:1px solid #718c983f}
+.folio-shell .ink-sheet #we-expect-draft[hidden]+.we-expect-row,
+.folio-shell .ink-sheet #we-expect-smart-wrap:has(#we-expect-out-preview[hidden]) #we-expect-send:disabled,
+.folio-shell .ink-sheet .ink-saved:has(+#we-expect-items:empty) {display:none!important}
+@container (max-width:530px){
+ .folio-shell #we-reflections-box .we-ref-tabs button {flex:1 1 29%}
+ .folio-shell #we-reflections-box .we-ref-tabs button:nth-child(n+4) {flex-basis:43%}
+}
+
+
+/* Small chapter plates, navigation and local instructions. */
+.folio-shell .we-body .we-pane>.road-heading{
+  position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;
+  padding:15px 14px;min-height:98px;border:1px solid #ac955758;border-radius:12px;
+  background:radial-gradient(ellipse at 82% 120%,#89634880,transparent 55%),linear-gradient(115deg,#142c37,#1a444d 75%,#182c38)
+}
+.folio-shell .we-body [data-tab=sim]>.road-heading{background:radial-gradient(ellipse at 87% 115%,#88603f96,transparent 56%),linear-gradient(112deg,#172942,#223752 80%,#17273e)}
+.folio-shell .we-body .road-heading .ww-heading-icon{display:none}
+.folio-shell .we-body .road-heading>div:nth-child(2){max-width:64%}
+.folio-shell .we-body .we-pane .road-heading h3{font-size:clamp(21px,3cqi,27px);color:#ffe7bc;letter-spacing:.08em}
+.folio-shell .we-body .we-pane .road-heading p{color:#deebed;line-height:1.5;max-width:28em;margin:5px 0 0}
+.folio-shell .road-print{position:absolute;inset:0 0 0 auto;height:100%;width:min(44%,235px);pointer-events:none;z-index:-1;display:flex;align-items:center;justify-content:flex-end}
+.folio-shell .road-art{width:100%;height:auto;max-height:100%;display:block}
+.folio-shell .we-body .we-pane .jr-segments{
+  display:flex;flex-flow:row wrap;gap:3px!important;padding:3px;border:1px solid #83a6ac38;border-radius:10px;background:#09182485;margin:10px 0 0
+}
+.folio-shell .we-body .we-pane .jr-segments button{
+  flex:1 1 auto;display:block;min-width:0;min-height:40px;line-height:1.3;text-align:center;font-weight:500;white-space:normal;
+  padding:7px 6px;color:#c3d6de;font-size:14px;border:1px solid transparent;border-radius:7px;background:none
+}
+.folio-shell .we-body .we-pane .jr-segments button[aria-pressed=true]{background:#1e4045;color:#ffe4ae;border-color:#548380}
+.folio-shell .we-body .we-pane .jr-segments button:after{display:none}
+.folio-shell .road-guide{
+  display:flex;flex-wrap:wrap;align-items:center;gap:6px 20px;min-width:0;line-height:1.6;
+  margin:0 0 12px;padding:13px 0 10px;border-bottom:1px solid #a4c6cb33
+}
+.folio-shell .road-intro{flex:1 1 220px;min-width:0}
+.folio-shell .road-ask{display:block;font:600 16px/1.55 var(--jr-serif);color:#f9d899}
+.folio-shell .road-tip{font:13px/1.6 var(--ww-body);color:#c7d9df;margin:2px 0 0}
+.folio-shell .road-stops{display:flex;flex-wrap:wrap;gap:2px 15px;align-items:center}
+.folio-shell button.road-stop{
+  display:inline-flex;align-items:center;justify-content:flex-start;gap:4px;min-height:38px;
+  color:#a3dfd7;font:600 13px/1.4 var(--ww-body);background:none;border:0;padding:0;text-align:left;white-space:normal
+}
+.folio-shell .road-stop svg{width:14px;height:14px;flex:none}
+.folio-shell .road-major .road-stops{margin-top:4px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;flex-basis:100%}
+.folio-shell .road-major .road-stop{
+  min-width:0;gap:9px;padding:9px;min-height:62px;color:#f1e7d0;font-weight:600;
+  background:linear-gradient(115deg,#203b44,#142b38);border:1px solid #65929278;border-radius:9px;transition:border-color .15s,background-color .15s
+}
+.folio-shell .road-n{border-radius:50%;height:25px;width:25px;flex:none;display:grid;place-items:center;border:1px solid #d9bf7990;color:#ffda99;font:italic 600 16px/1 Georgia,serif}
+.folio-shell .road-stop small{display:block;margin-top:3px;font:400 12px/1.4 var(--ww-body);color:#b6d4d8}
+.folio-shell .road-stop:hover,.folio-shell .road-stop:focus-visible{border-color:#eaca8c;color:#ffdfa7}
+.folio-shell :is(.road-stop,.jr-segments button):focus-visible{outline:2px solid #ffe8b6;outline-offset:2px}
+.folio-shell .we-body .road-mark{font:13px/1.6 var(--ww-body);display:block;color:#c1d9dc;text-align:left;padding:10px 12px;margin:16px 0 8px;border-left:2px solid #7bc5b8;background:linear-gradient(90deg,#5eb9a017,transparent)}
+.folio-shell .road-mark strong{display:block;font-size:14px;color:#aee0d7;margin-bottom:2px}
+.folio-shell .we-body .road-cost{border-color:#e9ab63;background:linear-gradient(90deg,#bd844426,#bd844407);color:#f0debe}
+.folio-shell .road-cost strong{color:#ffd496}
+.folio-shell .we-body .jr-progress #we-cadence{background:#0e202e;border:1px solid #324e60;white-space:pre-line;line-height:1.75;padding:13px 14px;border-radius:10px;margin-bottom:12px}
+.folio-shell .we-body .jr-progress .jr-tier{width:100%;padding:11px;margin-block:10px}
+.folio-shell .jr-tier-text{min-width:0;overflow-wrap:anywhere}
+.folio-shell .we-body #we-wa-panel :is(#we-wa-prompt,#we-wa-detail):empty{display:none}
+.folio-shell .we-body #we-wa-panel .we-details-body{display:flex;flex-direction:column;gap:8px;min-width:0}
+.folio-shell .we-body #we-wa-panel .we-details-body>label{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.folio-shell .we-body #we-wa-panel .we-details-body>label select{flex:1 1 170px;min-width:0}
+.folio-shell .we-body #we-wa-panel .we-wa-frame{border:1px solid #b1915666;background:#172d38;padding:12px;border-radius:12px;min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+.folio-shell .we-body #we-wa-panel .we-wa-frame h4{display:none}
+.folio-shell .we-body #we-wa-panel .we-wa-frame .road-mark{margin:0}
+.folio-shell .we-body #we-wa-panel .we-details-body>.road-mark:first-child{margin-top:0}
+.folio-shell .we-body #we-wa-panel .we-details-body>.we-note:empty{display:none}
+.folio-shell .we-body .we-pane :is(#we-wa-item,#we-wa-edit,#we-wa-query,#we-wb-dict-status,#we-book,#we-fill-estimate,#we-api-summary,#we-graph-floor){min-width:0;max-width:100%;overflow-wrap:anywhere}
+.folio-shell .we-body .we-pane :is(#we-wb-dict-status,#we-fill-estimate,#we-cadence,#we-l-audit,#we-wa-detail){font:13px/1.75 var(--ww-body);white-space:pre-wrap}
+.folio-shell .we-body .we-pane .road-arrive:focus{outline:1px solid #99ccc0;outline-offset:-1px}
+.folio-shell .we-body .we-pane .road-arrive{scroll-margin-top:8px}
+@container (max-width:650px){
+ .folio-shell .road-major .road-stops{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .folio-shell .road-major .road-stop{gap:7px;min-height:55px;padding:7px 8px}
+ .folio-shell .road-guide{display:block}
+ .folio-shell .road-stops{margin-top:5px}
+ .folio-shell .we-body .we-pane .jr-segments button{font-size:13px;padding:7px 3px}
+ .folio-shell .road-major .road-stop small{font-size:11.5px}
+ .folio-shell .we-body .we-pane :is(#we-sim-depth,#we-wa-edit,#we-wa-query,#we-bf-floors,#we-prov-model,#we-browser-search){font-size:16px}
+}
+@container (max-width:358px){
+ .folio-shell .we-body .we-pane .jr-segments button{font-size:12px;padding-inline:2px}
+ .folio-shell .road-n{width:22px;height:22px}
+ .folio-shell .road-major .road-stop{padding:6px;gap:5px}
+ .folio-shell .we-body .we-pane>.road-heading{min-height:86px;padding:10px}
+}
+
+.folio-shell .we-body .road-heading .road-frame{display:inline-flex;gap:7px;align-items:center;justify-content:center;background:#f3d193;color:#26202a;border:1px solid #ffdda7;border-radius:8px;font-size:14px;font-weight:600;line-height:1.4;padding:8px 12px;min-height:40px;margin-top:10px;white-space:normal;max-width:100%}
+.folio-shell .road-frame svg{width:16px;height:16px;flex:none}
+.folio-shell .road-frame:focus-visible{outline:2px solid #a6efe0;outline-offset:3px}
+.folio-shell .we-body .we-pane[data-tab=sim]>.road-heading{padding-block:12px}
+.folio-shell .we-body .we-pane[data-tab=sim]>.road-heading p{max-width:17em}
+.folio-shell .we-body .we-pane[data-tab=book] .we-card:has(#we-wa-panel:not([open])){padding-top:0}
+.folio-shell .we-body #we-wa-panel:not([open])>summary{padding:12px;border-radius:10px;border:1px solid #8bbcaf4d;background:#1a3843;font-size:14px}
+.folio-shell .we-body .we-pane[data-tab=book] .folio-source:not([hidden]){margin-block:0 5px}
+.folio-shell .we-body .we-pane .road-guide+.we-card:not(.jr-off){margin-top:0}
+@container(min-width:720px){
+ .folio-shell .we-body .road-heading .road-frame{position:absolute;left:46%;top:50%;transform:translateY(-50%);margin:0}
+ .folio-shell .we-body .we-pane[data-tab=sim]>.road-heading p{max-width:18em}
+}
+

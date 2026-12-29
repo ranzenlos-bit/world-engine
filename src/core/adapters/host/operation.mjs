@@ -1,7 +1,7 @@
 import { chatKey, withOrigin } from './backfill-origin.mjs';
 import { graphText, supported, profileInputs } from './backfill.mjs';
 export { graphText, profileInputs, chatKey };
-export { captureVisit } from './visit.mjs';
+export { captureVisit, capturePromptOpening } from './visit.mjs';
 export function dictionaryWriter(book,head,run) {
   const scope=chatKey({characterId:'dictionary',chatId:book});
   return withOrigin('fill.'+scope,head,run);
