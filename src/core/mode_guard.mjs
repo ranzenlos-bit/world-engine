@@ -20,7 +20,7 @@ export const NOISE_BLACKLIST_TAGS = Object.freeze([
   'recorder_thinking', 'gm_chain', 'analysis', 'Analysis', 'Chain_of_Thought',
   'erii_whisper', 'erii_theater', 'meow_FM', 'bts', 'ooc', 'OOC',
   'UpdateVariable', 'JSONPatch', 'tableEdit', 'options', 'branches',
-  'disclaimer', 'Disclaimer', 'ep_delta', 'ta_graph_delta', 'graph_op',
+  'disclaimer', 'Disclaimer', 'ta_plan', 'ep_delta', 'ta_graph_delta', 'graph_op',
   'recall', 'StatusBlock', 'Status_block',
   // v0.10.0 新增：创世回廊 / 命定黄昏等主流大卡噪音与数据块
   'draft', 'update', 'update_analysis', 'json_patch',

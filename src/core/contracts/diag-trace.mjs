@@ -77,6 +77,7 @@ export const TRACE_REASONS = Object.freeze([
   'cast_empty',
   'cast_unmatched',
   'cast_protected',
+  'no_people', 'no_tasks', 'no_contact', 'wait_clue', 'wait_clock', 'check_clock', 'wait_due', 'wait_delivery', 'resolved', 'already_done', 'owned_rule', 'unknown_world', 'parallel_event',
   'stale_source',
   'duplicate_source',
   'script_single_stage',

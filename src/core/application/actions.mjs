@@ -1,5 +1,5 @@
 export {createContactIndex} from '../domain/contact-index.mjs';
-export {hasAgreement} from '../domain/selection.mjs';
+export {hasAgreement,directErrand} from '../domain/selection.mjs';
 import {checkEffects,screenExtras as screenEffectExtras} from '../domain/effects.mjs';
 import {checkServiceClaims,serviceNote} from '../domain/limited-service.mjs';
 import {checkDailyChanges,dailyNote,screenDailyExtras} from '../domain/daily-changes.mjs';

@@ -20,9 +20,13 @@ import {
   formatOperationSummaryLines,
 } from '../domain/diag-view.mjs';
 
-const ACTION_SET = new Set(EXPORT_ACTIONS);
+const DETAILS = ['copy_detail','export_detail'];
+const ACTION_SET = new Set([...EXPORT_ACTIONS,...DETAILS]);
+const included = ['仅所选操作及其各次尝试','可能含人名、剧情、原文及剧透，请逐行核对','不会自动发送'];
 
 const ACTION_META = Object.freeze({
+  copy_detail: {title:'审核本次详情 · 含剧情',confirmLabel:'确认复制这份详情',categories:included},
+  export_detail: {title:'审核本次详情 · 含剧情',confirmLabel:'确认下载这份详情',categories:included},
   copy: {
     title: '安全预览 · 复制诊断摘要',
     confirmLabel: '确认复制安全摘要',
@@ -46,7 +50,9 @@ const COPY_FAIL_MESSAGES = Object.freeze({
   failed: '未能写入剪贴板，以下为同一份安全内容，可长按或全选手动复制。',
 });
 
-export function createDiagExportApp({ host, ui, viewUi = null }) {
+// A detailed share is a new, explicit action. Never look up another operation
+// if this one expired. Neither safe exports nor getSafeTrace read this stream.
+export function createDiagExportApp({ host, ui, viewUi = null, readDetails = () => null }) {
   let gen = 0;
   let pending = null;
   let selectedInternalId = null;
@@ -90,8 +96,14 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
 
   function refreshOperations() {
     if (!viewUi) return null;
-    const { safeTrace, selectIds } = readScoped();
-    const options = listOperationOptions(safeTrace, selectIds);
+    const { safeTrace, selectIds, state } = readScoped();
+    const options = listOperationOptions(safeTrace, selectIds).map(option=>{
+      const last=readDetails(option.value)?.at(-1);
+      const receipt=last?.rows.find(r=>r.kind==='graph' && r.floor!=null);
+      if(!receipt)return option;
+      const selected=receipt.swipe!=null?' · 稿 '+(receipt.swipe+1):'';
+      return {...option,label:option.label+' · #'+receipt.floor+selected};
+    });
     const pick = selectOperationById(safeTrace, selectIds, selectedInternalId);
     const selectionEvicted = pick.status === 'evicted';
     const vm = !selectionEvicted && pick.op ? buildOperationViewModel(pick.op) : null;
@@ -102,6 +114,8 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
     } : null;
     viewUi.render?.({
       options,
+      gap: state || (safeTrace ? 'fresh' : 'unavailable'),
+      detailAvailable: !!vm && !!pick.selectId && !!readDetails(pick.selectId)?.some(a=>a.rows.length),
       selectedOpNum: selectionEvicted ? null : (pick.selectId ?? null),
       viewModel: vm,
       selectionEvicted,
@@ -115,8 +129,9 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
     return refreshOperations();
   }
 
-  function openPreview(action) {
+  function openPreview(action, explicitId) {
     if (!ACTION_SET.has(action)) return null;
+    const detailed=DETAILS.includes(action);
     gen++;
     const token = host.captureScope(gen);
     let raw = null;
@@ -132,7 +147,20 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
       : (raw?.safeTrace ? { safeTrace: raw.safeTrace, selectIds: null } : readScoped());
     const safeTrace = scoped?.safeTrace || null;
     const selectIds = scoped?.selectIds || null;
-    const pick = selectOperationById(safeTrace, selectIds, selectedInternalId);
+    const pick = selectOperationById(safeTrace, selectIds, detailed ? explicitId : selectedInternalId);
+    let selected=null;
+    if(detailed){
+      const attempts=explicitId && explicitId===pick.selectId && pick.op && readDetails(explicitId);
+      if(!attempts?.some?.(a=>a.rows.length)||!host.isSameScope(token)){
+        pending=null;
+        ui?.clearPreview?.('原记录已失效或未捕获详情，请刷新后重新选择。');
+        return null;
+      }
+      selected={operation:pick.op.operation,kind:pick.op.kind,historical:pick.isHistorical,
+        attempts:attempts.map(a=>({attempt:a.attempt,omitted:a.dropped,
+          status:pick.op.attempts[a.attempt-1]?.status,
+          steps:a.rows,requests:pick.op.attempts[a.attempt-1]?.requests}))};
+    }
     const traceHealth = safeTrace ? {
       truncated: Boolean(safeTrace.truncated),
       evictedCount: safeTrace.evictedCount ?? 0,
@@ -141,7 +169,11 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
     } : null;
     const snapshot = projectDiagnosticSnapshot(raw);
     const stampNum = Number.isSafeInteger(host.nowMs?.()) ? host.nowMs() : Date.now();
-    const { previewText, payloadText, filename, operationView } = buildPayload(action, snapshot, stampNum, pick, traceHealth);
+    const body=selected && JSON.stringify({pluginVersion:snapshot.pluginVersion,installForm:snapshot.installForm,
+      notice:'仅含已观察到的步骤。未记录不代表没有发生，请求参数不证明模型已收到。',selectedOperation:selected},null,2);
+    const { previewText, payloadText, filename, operationView } = detailed ?
+      {previewText:body,payloadText:body,filename:'world-engine-detail-'+stampNum+'.json',operationView:null} :
+      buildPayload(action, snapshot, stampNum, pick, traceHealth);
     const meta = ACTION_META[action];
     const view = Object.freeze({
       token,
@@ -149,7 +181,7 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
       title: meta.title,
       confirmLabel: meta.confirmLabel,
       categories: meta.categories,
-      truncated: Boolean(snapshot.health.truncated || safeTrace?.truncated || collectFailed),
+      truncated: Boolean(snapshot.health.truncated || safeTrace?.truncated || collectFailed || selected?.attempts.some(a=>a.omitted)),
       projectionErrors: snapshot.health.projectionErrors + (collectFailed ? 1 : 0),
       previewText,
       payloadText,
@@ -183,7 +215,7 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
     const actionGen = ++gen;
     ui?.setConfirmDisabled?.(true);
 
-    if (snap.action === 'copy') {
+    if (snap.action === 'copy' || snap.action === 'copy_detail') {
       let res;
       try {
         res = await host.copyText(snap.payloadText);
@@ -194,11 +226,11 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
         return { ok: false, code: 'stale' };
       }
       if (res?.ok) {
-        ui?.clearPreview?.('已复制安全诊断摘要（不含角色名、剧情、模型名或密钥）。');
+        ui?.clearPreview?.(snap.action==='copy_detail'?'已复制审核过的详情。请只分享给信任的人。':'已复制安全诊断摘要（不含角色名、剧情、模型名或密钥）。');
         return { ok: true, code: 'copied' };
       }
       const code = res?.code === 'no_clipboard' || res?.code === 'denied' ? res.code : 'failed';
-      ui?.showFallback?.(snap.payloadText, COPY_FAIL_MESSAGES[code]);
+      ui?.showFallback?.(snap.payloadText, snap.action==='copy_detail'?'无法自动复制。以下为刚才审核的详情，含剧情。':COPY_FAIL_MESSAGES[code]);
       return { ok: false, code };
     }
 
@@ -212,10 +244,10 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
       return { ok: false, code: 'stale' };
     }
     if (dlRes?.ok) {
-      ui?.clearPreview?.('已发起安全文件下载（请查看浏览器下载列表；不含任何私密内容）。');
+      ui?.clearPreview?.(snap.action==='export_detail'?'已发起详情下载，文件可能包含剧情。':'已发起安全文件下载（请查看浏览器下载列表；不含任何私密内容）。');
       return { ok: true, code: 'initiated' };
     }
-    ui?.showFallback?.(snap.payloadText, '当前环境不支持直接下载，以下为同一份安全内容，可手动复制保存。');
+    ui?.showFallback?.(snap.payloadText, snap.action==='export_detail'?'无法直接下载。以下为审核过的详情，含剧情。':'当前环境不支持直接下载，以下为同一份安全内容，可手动复制保存。');
     return { ok: false, code: 'unavailable' };
   }
 
@@ -234,7 +266,7 @@ export function createDiagExportApp({ host, ui, viewUi = null }) {
     selectedInternalId = null;
     const hadPending = Boolean(pending);
     pending = null;
-    viewUi?.clear?.();
+    viewUi?.clear?.(reason==='clear'?'cleared':reason==='chat-changed'?'switch':'fresh');
     if (reason === 'clear') {
       ui?.clearPreview?.(hadPending ? '已清空日志与旧预览。' : '已清空日志。');
     } else if (hadPending) {

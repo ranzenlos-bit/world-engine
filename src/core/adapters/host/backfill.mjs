@@ -66,7 +66,10 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
   function forecast(options) {
     return plan(context()?.chat || [], read()?.state, inputs(options));
   }
-  function capture(options, reset) {
+  function capture(options, reset, repairFloor=null) {
+    const repair=repairFloor!==null;
+    if(repair&&(reset||options.mode!=='floors'||!Number.isSafeInteger(repairFloor)||repairFloor<1||
+       String(repairFloor)!==options.floors))return {error:'unavailable'};
     const ctx = context(), store = read(), scope = chatKey(ctx);
     if (!store || !scope || !ctx.chat?.length) return { error:'no-chat' };
     if (previewing()) return { error:'preview' };
@@ -90,16 +93,23 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
     // Revalidate selected swipes as well as the host row snapshot. No fact or
     // draft of a different swipe can authorize this request.
     const selections=new Map();
+    let review;
+    if(repair)history.repairFloor=repairFloor;
+    const inspect=(row,i,note)=>selectedPage?.(store,ctx.chat,i,row,note,repair&&i===repairFloor);
     if(exact)history.checkFloor=(row,i,note)=>{
-      const page=selectedPage?.(store,ctx.chat,i,row,note);
+      const page=inspect(row,i,note);
       if(!page)return false;
-      selections.set(i,{key:page.key,archiveKey:page.archiveKey});
+      if(repair){
+        if(!page.repairKey||!page.conflictReason||i!==repairFloor)return false;
+        review={reason:page.conflictReason,swipe:row.swipe_id??0};
+      }
+      selections.set(i,{key:page.key,archiveKey:page.archiveKey,repairKey:page.repairKey});
       return true;
     };
     const stillSelected=()=>{
       for(const [i,expected] of selections){
-        const page=selectedPage(store,ctx.chat,i,ctx.chat[i]);
-        if(!page||page.key!==expected.key||page.archiveKey!==expected.archiveKey)return false;
+        const page=inspect(ctx.chat[i],i);
+        if(!page||page.key!==expected.key||page.archiveKey!==expected.archiveKey||page.repairKey!==expected.repairKey)return false;
       }
       return true;
     };
@@ -125,12 +135,19 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
       if(exact){
         const i=next.backfillMeta?.sources?.at(-1)?.anchor;
         if(!selections.has(i))return false;
-        const page=selectedPage(store,ctx.chat,i,ctx.chat[i]),proof=selections.get(i);
-        if(!page||page.key!==proof.key||page.archiveKey!==proof.archiveKey)return false;
+        const page=inspect(ctx.chat[i],i),proof=selections.get(i);
+        if(!page||page.key!==proof.key||page.archiveKey!==proof.archiveKey||page.repairKey!==proof.repairKey)return false;
         // Preserve holds, time markers and revision history. A backfill
         // receipt is expressly not a live ep_delta confirmation.
         const old=store.storyEditions?.[i];
-        const accepted=old&&typeof old==='object'?{...old,archiveKey:proof.archiveKey}:page;
+        let accepted=old&&typeof old==='object'?{...old,archiveKey:proof.archiveKey}:page;
+        if(repair){
+          // Receipt for the archive only. The conflicting inline block stays held.
+          const {conflictReason, ...held}=page;
+          accepted={...(typeof old==='object'?old:{}),...held,ignore:true};
+          delete accepted.confirmed;
+          delete accepted.archiveKey;
+        }
         fields={storyEditions:{...store.storyEditions,[i]:accepted}};
       }
       if (!save(store, next, nextHead, fields)) return false;
@@ -141,7 +158,7 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
       content = text;
       return rev;
     };
-    return { store, state, hasState:!!expected, valid, publish, plan:planned,
+    return { store, state, hasState:!!expected, valid, publish, plan:planned, review,
       withWriter:fn => withOrigin(scope, initialHead, fn) };
   }
   return { read, capture, forecast, provider };

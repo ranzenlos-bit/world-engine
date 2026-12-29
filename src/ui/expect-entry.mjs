@@ -2,6 +2,43 @@
 // Strict layering: ZERO imports from core, host, network, or storage layers.
 
 const NOTICE_ID = 'we-expect-notice';
+// Keep the non-modal card inside the visible part of the host, including
+// when the keyboard pans a page whose layout viewport is much wider.
+function followViewport(layer) {
+  const win = layer.ownerDocument?.defaultView;
+  if (!win?.addEventListener || !layer.style) return;
+  const view = win.visualViewport;
+  let frame = null, left = 0, top = 0;
+  function fit() {
+    frame = null;
+    if (!layer.isConnected) return stop();
+    const width = view?.width || win.innerWidth;
+    const height = view?.height || win.innerHeight;
+    if (!(width > 0 && height > 0)) return;
+    // A transformed host may offset even a fixed element.
+    const box = layer.getBoundingClientRect();
+    left += (view?.offsetLeft || 0) - box.left;
+    top += (view?.offsetTop || 0) - box.top;
+    Object.assign(layer.style, { left:left+'px', top:top+'px', width:width+'px', height:height+'px' });
+  }
+  function schedule() {
+    if (frame == null) frame = win.requestAnimationFrame(fit);
+  }
+  function stop() {
+    win.removeEventListener('resize', schedule);
+    win.removeEventListener('scroll', schedule);
+    view?.removeEventListener?.('resize', schedule);
+    view?.removeEventListener?.('scroll', schedule);
+    if (frame != null) win.cancelAnimationFrame(frame);
+  }
+  fit();
+  win.addEventListener('resize', schedule);
+  win.addEventListener('scroll', schedule);
+  view?.addEventListener?.('resize', schedule);
+  view?.addEventListener?.('scroll', schedule);
+  return stop;
+}
+
 const BASE_HINT = '告诉后台推进你想做什么、偏爱什么、想避开什么。它会在本档已有的线索里挑选更合意的内容。可完全留空，继续按原设置玩。';
 
 const REASON_HINT = {
@@ -17,20 +54,19 @@ const REASON_HINT = {
 
 export function createExpectUi() {
   let currentNode = null;
+  let releaseNotice = null;
   let currentTheme = 'classical-ink';
   let panelRefs = null;
   const boundButtons = new WeakSet();
 
   function hideNotice() {
-    const prev = currentNode;
     currentNode = null;
-    if (prev) {
-      try { prev.remove(); } catch { /* ignore */ }
-    }
+    releaseNotice?.();
+    releaseNotice = null;
     if (typeof document !== 'undefined') {
       try {
         const stray = document.getElementById(NOTICE_ID);
-        if (stray) stray.remove();
+        if (stray) (stray.closest?.('.we-expect-viewport') || stray).remove();
       } catch { /* ignore */ }
     }
   }
@@ -44,6 +80,8 @@ export function createExpectUi() {
       if (document.visibilityState === 'hidden') return false;
     } catch { return false; }
 
+    const layer = document.createElement('div');
+    layer.className = 'we-expect-viewport';
     const el = document.createElement('div');
     el.id = NOTICE_ID;
     el.className = 'we-expect-notice we-root';
@@ -52,13 +90,13 @@ export function createExpectUi() {
     el.setAttribute('data-we-theme', theme || currentTheme);
     el.innerHTML = [
       '<div class="we-expect-notice-head">',
-      '  <strong class="we-expect-notice-title">世界期望</strong>',
-      '  <button type="button" class="we-expect-notice-x" data-expect-action="close" aria-label="关闭提醒">✕</button>',
+      '  <strong class="we-expect-notice-title"><svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><circle cx="16" cy="16" r="11.5" fill="none" stroke="currentColor" opacity=".6"/><path d="M16 0l3 13 11 3-11 3-3 13-3-13-11-3 11-3z" fill="currentColor"/><circle cx="16" cy="16" r="2.5" fill="var(--we-bg)"/></svg>世界期望</strong>',
+      '  <button type="button" class="we-expect-notice-x" data-expect-action="close" aria-label="关闭提醒">×</button>',
       '</div>',
       '<p class="we-expect-notice-body">想让世界多留意哪些线索？比如想开店、少打仗。可以稍后再填，不填也能玩。</p>',
       '<div class="we-expect-notice-actions">',
-      '  <button type="button" class="menu_button menu_button_small we-btn-primary" data-expect-action="open">查看世界期望</button>',
-      '  <button type="button" class="menu_button menu_button_small" data-expect-action="dismiss">先这样玩</button>',
+      '  <button type="button" class="we-btn-primary" data-expect-action="open">查看世界期望</button>',
+      '  <button type="button" data-expect-action="dismiss">先这样玩</button>',
       '</div>',
     ].join('');
 
@@ -76,16 +114,23 @@ export function createExpectUi() {
     el.addEventListener('click', onClick);
 
     try {
-      document.body.appendChild(el);
+      layer.appendChild(el);
+      document.body.appendChild(layer);
     } catch {
       return false;
     }
 
     if (!el.isConnected) {
-      try { el.remove(); } catch { /* ignore */ }
+      try { layer.remove(); } catch { /* ignore */ }
       return false;
     }
     currentNode = el;
+    let stop;
+    try { stop = followViewport(layer); } catch { /* CSS-only host */ }
+    releaseNotice = () => {
+      try { stop?.(); } catch { /* detached window */ }
+      try { layer.remove(); } catch { /* detached host */ }
+    };
     if (theme) currentTheme = theme;
     // Intentionally NEVER calls .focus(): must not steal focus from user input.
     return true;

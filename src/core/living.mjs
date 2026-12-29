@@ -396,29 +396,52 @@ export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,
    if(text.includes(actor.name)&&/命令|委托|安排|指使|追查|派遣|资助|下令/.test(text))return text;
   }
  };
+
+ const recentCues=[];
+ const offset=chat.length-visible.length;
+ for(let i=Math.max(0,visible.length-16);i<visible.length;i++){
+   const at=offset+i;
+   if(at>floor||!visible[i]?.mes)continue;
+   const row=state.clock?.timeline?.rows?.[at];
+   const zone=typeof row==='number'?'当前世界':row?.world;
+   if(zone?zone!==env.world:env.locked)continue;
+   for(const text of visible[i].mes.split(/(?<=[。！？!?])|\n/u)){
+     const clean=text.trim();
+     if(clean)recentCues.push({floor:at,text:clean});
+   }
+ }
+ const ambiguous=new Set();
+ for(const a of state.actors)for(const alias of a.aliases||[])if(alias!==a.name&&seenNames.has(alias))ambiguous.add(alias);
+ const screening=[];
  const decisions=[],selected=[];
  for(const x of pool){
   const a=x.actor;
   const liveGoal=effectiveActorGoal(a,state,{floor,world:env.world,knowledge});
+  let task=tasks.get(a.id);
+  const checked=Math.max(sinceFloor??-1,task?.last??-1,task?.checkedAt??-1,task?.rest?.floor??-1,a.lastSimFloor??-1);
+  const errand=!task?.next&&!task?.deadlineFactId&&!task?.needsFactId&&!task?.resolvedByFactId
+    &&!duplicate.has(a.name)&&!ambiguous.has(a.name)&&actions?.directErrand?.(a.name,user,recentCues,checked);
   const agreement=!liveGoal&&actions?.hasAgreement?.(a.name,cues);
-  const goal=liveGoal||(agreement?'履行近期约定':'')||hooks.get(a.id);
-  const known=contacts?contacts.has(a):hasContact(state,a,visible,user);
+  const goal=liveGoal||(agreement||errand?'履行近期约定':'')||hooks.get(a.id);
+  const known=!!errand||(contacts?contacts.has(a):hasContact(state,a,visible,user));
   const trigger=lookup?.triggers.get(a.id);
   const permit=allow.has(a.name);
-  // Being named in a private order does not grant knowledge of it.
-  let task=tasks.get(a.id);
+  // Only the addressee of the matching, actually delivered prerequisite can
+  // resume an existing task. Neither a public mention nor an unsent message counts.
+  const receipt=trigger&&task?.next&&task.needsFactId===trigger.source&&knowledge.get(a.id,trigger.source);
+  const delivered=!!(receipt?.original&&receipt.grant?.deliveryId&&receipt.grant.knownAtFloor===trigger.at);
   const other=env.locked&&otherWorld.has(a.id)&&!task;
-  const needsIndirect=!known&&!permit&&p.warm;
+  const needsIndirect=!known&&!permit&&!delivered&&p.warm;
   const clue=needsIndirect?orderFor(a):'';
   const indirect=!!clue;
   let reason='';
   if(p.parallel==='native')reason='原卡优先';
   else if(env.paused?.includes(a.name))reason='旧档与当前资料有冲突，等待核对';
   else if(a.world&&a.world!==env.world||duplicate.has(a.name))reason='人物身份或所在世界待确认';
-  else if(actions?.ownership(task?.next||goal,env))reason='已有规则负责当前行动';
+  else if(actions?.ownership(task?.next||goal,env)||errand&&actions?.ownership(errand.text,env))reason='已有规则负责当前行动';
   else if(p.parallel!=='off'&&parallel.includes(a.name)&&!actions?.separate(a,task,recent,knowledge,env,parallel))reason='同期平行事件';
   else if(other&&!permit)reason='其他世界角色';
-  else if(!(known||permit||indirect||task?.next&&task.last>=0))reason='只有设定或提及';
+  else if(!(known||permit||indirect||delivered||task?.next&&task.last>=0))reason='只有设定或提及';
   else if(!trigger&&!goal&&!permit&&!indirect&&!task?.next&&!task?.deadlineFactId)reason='无待办或行动条件';
   else if((task?.after||task?.deadlineFactId)&&(!Number.isFinite(clock?.hours)||clock?.clockIssue))reason='时间依据待核对';
   else if(task?.after&&task.after>(clock?.hours||0))reason='剧情时间未到';
@@ -426,12 +449,18 @@ export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,
    if(!task){task={id:a.id,world:env.world,floor,miss:0};l.tasks.push(task);tasks.set(a.id,task)}
    task.goal=cut(goal||(needsIndirect?clue:orderFor(a))||task.next||(trigger?'评估当前情况':'核对当前待办'));
    const deadlineOnly=!!task.deadlineFactId&&!goal&&!task.next&&!permit&&!indirect;
-   selected.push({...x,task,indirect,deadlineOnly,score:x.score+Math.min(task.miss,5)*3,reasons:[...x.reasons,indirect?'限间接影响':permit?'指定':'熟人',task.goal]});
+   selected.push({...x,task,indirect,deadlineOnly,errandFloor:errand?.floor,score:x.score+Math.min(task.miss,5)*3,reasons:[...x.reasons,indirect?'限间接影响':permit?'指定':delivered?'消息已送达':errand?'直接约定':'熟人',task.goal]});
   }
+   if(rank)screening.push({who:a.name,reason,source:errand?'正文约定':delivered?'消息已送达':trigger?.reason||
+     (liveGoal?'当前目标':agreement?'近期约定':task?.next?'待办行动':permit?'指定人物':''),
+     evidenceFloor:errand?.floor??trigger?.at,excerpt:errand?.text});
   decisions.push(a.name+' · '+(reason||trigger?.reason||task.goal)+(task?.miss>=3?'（积压）':''));
  }
  l.audit={floor,world:env.world,locked:env.locked,decisions:decisions.slice(0,30),blocked:[]};
-  if(rank)return rank({state,pool:selected,world:env.world,floor,knowledge,lookup});
+  if(rank){
+   const plan=rank({state,pool:selected,world:env.world,floor,knowledge,lookup});
+   return plan && !Array.isArray(plan) ? {...plan,screening} : plan;
+ }
  return selected.sort((a,b)=>b.score-a.score).slice(0,12);
 }
 export function protectedNames(state,p,user){

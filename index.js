@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.8';
+const PLUGIN_VERSION = 'v0.12.9';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -469,12 +469,21 @@ async function ensureDiagExport(rootEl) {
         getEpoch: () => simulationEpoch,
         now: () => Date.now(),
       });
-      const app = appMod.createDiagExportApp({ host, ui, viewUi });
+      const readDetails=id=>diagTraceSuite?.store?.readDetails?.(id);
+      const app = appMod.createDiagExportApp({ host, ui, viewUi, readDetails });
       const handlers = {
         onConfirm: token => { void app.confirm(token); },
         onCancel: () => { app.cancel(); },
       };
       const viewHandlers = {
+        readDetails,
+        onShare:(action,id)=>{
+          if(!currentBoot()||!['copy_detail','export_detail'].includes(action))return;
+          try {
+            const view=app.openPreview(action,id);
+            if(view)rootEl?.querySelector('#we-diag-preview-box')?.scrollIntoView?.({block:'nearest'});
+          } catch {app.cancel()}
+        },
         onSelect: opNum => { app.selectOperation(opNum); },
         onRefresh: () => { app.refreshOperations(); },
       };
@@ -499,13 +508,48 @@ async function ensureDiagExport(rootEl) {
 }
 let diagTraceSuite = null;
 let diagTracePromise = null;
-let latestStoryTrace = null;
-function activeStoryTicket() {
-  const ctx=ctxInfo();
-  if (promptRun?.traceTicket && promptRun.matches(ctx)) return promptRun.traceTicket;
-  if (latestStoryTrace?.matches(ctx) && latestStoryTrace.epoch === simulationEpoch) {
-    return latestStoryTrace.ticket;
-  }
+let recentReceiptTrace=null;
+let diagnosticTimer;
+function noteDiagnostic(ticket,row){
+  try {return !!ticket&&diagTraceSuite?.store?.note(ticket,row)}catch{return false}
+}
+function noteRule(run,stage,reason){
+  noteDiagnostic(run?.traceTicket,{kind:'prompt',stage,reason});
+}
+function measuredRule(which){
+  return ({system:'完整规则在系统或开发者消息中',assistant:'完整规则仅在助手消息中',missing:'已检查，未见完整规则'})[which]||'未核实';
+}
+// A visible panel can lag behind a generation. Never replace open details or
+// move the reader's selection while they are examining a particular attempt.
+function queueDiagnosticRefresh(){
+  if(diagnosticTimer||!diagExportSuite||uiPanel?.shell?.dataset?.page!=='log')return;
+  diagnosticTimer=setTimeout(()=>{
+    diagnosticTimer=null;
+    try{
+      if(currentBoot() && uiPanel?.isOpen() && uiPanel.shell.dataset.page==='log' &&
+         !uiPanel.shell.querySelector('#we-diag-context[open],#we-diag-op-details[open]'))diagExportSuite?.app?.refreshOperations();
+    }catch{}
+  },200);
+}
+// The host may emit ENDED before RECEIVED. This handle links diagnostics
+// only. It never authorizes a write, a request, or adoption of an old graph.
+function rememberTraceReceipt(run){
+  recentReceiptTrace=null;
+  if(!run?.traceTicket||run.received||run.stopping||run.type==='quiet')return;
+  const ctx=ctxInfo(),row=ctx?.chat?.at(-1);
+  if(!row||!storySpeaker(row)||!run.matches(ctx)||run.epoch!==simulationEpoch)return;
+  recentReceiptTrace={matches:run.matches,epoch:run.epoch,floor:ctx.chat.length-1,
+    row,key:commands.pages.read(row).key,ticket:run.traceTicket};
+}
+function traceReceipt(run,ctx,idx,m,studioFinal){
+  try{
+    const ended=recentReceiptTrace;
+    if(ended?.floor===idx)recentReceiptTrace=null;
+    if(studioFinal || idx!==ctx.chat.length-1)return null;
+    if(run)return run.type!=='quiet'&&run.matches(ctx)&&run.epoch===simulationEpoch ? run.traceTicket : null;
+    if(ended?.floor===idx&&ended.row===m&&ended.epoch===simulationEpoch&&ended.matches(ctx)&&
+       ended.key===commands.pages.read(m).key)return ended.ticket;
+  }catch{}
   return null;
 }
 async function ensureDiagTrace() {
@@ -523,7 +567,11 @@ async function ensureDiagTrace() {
         getEpoch: () => simulationEpoch,
         readSettings: () => settings(),
       });
-      const store = appMod.createDiagTraceStore({ host });
+      const store = appMod.createDiagTraceStore({ host,
+        redact:text=>core?.redact?.(text)??'[未取得安全文本]',
+        onChange:queueDiagnosticRefresh,
+        reloaded:globalThis.performance?.getEntriesByType?.('navigation')?.[0]?.type==='reload',
+      });
       const collector = collectMod.createDiagCollector({ traceStore: store });
       diagTraceSuite = { store, host, collector };
       return diagTraceSuite;
@@ -597,7 +645,7 @@ async function loadBackfillPanel() {
       revision:store => (revisions.get(store) || 0) - (appearance.get(store) || 0),
       writable:canWriteBackfill,
       save:(store, next, head, fields) => saveChatState(next, undefined, { store, head, fields }),
-      selectedPage:(store,chat,i,row,reason)=>{
+      selectedPage:(store,chat,i,row,reason,repair=false)=>{
         const skip=key=>{reason?.(key);return null};
         if(!store||!commands||!row||chat?.[i]!==row||!storySpeaker(row)||row.extra?.is_hidden||
            row.extra?.isSmallSys||row.extra?.world_engine_non_story||row.extra?.tool_invocations?.length||row.role==='tool'||
@@ -607,7 +655,18 @@ async function loadBackfillPanel() {
         const v=commands.pages.inspect(store,chat,i);
         if(v.blocked||v.stopped||v.transaction||v.pendingMvu)return skip('pending');
         if(v.page.muted)return skip('muted');
-        if(v.page.embeddedGraph||v.page.ignore)return skip('held');
+        if(v.page.repairKey)return skip('confirmed');
+        const planned=openPlanGraph(msgText(row));
+        if(planned&&(v.page.confirmed||v.last?.confirmed))return skip('confirmed');
+        if(repair){
+          if(!planned&&!v.page.embeddedGraph&&!v.page.ignore)return skip('changed');
+          if(v.last?.confirmed||v.page.confirmed||v.last?.archiveKey||v.last?.repairKey)return skip('confirmed');
+          if(v.changed||!v.last||v.last.blocked||v.last.muted||v.page.holds?.length||
+             v.last.holds?.length||!Number.isSafeInteger(row.swipe_id??0)||(row.swipe_id??0)<0||
+             commands.pages.unsettled(store,chat)||c.parallelFloor(row))return skip('pending');
+          return {...v.page,repairKey:commands.pages.repairIdentity(row,v.page),conflictReason:planned?'外层计划标签未闭合。请确认下面的译文是当前正文，原建图块不会采用。':heldDetail(v.page)};
+        }
+        if(planned||v.page.embeddedGraph||v.page.ignore)return skip('held');
         if(v.page.confirmed||v.last?.confirmed)return skip('confirmed');
         if(v.last?.emptyOwner&&v.last.emptyOwner!==v.page.emptyOwner)return skip('changed');
         if(v.changed){
@@ -1044,7 +1103,7 @@ function buildProvider(coreMod, advance=false, automatic=false, slotId=null, tas
   const p=c.createProvider({
     config, automatic, meter, signal,
     logger: c.logger?.forScope?.() || c.logger || null,
-    profileSender: async (id, prompt, maxTokens, signal) => {
+    profileSender: async (id, prompt, maxTokens, signal, purpose) => {
       if(main){
         const route=analysisMain(ctxInfo());
         if(!route||!valid()||signal?.aborted)throw Error('主 API 已变动');
@@ -1057,8 +1116,18 @@ function buildProvider(coreMod, advance=false, automatic=false, slotId=null, tas
       // Preserve the configured preset for ordinary calls. For book analysis
       // send just the preview and read the original completion receipt.
       const isolated=main===false;
-      const options=isolated?{signal,stream:false,extractData:false,includePreset:false,includeInstruct:false}:signal?{signal}:undefined;
+      // ST 1.19's extracted chat response omits finish_reason and usage.
+      // Keep the profile preset, and let ST extract the same text locally.
+      // Text completion has its own stopping-string cleanup. Leave it intact.
+      const receipt=purpose==='history-backfill' && !isolated && typeof ctx.extractMessageFromData==='function' &&
+        commands.profileInputs(ctx,config)?.[1]==='openai';
+      const options=isolated?{signal,stream:false,extractData:false,includePreset:false,includeInstruct:false}:
+        receipt?{signal,stream:false,extractData:false}:signal?{signal}:undefined;
       const data=await svc.sendRequest(id,prompt,maxTokens,options,...(isolated?[{custom_prompt_post_processing:''}]:[]));
+      if(receipt&&data&&typeof data==='object'&&typeof data.content!=='string'){
+        const content=ctx.extractMessageFromData(data,'openai');
+        return {...data,content};
+      }
       if(!isolated||typeof data==='string')return data;
       const text=c.extractEndpointContent(data).text;
       return {...data,content:text||data?.results?.[0]?.text||data?.text};
@@ -1086,6 +1155,16 @@ function buildProvider(coreMod, advance=false, automatic=false, slotId=null, tas
       return result;
     };
   }
+  // Keep this provider's ticket; a deferred callback must never use the
+  // ticket of whatever happens to be on screen when the reply arrives.
+  try {
+    Object.defineProperty(p,'diagnose',{enumerable:false,value:row=>{
+      try {
+        if(traceTicket)noteDiagnostic(traceTicket,row);
+        else manualObserver?.diagnose?.(row);
+      }catch{}
+    }});
+  }catch{}
   return p;
 }
 
@@ -1438,7 +1517,7 @@ function readMemoryTimes(state,id,floor,views,line=null){
     // before allowing a read. This path cannot publish a clock observation.
     const archived=new Map();
     at.archive=(i,source)=>{
-      if(!Number.isSafeInteger(i)||i<0||i>through||mutedFloors.has(i)||!chat[i]||chat[i]!==raw[i])return null;
+      if(!Number.isSafeInteger(i)||i<0||i>through||!chat[i]||chat[i]!==raw[i])return null;
       if(archived.has(i))return archived.get(i);
       const m=chat[i],prev=raw[i-1];
       if(m.is_system||m.role==='system'||serviceRow(m)||!commands.compat.selected(m)||
@@ -1452,7 +1531,11 @@ function readMemoryTimes(state,id,floor,views,line=null){
          prev?.is_user&&c.isNonStoryUserInput(msgText(prev),prev.extra))return null;
       const v=commands.pages.inspect(store,raw,i);
       const saved=store.storyEditions?.[i];
-      if(v.blocked||v.stopped||v.transaction||v.pendingMvu||v.page.ignore||v.page.muted||v.page.embeddedGraph||
+      // Repaired text is attributable to this floor. A disputed delta is
+      // still not a clock anchor, including on a later reload.
+      if(source==='floor'&&v.page.repairKey&&!v.changed&&!v.blocked&&!v.stopped&&!v.transaction&&!v.pendingMvu&&!v.page.muted)
+        return undated;
+      if(mutedFloors.has(i)||v.blocked||v.stopped||v.transaction||v.pendingMvu||v.page.ignore||v.page.muted||v.page.embeddedGraph||
          v.last?.archiveKey&&v.last.archiveKey!==commands.pages.archiveKey(m,v.page)||
          !saved&&m.swipes?.length>1||v.changed&&!commands.pages.sameArchiveBody(m,v))return null;
       const row=v.changed?null:at(i);
@@ -1568,6 +1651,23 @@ function selectedHistory(chat,forBackfill=false){
 }
 
 /** 自动与手动共用的推进入口。只选择能完整执行的任务。 */
+// Read only an eligible selected draft for foreground contact and task hints.
+// An earlier held or replaced reply must not resurrect an old promise.
+function selectionHistory(chat,store,floor){
+  const raw=ctxInfo()?.chat;
+  let clean=chat;
+  for(let i=Math.max(0,chat.length-30);i<chat.length;i++){
+    const m=chat[i];
+    if(!m||m.is_user||m.is_system)continue;
+    const view=store?.storyEditions?.[i]&&raw?.[i]&&commands.pages.inspect(store,raw,i);
+    if(i<=floor&&!openPlanGraph(msgText(m))&&commands.compat.selected(m)&&!commands.compat.temporary(m)&&
+       !(view&&(view.changed||view.blocked||view.stopped||view.transaction||view.pendingMvu||view.page?.ignore||view.page?.muted)))continue;
+    if(clean===chat)clean=chat.slice();
+    clean[i]={is_system:true,role:'system',mes:''};
+  }
+  return clean;
+}
+
 async function executeWorldAdvance({ c, provider, track, state, chat, correct, omitDigest, floor, remaining, curPlaceName = '', onProgress = null }) {
   const s = settings();
   chat=selectedHistory(chat);
@@ -1603,7 +1703,7 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   const capacity=individual?Math.max(2,Math.min(6,Math.trunc(s.simDeepActors)||3)):Infinity;
   const starts=scheduledActions(c,state,env,floor,chat,track);
   const rank=options=>commands.planning.rankTasks({...options,capacity,starts});
-  const selection=c.choose(state,prefs,pool,chat,currentUserName(),env,floor,rank,commands.actions,since,selectionText);
+  const selection=c.choose(state,prefs,pool,selectionHistory(chat,chatStore(),floor),currentUserName(),env,floor,rank,commands.actions,since,selectionText);
   // Keep the branch-local index out of prompts and saves. Only count entries.
   l.audit.seedCount=selection.seeds?.length||0;
   const {candidates:group,held,isolated}=selection.batch;
@@ -1630,6 +1730,7 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   }
   if(constrained)for(const row of selection.ready)if(!candidates.includes(row))
     deferred.push({who:row.actor.name,reason:'当前额度不足以完成原任务'});
+  const screening=commands.planning.screenResult(selection,candidates,deferred,provider.diagnose,floor);
   const mw=c.ensureMacroWorld(state);
   const eligible=mw.events.some(e=>e.status==='active'&&(e.world?e.world===env.world:!env.locked));
   const crisis=!env.locked&&state.facts.slice(-8).some(x=>!x.isSecret&&!x.isFalse&&!x.retracted&&!x.pendingHistory&&!(x.floor>floor)&&
@@ -1654,9 +1755,9 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
     });
   }
   if(!candidates.length&&!wantsMacro){
-    const skipped=constrained?'剩余额度不足以完成整项任务，未发送':deferred[0]?.reason||
-      (eligible?'世界事件尚未到检查周期':'无符合接触条件且有行动需求的角色');
-    return {ok:true,skipped,callsUsed:0,candidates:[]};
+    const skipped=constrained?'剩余额度不足以完成整项任务，未发送':
+      screening.reason+(eligible?' · 世界事件尚未到检查周期':'');
+    return {ok:true,skipped,callsUsed:0,candidates:[],screening};
   }
   const common = {
     isolated:ctx.isolated,
@@ -1922,6 +2023,7 @@ function composeOperations(c,[service,host,app,advance,imports,fillApp,account,r
   return { travel:rewind.createTravel(c,withdrawal.withdraw,publishChanges), captureVisit:host.captureVisit, capturePromptOpening:host.capturePromptOpening, chronology,outlineTime,bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
 }
 
+const skippedSelection=new WeakMap();
 // Only non-business diagnostics can be published outside a successful commit.
 async function advanceNow(kind,floor,store,cycle,reason=kind,originTicket=null){
   const s=settings(), c=core, automatic=kind==='automatic';
@@ -1945,7 +2047,7 @@ async function advanceNow(kind,floor,store,cycle,reason=kind,originTicket=null){
   let ownsTempOp = false;
   try {
     if (diagTraceSuite?.store) {
-      traceTk = kind === 'automatic' ? (originTicket || activeStoryTicket()) : null;
+      traceTk = kind === 'automatic' ? originTicket : null;
       if (!traceTk) {
         traceTk = diagTraceSuite.store.beginOperation({
           kind: kind === 'manual' ? 'manual_advance' : (kind === 'macro' ? 'manual_action' : 'story'),
@@ -1981,6 +2083,7 @@ async function advanceNow(kind,floor,store,cycle,reason=kind,originTicket=null){
       s.simLastSkip=null;
     }else if(status==='skipped'){
       s.simLastSkip={at:stamp(),floor,kind,reason:result.reason,callsUsed:audit.calls,diagnosis:audit.diagnosis};
+      skippedSelection.set(store,{entry:s.simLastSkip,lines:result.screening?.lines||[]});
       s.simLastResult=null;
       publishChanges([...(automatic?[[store,'lastCycle',audit]]:[]),[store,'lastSimReport',null]]);
     }else{
@@ -2000,6 +2103,8 @@ async function advanceNow(kind,floor,store,cycle,reason=kind,originTicket=null){
   try {
     const col = diagTraceSuite?.collector;
     if (col && traceTk) {
+      noteDiagnostic(traceTk,{kind:'advance',floor,stage:automatic?'自动推进':'手动处理',
+        reason:result.reason||(status==='accepted'?(info?.partial?'部分完成':'已处理'):'未记录原因'),calls:audit?.calls});
       col.recordAdvanceAndBudget(traceTk, {
         status: info?.partial ? 'partial' : status,
         reason: result.reason,
@@ -2284,6 +2389,8 @@ function bindRuleCheck(run, list, body, report, origin, proof) {
     issued:!!proof, prepared:proof?.prepared, outgoing:user.content};
   if(proof&&!report.memoryStop&&settings().autoGraph&&!currentBridgeContext(core).policy.yieldDeltaRule)
     preserveRulePosition(list,run.ruleWatch);
+  noteRule(run,'规则来源',origin==='native'?'扩展插入':origin==='script'?'助手脚本处理':'未观察到原生插入');
+  if(report.rulePosition==='outside')noteRule(run,'规则位置',report.ruleFormat==='recorder_after_format'?'已移到合并区外，使用附加区末尾格式':'已移到合并区外');
   report.ruleOrigin = origin;
   report.rulePrompt = report.ruleCheck;
   display(()=>paintReport());
@@ -2351,7 +2458,9 @@ function observeRuleDelivery(list, stage, type, data) {
     const envelope=positioned&&list.some(m=>m?.role==='user'&&typeof m.content==='string'&&
       m.content.includes('<Participant_input>')&&m.content.includes('</Participant_input>')&&
       watch.outgoing?.trim?.()&&m.content.includes(watch.outgoing.trim()));
-    if(list!==watch.list && !list.includes(watch.user)&&!envelope)return;
+    if(list!==watch.list && !list.includes(watch.user)&&!envelope){
+      noteRule(run,stage==='settings'?'请求参数':'酒馆组装','当前列表无法与原用户消息对应，未核实');return;
+    }
     if(stage==='assembled' && watch.report.ruleAssembled)return;
     const s=settings(), report=watch.report;
     if(s.lastReport!==report || !s.autoGraph || matchesOffstage(watch.input) ||
@@ -2362,15 +2471,20 @@ function observeRuleDelivery(list, stage, type, data) {
     let check=graphRuleCheck(list,watch.body);
     if(stage==='assembled'){
       watch.assembled=list.filter(m=>m&&typeof m==='object').map(m=>[m,m.role,m.content,m.name]);
+      noteRule(run,'酒馆组装',measuredRule(check.ruleCheck));
       report.ruleAssembled=check.ruleCheck;
     }
     if(stage==='settings'){
+      noteRule(run,'请求参数 · 补回前',measuredRule(check.ruleCheck));
       report.ruleSettings=check.ruleCheck;
       delete run.ruleWatch;
       if(check.ruleCheck==='missing' && watch.issued && !run.ruleRestored) {
         report.ruleRecovery=restoreRule(ctx,data,run,watch);
         if(report.ruleRecovery==='restored')check=graphRuleCheck(list,watch.body);
-      }
+        noteRule(run,'补回结果',({restored:'已在同一请求补回一次',partial:'可能仍有规则片段，未补回',
+          budget:'余量不足或无法核实，未补回',unverified:'补回条件未确认'})[report.ruleRecovery]||'未补回');
+      } else if(check.ruleCheck==='missing')noteRule(run,'补回结果','缺少可核实的同轮插入依据或已尝试补回');
+      noteRule(run,'最终参数检查',measuredRule(check.ruleCheck));
     }
     Object.assign(report,check);
     if(stage==='settings')run.graphCheck={user:watch.input,slot:watch.slot,text:watch.text,length:watch.length,
@@ -2459,9 +2573,9 @@ function beginPromptRun(type,ctx,opening=true) {
     config: diagTraceSuite?.host?.readSafeConfig?.(),
   }) || null;
   promptRun={type,matches:commands?.captureVisit(ctx) ?? (()=>false),owner:ctx?.chatMetadata,chatId:ctx?.chatId,epoch:simulationEpoch,traceTicket};
-  if (!isolated && traceTicket) {
-    latestStoryTrace = { matches: promptRun.matches, epoch: simulationEpoch, ticket: traceTicket };
-  }
+  recentReceiptTrace=null;
+  noteDiagnostic(traceTicket,{kind:'session',stage:opening?'生成开始':'同档重新核对',
+    reason:opening?'已记录当前访问，后续单独核验身份':'外层已变更，消息和存档依据一致。仅继续本次正文，旧凭据不沿用。'});
   if(opening && type==='normal' && commands && !previewFixture)
     promptRun.opening=commands.capturePromptOpening(ctx,promptRun.owner,CHAT_KEY,revisions);
 }
@@ -2629,6 +2743,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
       return;
     }
 
+    noteDiagnostic(run?.traceTicket,{kind:'session',stage:'原生拦截',reason:'已通过本次访问检查'});
     s.lastReport = baseReport;
     pendingGenReport = { ...baseReport, blocks: [] };
 
@@ -2740,6 +2855,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
       const prior=owner&&nativeInsertions.get(owner);
       const prepared=lastUserTextFromList(chat);
       const body = injectDeltaRule(chat);
+      noteRule(run,'初始规则',body?(chat.length===size?'已存在完整规则':'已加入一份规则'):'未能生成规则');
       if (body) {
         issued.push({name:c.DELTA_RULE_ID, body, rule:true,
           proof:chat.length===size+1 && type==='normal' && run?.type==='normal' ? {prepared}:
@@ -2751,6 +2867,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
         s.lastReport.ruleCheck='inserted';
       }
     }
+    if(!s.autoGraph||policy.yieldDeltaRule)noteRule(run,'初始规则',s.autoGraph?'协作让渡，未插入':'自动建图关闭，未插入');
     if (owner){
       const input=ctxInfo().chat?.at(-1);
       nativeInsertions.set(owner,{epoch,issued,run,state:curState,input,text:msgText(input),slot:input?.swipe_id,
@@ -2759,7 +2876,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
 
     paintReport();
   } catch (e) {
-    s.lastReport.skipped = '拦截器异常：' + (e?.message || String(e));
+    if(s.lastReport)s.lastReport.skipped = '拦截器异常：' + (core?.redact?.(e?.message)||'未完成');
     paintReport();
   }
 }
@@ -3247,6 +3364,7 @@ async function runScriptModePromptStage(messages,eventData,previous) {
   // 0. 辅助工具请求（quiet / 数据库纪要总结 / 填表）100% 透明放行
   const frame = c.catgod.layout(messages);
   const generation = run?.owner === owner && run?.epoch === epoch ? run : null;
+  noteDiagnostic(generation?.traceTicket,{kind:'session',stage:'助手脚本',reason:'已通过本次访问检查'});
   const auxCheck = c.isAuxiliaryToolRequest?.({ type: eventData?.type || generation?.type, eventData, messages });
   if (auxCheck?.isAux || c.catgod.isAuxiliary(messages,frame)) {
     c.logger?.debug('interceptor', '脚本版辅助/静默请求已透明放行', { reason: auxCheck.reason });
@@ -3356,6 +3474,7 @@ async function runScriptModePromptStage(messages,eventData,previous) {
   offerOutline(c,s,messages,frame,run,eventData);
 
   Object.assign(report, graphRuleCheck(messages, rule));
+  noteRule(generation,'脚本提示词',rule?measuredRule(report.ruleCheck):s.autoGraph?'协作让渡，未插入':'自动建图关闭，未插入');
   s.lastReport = report;
   try { bindRuleCheck(generation, messages, rule, report, 'script',
     !frame && report.ruleCheck==='system' ? {} : null); } catch { /* diagnostics only */ }
@@ -3379,7 +3498,9 @@ async function onChatCompletionPromptReady(eventData) {
   // An expired callback must not consume another turn's one-shot switch,
   // delivery receipt, native insertion, or response diagnostics.
   if(previous.key&&!repeatCatgod(previous,messages,ctxInfo(),promptRun,simulationEpoch))return;
-  if(skipUnboundPrompt(eventData,messages))return;
+  if(skipUnboundPrompt(eventData,messages)){
+    noteRule(promptRun,'入口未接入','未确认本轮普通正文，保留原操作');return;
+  }
   claimOpening(SCRIPT_MODE && (!eventData?.type || eventData.type==='normal') && !eventData?.quiet && !eventData?.isQuiet);
   if(previous.rows.some(r=>r.item.rule) && promptRun)delete promptRun.graphCheck;
   const s = settings();
@@ -3394,7 +3515,7 @@ async function onChatCompletionPromptReady(eventData) {
     const scriptRun=promptRun;
     if(scriptRun)delete scriptRun.feedback;
     try { await runScriptModePromptStage(messages,eventData,previous);finalFeedback(messages,scriptRun); } catch (e) {
-      if (s.lastReport) s.lastReport.skipped = '脚本版拦截异常：' + (e?.message || String(e));
+      if (s.lastReport) s.lastReport.skipped = '脚本版拦截异常：' + (core?.redact?.(e?.message)||'未完成');
       paintReport();
     }
     return;
@@ -3407,6 +3528,7 @@ async function onChatCompletionPromptReady(eventData) {
     const c = await loadCore();
     if (run!==promptRun || (run && !run.matches(ctxInfo())) || epoch !== simulationEpoch || owner !== ctxInfo()?.chatMetadata) return;
     const frame = c.catgod.layout(messages);
+    noteDiagnostic(run?.traceTicket,{kind:'session',stage:'提示词就绪',reason:'已通过本次访问检查'});
     const aux = c.isAuxiliaryToolRequest?.({ type: eventData?.type || run?.type, eventData, messages })?.isAux ||
       c.catgod.isAuxiliary(messages,frame);
     const chatMode = !aux && frame && catgodChat(c, frame);
@@ -3472,6 +3594,7 @@ async function onChatCompletionPromptReady(eventData) {
     const expected = rule || (repeat ? prior.body : watchOnly ? c.buildDeltaRule() : null);
     if(repeat)observe={repeat:prior};
     const check = graphRuleCheck(messages, expected);
+    noteRule(run,'提示词就绪',measuredRule(check.ruleCheck));
     if (watchOnly && ctxInfo()?.chat?.at(-1)?.is_user && messages.some(m=>m?.role==='user' && !m.injected)) {
       s.lastReport = {at:stamp(),type:'prompt-ready',blocks:[],changed:false,applied:false,candidateCount:0,...check};
     }
@@ -3557,7 +3680,7 @@ async function onChatCompletionPromptReady(eventData) {
     };
     paintReport();
   } catch (e) {
-    if (s.lastReport) s.lastReport.skipped = '阶段二拦截异常：' + (e?.message || String(e));
+    if (s.lastReport) s.lastReport.skipped = '阶段二拦截异常：' + (core?.redact?.(e?.message)||'未完成');
     paintReport();
   } finally {
     if (observe && run===promptRun) {
@@ -3617,7 +3740,7 @@ function keepEndedReply(run) {
   // still require the entire prefix, variables, scope and book key to match.
   const {matches,owner,chatId,epoch}=run;
   endedReply={idx,row,answer:msgText(row),slot:row.swipe_id,input,text:msgText(input),inputSlot:input.swipe_id,
-    matches,owner,chatId,epoch,offstage,graphCheck,receipt,
+    matches,owner,chatId,epoch,offstage,graphCheck,receipt,traceTicket:run.traceTicket,
     ...(book?{receiptBook:run.receiptBook,prefix:run.prefix,variables:run.variables,before:run.before,bookKey:run.bookKey}:{})};
 }
 function takeEndedReply(ctx,idx,m,kind) {
@@ -3658,6 +3781,7 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
     return;
   }
   const run=promptRun || (!studioFinal && takeEndedReply(ctx,idx,m,kind));
+  let currentTrace=traceReceipt(run,ctx,idx,m,studioFinal);
   if(promptRun && !studioFinal && idx===chat.length-1)promptRun.received=m;
   const wasOffstage=idx===chat.length-1 && (run?.offstage || matchesOffstage(chat[idx-1]));
   if(!studioFinal&&!wasOffstage&&run?.receiptBook&&run.owner===ctx.chatMetadata&&run.chatId===ctx.chatId&&
@@ -3695,6 +3819,7 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   // Lazy initialization must exclude the just-arrived reply from the old history.
   const q=c.syncCadence(store,!store.cadence && idx===chat.length-1 ? idx : chat.length,s.simEveryTurns,s.cadenceEpoch);
   const text=c.receiptText(msgText(m));
+  const planned=!text&&openPlanGraph(msgText(m));
   const prev=chat[idx-1];
   // Historical receipts can be replayed while an imported chat opens.
   // Edits and explicit replacement events have their own rollback handling.
@@ -3706,6 +3831,8 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   const pages=commands.pages,rec=pages.local(store),view=pages.inspect(store,chat,idx);
   if(view.transaction||!storySpeaker(m)||
      view.stopped||view.pendingMvu||view.blocked){
+    noteDiagnostic(currentTrace,{kind:'graph',stage:'选稿待定',floor:idx,swipe:m.swipe_id,
+      reason:view.stopped?'改写已停止':view.pendingMvu?'等待变量完成':'选稿或写入尚未完成，未采用'});
     if(!view.transaction&&view.rev)await onRevision(idx,'notice');
     return;
   }
@@ -3726,8 +3853,19 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   const skip=s.simEnabled ? ignored : '自动推进已关闭';
   const valid=!skip;
   const first=idx>q.through;
+  if(!currentTrace && first && (!kind||kind==='normal') && idx===chat.length-1 && !studioFinal){
+    try{
+      const ds=diagTraceSuite;
+      currentTrace=ds?.store.beginOperation({kind:'story',floorHint:idx,isolated:true,config:ds.host.readSafeConfig()});
+      noteDiagnostic(currentTrace,{kind:'session',stage:'只观察到收楼',reason:'未能关联同轮入口，先前的规则状态未知'});
+      ds?.store.finishStoryPhase(currentTrace,{outcome:'partial'});
+    }catch{}
+  }
+  noteDiagnostic(currentTrace,{kind:'graph',floor:idx,swipe:m.swipe_id,stage:'收到回复',
+    reason:offstage?'场外或特殊模式':planned?planGraphReason:view.page.ignore?'选稿依据不一致':formatted?'仅数据':!text?'未收到正文':readable?'已识别正文':'正文依据未确认'});
   const candidate=first&&idx>0&&!offstage&&!!text&&!formatted&&(!kind||kind==='normal');
   if(candidate&&!studioFinal&&!view.rev&&commands.compat.studioAuto(ctx,globalThis[Symbol.for('st.auto-rewrite-studio.runtime')])){
+    noteDiagnostic(currentTrace,{kind:'graph',floor:idx,stage:'选稿',reason:'等待最终选稿'});
     rec.waiting={floor:idx};
     rec.seen.set(idx,view.page);
     noteReceipt(store,idx,'等待最终选稿');
@@ -3739,17 +3877,23 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   const due=c.countReply(q,idx,valid);
   const cycle=q.cycle;
   const unusable=valid&&(!readable||view.page.ignore);
+  // A rejected first receipt never reaches clock.record. Remember only that
+  // live tail, not its duration or a permission to replay a paid cycle.
+  if(first)rec.untimedTail=unusable&&timed&&readable&&view.page.ignore&&!view.page.muted&&
+    idx===chat.length-1&&prev?.is_user&&!commands.clock.previous(store,idx)
+      ? {floor:idx,visit:expectVisit,row:m,player:prev,key:view.page.key,matches:commands.captureVisit(ctx)}
+      : null;
   if(due)rec.live={cycle,floor:idx,step:unusable?'本稿依据不足，未发送':'正在检查',calls:0};
   noteReceipt(store,idx,skip ? '未计轮：'+skip : unusable?'已计轮，正文或建图依据未确认，未发送':due?'已计轮，达到周期':'已计轮');
   saveChatState(store.state,store.lastGraph);
   // Some rejected replies return before onMessageReceived. Report the rejection
   // without publishing an edition, modifying the graph or dispatching a request.
-  if(unusable&&readable&&view.page.ignore&&s.autoGraph&&!formatted&&text&&!offstage){
+  if(s.autoGraph&&!offstage&&((first&&planned&&!view.page.repairKey)||(unusable&&readable&&view.page.ignore&&!formatted&&text))){
     display(()=>{
-      const reason=heldDetail(view.page);
+      const reason=planned?planGraphReason:heldDetail(view.page);
       observeGraph(store,{at:stamp(),floor:idx,ok:false,reason},true);
       paintGraphReport();
-      diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(),{hasReply:true,ok:false,skippedReason:reason});
+      diagTraceSuite?.collector?.recordReplyAndGraph(currentTrace,{hasReply:true,ok:false,skippedReason:reason});
     });
   }
   if(!text||formatted||/^<WorldEvent>[\s\S]*<\/WorldEvent>$/i.test(text)||unusable)return;
@@ -3758,8 +3902,10 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   const sameTurn=run && (!promptRun || promptRun===run) && run.matches(ctxInfo()) && run.epoch===simulationEpoch;
   const feedbackReceipt=sameTurn?run.receipt:null;
   const delivery=sameTurn?run.graphCheck:null;
-  const receipt={committed:false,check:delivery&&delivery.length===idx&&delivery.user===chat[idx-1]&&
+  const receipt={committed:false,traceTicket:currentTrace,check:delivery&&delivery.length===idx&&delivery.user===chat[idx-1]&&
     delivery.slot===chat[idx-1]?.swipe_id&&delivery.text===msgText(chat[idx-1]) ? delivery.status:null};
+  if(currentTrace&&!receipt.check&&s.autoGraph&&!offstage)noteDiagnostic(currentTrace,{
+    kind:'prompt',stage:'本稿与请求的对应关系',reason:'未核实本稿的请求参数，不能断定曾经插入或从未插入规则'});
   async function finishLocal(selected,version,current){
     let jump=receipt.jump;
     if(!jump&&first&&timed&&digest&&!receipt.committed&&!version.page.ignore&&!version.page.muted&&ctx.groupId==null&&current()){
@@ -3815,7 +3961,7 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
   }
   if(due&&noDispatch){liveStep(store,cycle,'已确认选稿，本次不补发');return;}
   if (due && store===chatStore() && q===store.cadence && q.cycle===cycle && q.through===idx && ctxInfo()?.chat?.[idx]===m) {
-    const originTicket = activeStoryTicket();
+    const originTicket = currentTrace;
     void maybeRunWorldAdvance(idx,store,cycle,'interval',originTicket);
   }
 }
@@ -3866,7 +4012,7 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
       } catch { /* ignore */ }
       // Discussion may quote a valid graph block. It is never a graph submission.
       s.lastGraph = { at: stamp(), ok: true, reason: '场外/特殊模式已休眠跳过', floor: effectiveFloor };
-      diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: false, acceptedCount: 0, skippedReason: '场外/特殊模式已休眠跳过' });
+      diagTraceSuite?.collector?.recordReplyAndGraph(receipt?.traceTicket, { hasReply: true, ok: false, acceptedCount: 0, skippedReason: '场外/特殊模式已休眠跳过' });
       paintGraphReport();
       return;
     }
@@ -3893,6 +4039,9 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
       const saved=saveChatState(next, report, null, source);
       if (saved) source.state=next;
       if(saved&&receipt)receipt.committed=true;
+      if(accepted&&report)noteDiagnostic(receipt?.traceTicket,{kind:'graph',floor:effectiveFloor,stage:'接收及保存',
+        reason:saved?'已更新会话元数据，未确认宿主落盘':'未能写入会话元数据',stored:saved,
+        facts:report.facts,grants:report.grants,moves:report.moves,flags:report.flags});
       if(saved&&accepted&&report?.ok&&!nonStory&&(report.facts||report.grants||report.moves||report.flags))
         commands.pages.confirm(chatStore(),effectiveFloor,msg,edition);
       return saved;
@@ -3900,6 +4049,7 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
 
     // 即使停用自动建图（如依赖旧存档回填/世界书激活），只要启用了世界推进也照常激活提及角色并触发后台推进
     if (!wantOwn && !wantHaro) {
+      noteDiagnostic(receipt?.traceTicket,{kind:'graph',stage:'建图跳过',floor:effectiveFloor,reason:'未开启自动建图或没有可兼读的块'});
       if (s.simEnabled) {
         const simState = existing || (s.wbDictEnabled && s.wbAutoActivateMentioned ? c.emptyState() : null);
         if (simState) {
@@ -3915,7 +4065,9 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
       return;
     }
 
-    if(edition?.muted)return;
+    if(edition?.muted){
+      noteDiagnostic(receipt?.traceTicket,{kind:'graph',stage:'建图跳过',floor:effectiveFloor,reason:'本楼已撤销'});return;
+    }
     if (existing&&!rolled) {
       // Replacing an already graphed source must also retire paths that
       // referenced its old ids, even when the new local ids happen to match.
@@ -3946,7 +4098,9 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
           };
           await autoActivateMentionedForChat(c, state, effectiveFloor);
           if (!current()) return;
+          noteDiagnostic(receipt?.traceTicket,{kind:'graph',floor:effectiveFloor,stage:'解析',reason:'已解析兼读建图块'});
           const saved=commitGraph(state, graph,true);
+          diagTraceSuite?.collector?.recordReplyAndGraph(receipt?.traceTicket,{hasReply:true,ok:true,acceptedCount:graph.facts,persistence:saved?'memory_only':'failed'});
           s.lastGraph = graph;
           if(saved)display(()=>observeGraph(peekChatStore(),graph));
           paintGraphReport();
@@ -3983,13 +4137,14 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
         commitGraph(source.state, s.lastGraph);
         display(()=>{
           const detail=reason===heldGraphReason?heldDetail(edition):reason;
+          noteDiagnostic(receipt?.traceTicket,{kind:'graph',stage:'解析与接收',floor:effectiveFloor,reason:detail});
           const explanation=reason==='本轮没有 <ep_delta> 块'?
             ({system:'本轮请求参数里有完整建图规则，已收到的回复里没有建图块。',
               restored:'本轮请求中补回了规则，已收到的回复里没有建图块。',
               assistant:'建图规则落在助手消息里，回复未带建图块。',
               missing:'本轮请求参数未找到完整建图规则。'})[receipt?.check]||'未核实本轮的请求参数，不能确定规则是否送达。':'';
           observeGraph(peekChatStore(),{...s.lastGraph,reason:explanation||detail},!!edition?.ignore);
-          diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: false, acceptedCount: 0, skippedReason: detail });
+          diagTraceSuite?.collector?.recordReplyAndGraph(receipt?.traceTicket, { hasReply: true, ok: false, acceptedCount: 0, skippedReason: detail });
         });
         paintGraphReport();
         refs?.refresh?.();
@@ -4000,7 +4155,11 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
     }
 
     const state = existing || c.emptyState();
+    noteDiagnostic(receipt?.traceTicket,{kind:'graph',stage:'解析',floor:effectiveFloor,
+      reason:fromExtra?'已解析当前选稿的旧式备份':'有效正文有完整建图块，解析成功'});
     const stat = c.applyDelta(state, parsed.delta, { floor: effectiveFloor, day: state?.clock?.day ?? 0 });
+    if(stat.errors?.length)noteDiagnostic(receipt?.traceTicket,{kind:'graph',stage:'应用建图块',floor:effectiveFloor,
+      reason:'有 '+stat.errors.length+' 条异常，已跳过不合规内容'});
     await autoActivateMentionedForChat(c, state, effectiveFloor);
     if (!current()) return;
     c.buildCanonical(state);
@@ -4029,14 +4188,15 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
     const saved = commitGraph(state, graph,true);
     s.lastGraph = graph;
     if(saved)display(()=>observeGraph(peekChatStore(),graph));
-    diagTraceSuite?.collector?.recordReplyAndGraph(activeStoryTicket(), { hasReply: true, ok: true, acceptedCount: stat.factsAdded, persistence: saved ? 'memory_only' : 'failed' });
+    diagTraceSuite?.collector?.recordReplyAndGraph(receipt?.traceTicket, { hasReply: true, ok: true, acceptedCount: stat.factsAdded, persistence: saved ? 'memory_only' : 'failed' });
     if (!saved) graph.errors = [...(graph.errors || []), '会话元数据不可写，图谱只留在内存'];
     paintGraphReport();
     refs?.refresh?.();
     updateChrome();
 
   } catch (e) {
-    s.lastGraph = { at: stamp(), ok: false, reason: '建图异常：' + (e?.message || String(e)) };
+    noteDiagnostic(receipt?.traceTicket,{kind:'graph',stage:'建图失败',reason:'处理时发生异常，未确认写入'});
+    s.lastGraph = { at: stamp(), ok: false, reason: '建图异常：' + (core?.redact?.(e?.message)||'未完成') };
     paintGraphReport();
   }
 }
@@ -4098,6 +4258,8 @@ function prepareGraphChange(i,action){
     try {
       const tk = diagTraceSuite?.store?.beginOperation({ kind: 'manual_action', floorHint: i, isolated: true, config: diagTraceSuite.host?.readSafeConfig?.() });
       if (tk) {
+        noteDiagnostic(tk,{kind:'graph',stage:restore?'手动恢复':'手动撤销',floor:i,swipe:m.swipe_id,stored:true,
+          reason:'仅本次操作的结果，不能据此还原原始生成'});
         diagTraceSuite.collector?.recordRevision(tk, { withdrawn: !restore });
         diagTraceSuite.collector?.recordPersistence(tk, { persistence: 'memory_only' });
         diagTraceSuite.store.finishStoryPhase(tk, { outcome: 'completed' });
@@ -4281,6 +4443,17 @@ async function onRevision(messageId,kind='edit',moved=null) {
     }
     return;
   }
+  if(view.page.repairKey&&last?.repairKey===view.page.repairKey&&!request&&!moved&&!rec.fault&&
+      !view.blocked&&!view.stopped&&!view.pendingMvu&&!view.transaction&&!view.page.muted&&
+      storySpeaker(m)&&commands.compat.selected(m)&&!commands.compat.temporary(m)&&!serviceRow(m)&&
+      !core.isNonStoryReply(msgText(m),m.extra)&&!(chat[index-1]?.is_user&&core.isNonStoryUserInput(msgText(chat[index-1]),chat[index-1].extra))){
+    // Same body, same selected generation. Variable refreshes cannot turn
+    // a paid archive into a new graph operation.
+    simulationEpoch++;
+    if(last.untimed!=null)view.page.untimed=last.untimed;
+    pages.save(store,index,view.page,m);
+    return;
+  }
   const pending=rec.receiving;
   const firstTimed=!moved&&!request&&!prior&&pending?.floor===index&&pending.epoch===simulationEpoch;
   // A paid single-floor repair has no live delta to reapply. With the
@@ -4333,9 +4506,27 @@ async function onRevision(messageId,kind='edit',moved=null) {
   const ticket=Symbol();
   rec.busy.set(index,ticket);
   simulationEpoch++;
+  let revisionTrace=null;
+  if(!user && kind!=='reload' && kind!=='delete' && !previewFixture && storySpeaker(m)){
+    try {
+      revisionTrace=diagTraceSuite?.store?.beginOperation({kind:kind==='swipe'?'swipe':'manual_action',
+        floorHint:index,isolated:true,config:diagTraceSuite.host.readSafeConfig()});
+      noteDiagnostic(revisionTrace,{kind:'graph',stage:kind==='swipe'?'切换选稿':'选稿变化',floor:index,
+        swipe:m.swipe_id,reason:view.blocked?'等待最终选稿':view.page.muted?'本稿已撤销':'只核对当前选稿，不能据此推断原请求'});
+    }catch{}
+  }
   try{
     // An old operation may finish billing, but cannot publish into this page.
-    const outcome=withdrawRevision(store,index,false,view,prior,firstTimed);
+    const held=rec.untimedTail;
+    const firstSelection=!prior&&!firstTimed&&!request&&!moved&&last?.ignore&&held?.floor===index&&
+      held.visit===expectVisit&&held.key===last.key&&index===chat.length-1&&held.row===m&&held.player===chat[index-1]&&
+      held.matches(ctx)&&store.cadence?.through===index&&view.changed&&!view.blocked&&
+      !view.page.ignore&&!view.page.muted&&!view.page.embeddedGraph&&!view.pendingMvu&&!view.stopped&&
+      !user&&storySpeaker(m)&&commands.compat.selected(m)&&!commands.compat.temporary(m)&&
+      (kind==='swipe'||kind==='receipt'||kind==='notice')&&(settings().autoGraph||settings().simEnabled)&&
+      !core.isNonStoryReply(msgText(m),m.extra)&&!core.isNonStoryUserInput(msgText(held.player),held.player.extra);
+    const outcome=withdrawRevision(store,index,false,view,prior,firstTimed||firstSelection);
+    if(held?.floor===index&&!view.page.ignore)delete rec.untimedTail;
     if(outcome.archived){
       delete view.page.confirmed;
       pages.save(store,index,view.page,m);
@@ -4346,7 +4537,7 @@ async function onRevision(messageId,kind='edit',moved=null) {
     pages.save(store,index,view.page,m);
     if(!view.page.muted&&storySpeaker(m)&&!view.blocked&&!core.onlyPayload(core.receiptText(msgText(m)))&&
        (settings().autoGraph||currentBridgeContext(core).policy.parseHaroDelta)){
-      await onMessageReceived(index,{edition:view.page,rolled:true});
+      await onMessageReceived(index,{edition:view.page,rolled:true,receipt:{traceTicket:revisionTrace}});
     }
     if(chatStore()!==store||rec.busy.get(index)!==ticket)return;
     rec.fault=false;
@@ -4354,6 +4545,7 @@ async function onRevision(messageId,kind='edit',moved=null) {
   }catch{
     rec.fault=true;
   }finally{
+    if(revisionTrace)display(()=>diagTraceSuite?.store?.finishStoryPhase(revisionTrace,{outcome:rec.fault?'failed':'completed'}));
     if(rec.busy.get(index)===ticket)rec.busy.delete(index);
     if(chatStore()===store)display(()=>{refs?.refresh?.();refs?.paintSim?.();updateChrome()});
   }
@@ -4895,12 +5087,22 @@ const TEMPLATE = `
             <div id="we-bf-prog" style="display:none"></div>
             <div id="we-bf-receipt" role="status" aria-live="polite" style="white-space:pre-line"></div>
             <div id="we-bf-out" role="status" aria-live="polite" class="we-box" style="white-space:pre-line"><div class="we-empty">先预览楼号和预计请求次数。</div></div>
+            <div id="we-bf-review" class="we-box" hidden>
+              <label for="we-bf-conflict">核对建图冲突</label>
+              <div class="we-row">
+                <select class="text_pole" id="we-bf-conflict" aria-label="冲突楼层"></select>
+                <button type="button" id="we-bf-inspect" class="menu_button">核对这楼 · 免费</button>
+              </div>
+              <pre id="we-bf-proof" aria-live="polite" class="we-note"></pre>
+              <button type="button" id="we-bf-fix" disabled hidden class="menu_button we-btn-primary">确认重新提取并写入 · 最多 1 次副 API</button>
+              <button type="button" id="we-bf-cancel" class="menu_button">取消</button>
+            </div>
           </div>
         </details>
       </div>
       <div class="we-card">
         <h4>单楼建图</h4>
-        <p class="we-note">这一栏用来撤销或恢复原来的建图记录。正文从未建图，请用上方「按楼号补图」。定稿后手改正文会保留原记录。要纠正这一楼，请先撤销建图。楼层编号与事实列表中的 # 一致。</p>
+        <p class="we-note">这一栏用来撤销或恢复原来的建图记录。正文没有建图或建图依据冲突，请在上方「按楼号补图」免费预览，再选对应楼层核对。定稿后手改正文会保留原记录。要纠正这一楼，请先撤销建图。楼层编号与事实列表中的 # 一致。</p>
         <div class="we-row">
           <label for="we-graph-floor">楼层</label>
           <input class="text_pole" id="we-graph-floor" type="number" inputmode="numeric" min="1" step="1" placeholder="输入楼层编号">
@@ -5359,7 +5561,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.8</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.9</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -5448,6 +5650,21 @@ function renderReportHtml(rep) {
   return `<div class="we-report-head">${head}</div>${ruleDetail(rep)}${meta}${items}`;
 }
 
+// Detect a structural obstacle independently of edition ownership. A held
+// plan never grants permission to read its delta or reuse an earlier edition.
+function openPlanGraph(text){
+  if(!/<ta_plan\b/i.test(text))return false;
+  let depth=0,found=false;
+  for(const m of text.matchAll(/<(\/?)(ta_plan|ep_delta)\b[^>]*>/gi)){
+    if(m[2].toLowerCase()==='ta_plan'){
+      if(m[1])depth=Math.max(0,depth-1);
+      else if(!m[0].endsWith('/>'))depth++;
+      if(!depth)found=false;
+    }else if(depth&&!m[1])found=true;
+  }
+  return found;
+}
+const planGraphReason='外层计划标签未闭合，内含的建图块未采用。可按楼号免费预览并核对译文。';
 const heldGraphReason='选稿与建图依据不一致，未沿用旧建图块';
 // Session-only diagnostic annotations. Never add a guessed reason or a recovery
 // marker to chat metadata. A duplicate is local to ONE response, not two floors.
@@ -5610,7 +5827,15 @@ async function buildPanel() {
     const p=c.preferences({ ...store }),l=store.state?.living;
     for(const k of fields)if(flag(k))field(k).prop('checked',k==='allowDeath'?p[k]!==false:!!p[k]);else field(k).val(p[k]??'');
     const env=l?.boundary?.env;
-    const a=l?.audit||{};
+    const current=skippedSelection.get(store);
+    const skip=current?.entry&&current.entry===s.simLastSkip?current.entry:
+      (!store.lastSimReport&&store.lastCycle?.skip?{floor:store.lastCycle.floor,reason:store.lastCycle.skip}:null);
+    const a=skip?{}:l?.audit||{};
+    const readout=skip?[
+      '上次检查 #'+skip.floor+' · '+skip.reason,
+      ...(skip===current?.entry?current.lines:[]),
+      ...(skip===current?.entry&&current.lines.length?['要查看具体人物与依据，请打开「按轮诊断」。']:[]),
+    ]:[];
     const injected=feedbackUsage.get(ctxInfo()?.chatMetadata)??a.injected??0;
     const bb=c.detectBaiBaiEnvironment({globalObj:globalThis});
     let qq='未安装';try{qq=globalThis.qqj_v3_public_bridge_v1?.getStatus()?.status||qq}catch{qq='未就绪'}
@@ -5621,7 +5846,9 @@ async function buildPanel() {
       parallel?'检测到平行事件，卡内 API 消耗独立计费':'未见平行事件',
       env?'世界 '+env.world+' ｜ '+(env.locked?'副本锁定':'未锁定')+' ｜ '+(env.hard?'复杂战斗':'通用规则'):'规则待确认'
     ].join('\n'));
-    $root.find('#we-l-audit').text(['本轮选角 '+(a.selected||0)+' ｜ 请求 '+(a.actual||0),
+    $root.find('#we-l-audit').text([...(skip?readout:[
+      a.floor!=null?'已保存的选角 #'+a.floor+' · '+(a.selected||0)+' 人 ｜ 请求 '+(a.actual||0):'暂无选角记录',
+    ]),
       ...(Number.isInteger(a.seedCount)?['本轮可追踪线索 '+a.seedCount+' 条（不代表已发生后续）']:[]),
       ...(a.decisions||[]),'待传播 '+((l?.signals?.filter(x=>!x.delivered&&!Number.isSafeInteger(x.suggestedAt)).length||0)+(l?.mail?.length||0))+' ｜ 待核实 '+(l?.review?.length||0),
       ...(l?.review||[]).slice(-3).map(x=>'#'+x.floor+' '+x.reason+' '+x.detail),
@@ -6518,7 +6745,7 @@ async function buildPanel() {
     $logEl.html(list.map(e => {
       const cls = e.level === 'error' ? 'we-chip-secret' : (e.level === 'warn' ? 'we-chip-warn' : 'we-chip-ok');
       const timeShort = String(e.t || '').slice(11) || String(e.t || '');
-      return `<div class="we-log-row"><span class="we-log-time">${escHtml(timeShort)}</span><span class="we-chip ${cls}">${escHtml(String(e.level || '').toUpperCase())}</span><span class="we-log-tag">${escHtml(e.tag)}</span><span class="we-log-msg">${escHtml(e.message)}</span></div>`;
+      return `<div class="we-log-row"><span class="we-log-time">${escHtml(timeShort)}</span><span class="we-chip ${cls}">${escHtml(String(e.level || '').toUpperCase())}</span><span class="we-log-tag">${escHtml(c.redact(e.tag))}</span><span class="we-log-msg">${escHtml(c.redact(e.message))}</span></div>`;
     }).join(''));
   };
   $root.find('#we-log-filters').on('click', '.we-subtab', e => {
@@ -7255,7 +7482,7 @@ async function buildPanel() {
     if (core.logger) log.clear();
     diagLogScoped = true;
     diagExportSuite?.app?.invalidate('clear');
-    latestStoryTrace = null;
+    recentReceiptTrace = null;
     diagTraceSuite?.store?.clear();
     persistSettings();
     paintLog();
@@ -8097,11 +8324,12 @@ function installHooks() {
     const clear=()=>{promptRun=null;pendingGenReport=null;offstageTurn=null;catgodScopes=new WeakMap();};
     const clearAndExpect=()=>{clear();expectGenerating=false;checkExpectEntry();};
     const onGenStopped=()=>{
-      endedReply=null;
+      endedReply=null;recentReceiptTrace=null;
       if(promptRun?.traceTicket)diagTraceSuite?.store?.finishStoryPhase(promptRun.traceTicket,{outcome:'skipped',reason:'stop_requested',stopRequested:true});
       clearAndExpect();
     };
     const onGenEnded=()=>{
+      try { rememberTraceReceipt(promptRun) } catch { recentReceiptTrace=null }
       try { keepEndedReply(promptRun); } catch { endedReply=null; }
       if(promptRun?.traceTicket)diagTraceSuite?.store?.finishStoryPhase(promptRun.traceTicket,{outcome:'completed',reason:'none',stopRequested:false});
       clearAndExpect();
@@ -8157,7 +8385,7 @@ function installHooks() {
       core?.logger?.beginScope?.();
       diagExportSuite?.app?.invalidate('chat-changed');
       graphNotices=new WeakMap();
-      latestStoryTrace = null;
+      recentReceiptTrace = null;
       diagTraceSuite?.store?.invalidateScope('chat_switched');
       display(()=>{refs?.reflections?.clear();refs?.analysis?.clear();refs?.copyTools?.clear();refs?.graphTools?.clear()});
       refs?.backfill?.clear?.();
@@ -8432,8 +8660,8 @@ async function mountUi() {
     readJournal: () => refs?.journal?.(),
     followJournal: (p,where) => refs?.followJournal?.(p,where),
     onOpen: () => refs?.backfill?.open(),
-    onClose: () => { display(()=>{refs?.reflections?.clear();refs?.copyTools?.clear()});refs?.backfill?.close();checkExpectEntry(); },
-    onTab: id => { try { if(id!=='overview')refs?.reflections?.clear();updateChrome(); } catch { /* ignore */ } },
+    onClose: () => { display(()=>{if(uiPanel?.shell?.querySelector('#we-diag-context[open]'))diagExportSuite?.app?.refreshOperations();refs?.reflections?.clear();refs?.copyTools?.clear()});refs?.backfill?.close();checkExpectEntry(); },
+    onTab: id => { try { if(id==='log')diagExportSuite?.app?.refreshOperations();if(id!=='overview')refs?.reflections?.clear();updateChrome(); } catch { /* ignore */ } },
     onSettingsChange: persistSettings,
     onThemeChange: id => {
       try { uiBall?.setTheme?.(id); } catch { /* ignore */ }

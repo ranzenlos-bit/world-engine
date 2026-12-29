@@ -1981,59 +1981,127 @@
 #we-reflections-body .we-ref-source { border-left:2px solid var(--we-accent-border);padding-left:10px;margin-top:8px;font-size:.92em }
 
 /* First-time "世界期望" notice & collapsible panel entry (CAT-08301). */
-.we-expect-notice {
+.we-expect-viewport {
   position: fixed;
-  top: 12px;
-  right: 34px;
-  width: min(340px, calc(100vw - 48px));
-  z-index: 2850;
-  padding: 10px 12px;
-  border-radius: var(--we-radius, 12px);
-  border: 1px solid var(--we-accent-border, var(--we-border-strong));
-  background: var(--we-surface, #1e2028);
-  color: var(--we-fg, #f0f2f5);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
-  font-family: var(--we-font, sans-serif);
-  font-size: 12.5px;
-  line-height: 1.5;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  z-index: 8900; /* above the launcher and host toolbar, below our panel */
+  pointer-events: none;
   box-sizing: border-box;
+  display: grid;
+  grid-template: minmax(0,1fr) / minmax(0,1fr);
+  place-items: center;
+  padding: calc(10px + env(safe-area-inset-top,0px)) calc(14px + env(safe-area-inset-right,0px))
+           calc(10px + env(safe-area-inset-bottom,0px)) calc(14px + env(safe-area-inset-left,0px));
+  container-type: size;
 }
-.we-expect-notice-head {
+#we-expect-notice {
+  pointer-events: auto;
+  box-sizing: border-box;
+  width: min(100%, 374px);
+  min-width: 0;
+  min-height: 0;
+  max-height: 100%;
+  margin: 0;
+  padding: 0 18px 18px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--we-accent-border);
+  border-radius: 16px;
+  box-shadow: 0 16px 44px #030b1566, inset 0 0 0 4px var(--we-accent-soft);
+  background: var(--we-bg);
+  color: var(--we-fg);
+  font: 15px/1.7 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  text-align: left;
+  writing-mode: horizontal-tb;
+  -webkit-text-size-adjust: 100%;
+}
+#we-expect-notice[data-we-theme="obsidian-gold"] {
+  --we-bg: #11232e;
+  --we-fg: #e1eceb;
+  --we-gold: #f6d69e;
+  --we-accent: #f2cf93;
+  --we-accent-fg: #2c2118;
+  --we-accent-soft: #e6bf7c10;
+}
+#we-expect-notice .we-expect-notice-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--we-bg);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  padding-top: 8px;
+  margin-right: -10px;
 }
-.we-expect-notice-title {
-  font-size: 13px;
-  color: var(--we-fg, #f0f2f5);
-}
-.we-expect-notice-x {
-  background: transparent;
-  border: none;
-  color: var(--we-muted, #9aa0a6);
-  cursor: pointer;
-  font-size: 14px;
-  line-height: 1;
-  padding: 2px 4px;
-}
-.we-expect-notice-x:hover { color: var(--we-fg, #f0f2f5); }
-.we-expect-notice-body {
-  margin: 0 0 8px;
-  color: var(--we-fg-soft, #cfd4dc);
-  font-size: 12px;
-}
-.we-expect-notice-actions {
+#we-expect-notice .we-expect-notice-title {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 9px;
+  font: 600 21px/1.4 "Songti SC","Noto Serif SC","SimSun",serif;
+  letter-spacing: .08em;
+  color: var(--we-gold);
 }
-.we-expect-notice-actions .menu_button {
-  min-height: 30px;
-  padding: 4px 10px;
-  font-size: 12px;
+#we-expect-notice .we-expect-notice-body {
+  margin: 7px 0 16px;
+  font: inherit;
+  color: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+#we-expect-notice .we-expect-notice-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 144px), 1fr));
+  gap: 10px;
+}
+/* The host's small menu buttons may have a fixed width of only a few em. */
+#we-expect-notice button[data-expect-action] {
+  all: unset;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  height: auto !important;
+  min-height: 44px !important;
+  writing-mode: horizontal-tb !important;
+  white-space: nowrap !important;
+  cursor: pointer;
+  text-align: center;
+  font: 600 15px/1.4 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  border: 1px solid var(--we-border-strong);
+  border-radius: 9px;
+  color: var(--we-fg);
+  background: var(--we-btn-bg);
+  touch-action: manipulation;
+}
+#we-expect-notice button[data-expect-action="open"] {
+  color: var(--we-accent-fg);
+  background: var(--we-accent);
+  border-color: transparent;
+}
+#we-expect-notice button[data-expect-action="close"] {
+  width: 44px !important;
+  flex: none;
+  background: transparent;
+  border-color: transparent;
+  color: var(--we-fg-soft);
+  font: 24px/1 sans-serif;
+}
+#we-expect-notice button[data-expect-action]:is(:hover,:active) { border-color: var(--we-gold); }
+#we-expect-notice button[data-expect-action]:focus-visible { outline: 2px solid var(--we-gold); outline-offset: 2px; }
+@container (max-height: 260px) {
+  #we-expect-notice { padding-bottom: 10px; }
+  #we-expect-notice .we-expect-notice-head { padding-top: 2px; }
+  #we-expect-notice .we-expect-notice-body { margin: 2px 0 9px; line-height: 1.45; }
+  #we-expect-notice .we-expect-notice-actions { gap: 6px; grid-template-columns: repeat(auto-fit,minmax(min(100%,115px),1fr)); }
 }
 
 #we-expect-panel[hidden] { display: none !important; }
@@ -2062,20 +2130,6 @@
   gap: 8px;
   flex-wrap: wrap;
   margin-top: 8px;
-}
-
-@media (max-width: 640px) {
-  .we-expect-notice {
-    top: 8px;
-    left: 10px;
-    right: 36px;
-    width: auto;
-    max-width: none;
-    padding: 8px 10px;
-  }
-  .we-expect-notice-actions .menu_button {
-    min-height: 32px;
-  }
 }
 
 /* Stage 02-04 "世界期望" editing controls & progress badges (CAT-08302-04). */
@@ -3927,3 +3981,12 @@
  .folio-shell .we-body .we-pane[data-tab=sim]>.road-heading p{max-width:18em}
 }
 
+
+/* Scoped single-floor review. Do not inherit the host button width. */
+#we-bf-review[hidden], #we-bf-review [hidden] { display:none !important; }
+#we-bf-review { padding:12px; margin-top:10px; min-width:0; }
+#we-bf-review .menu_button { width:auto; max-width:100%; min-height:42px; white-space:normal; }
+#we-bf-review .we-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+#we-bf-conflict { min-width:7em; flex:1 1 7em; }
+#we-bf-proof { white-space:pre-wrap; overflow-wrap:anywhere; max-height:45vh; max-height:45dvh; overflow:auto; font:inherit; line-height:1.6; user-select:text; }
+#we-bf-proof:empty { display:none; }

@@ -63,7 +63,23 @@ export const ADVANCE_STATES = Object.freeze([
   'unavailable',
 ]);
 export const ADVANCE_KINDS = Object.freeze(['automatic', 'manual', 'macro', 'unknown']);
+export const CAST_NOTES = Object.freeze({
+  "no_people": "暂无可选人物",
+  "no_tasks": "本轮暂无待办",
+  "no_contact": "尚无直接交集",
+  "wait_clue": "等待新线索",
+  "wait_clock": "剧情时间未到",
+  "check_clock": "时间依据待核对",
+  "wait_due": "约定尚未到期",
+  "wait_delivery": "尚未证实送达",
+  "resolved": "已有完成依据",
+  "already_done": "本楼已经处理",
+  "owned_rule": "已有规则负责",
+  "unknown_world": "人物身份或所在世界待确认",
+  "parallel_event": "同期平行事件"
+});
 export const ADVANCE_DETAILS = Object.freeze({
+  ...CAST_NOTES,
   "reasoning_only": "只有思考内容，未收到正文",
   "output_capped": "达到输出上限，未提交",
   "output_low": "配置的输出上限不足",

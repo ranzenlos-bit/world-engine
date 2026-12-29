@@ -165,6 +165,11 @@ export function createEditions(compat,readText,parse) {
     // detailed body history. The same verified answer is still usable.
     if(matching&&!changed&&!last.ignore&&!blocked)page.ignore=false;
     if(matching&&(!changed||displayOnly||keepEdit)&&!blocked&&!page.ignore)page.confirmed=last.confirmed;
+    if(last?.repairKey&&last.repairKey===repairIdentity(m,page)){
+      page.repairKey=last.repairKey;
+      page.ignore=true;
+      delete page.confirmed;
+    }
     if(typeof last?.archiveKey==='string'&&last.archiveKey&&!blocked&&!page.ignore&&(!changed||displayOnly)){
       const key=archiveKey(m,now);
       if(key&&(last.archiveKey===key||displayOnly&&last.archiveKey.split('/')[0]===key.split('/')[0]))
@@ -190,6 +195,13 @@ export function createEditions(compat,readText,parse) {
   function archiveKey(m,page){
     const who=owner(m,{...page,variable:''});
     return who&&who+'/'+stamp(JSON.stringify([page.page,page.blocks,stamp(readText(m))]));
+  }
+  // Proof for a separately archived body only. It is never a live owner,
+  // and can never be passed to confirm or restore the inline delta.
+  function repairIdentity(m,page){
+    const slot=m.swipe_id??0;
+    return stamp(JSON.stringify(['repair-v1',page.slot,m.name,m.role,m.send_date,m.gen_started,
+      m.gen_finished,m.extra?.gen_id??m.swipe_info?.[slot]?.extra?.gen_id,slot,page.page,page.blocks,stamp(readText(m))]));
   }
   function sameArchiveBody(m,v){
     const {last,page}=v;
@@ -268,7 +280,7 @@ export function createEditions(compat,readText,parse) {
     const keys=Object.keys(entries);
     if(keys.length>24)for(const k of keys.slice(0,-24)){
       const entry=entries[k];
-      if(!entry||typeof entry==='string'||entry.blocked||entry.mvuReady||entry.holds?.length)continue;
+      if(!entry||typeof entry==='string'||entry.repairKey||entry.blocked||entry.mvuReady||entry.holds?.length)continue;
       if(!Array.isArray(entry.blocks)||entry.ignore&&!entry.blocks.length)continue;
       const displayKey=!entry.ignore&&entry.displayKey;
       if((entry.archiveKey||entry.emptyOwner&&displayKey)&&!entry.ignore&&!entry.confirmed){
@@ -305,5 +317,5 @@ export function createEditions(compat,readText,parse) {
     const data=runtime.get(store);
     return !!(data?.fault||data?.waiting||data?.busy.size||compat.staging(chat));
   }
-  return {seed,inspect,save,trim,previous,local,waiting,unsettled,read,confirm,owner,sameArchiveBody,archiveKey};
+  return {seed,inspect,save,trim,previous,local,waiting,unsettled,read,confirm,owner,sameArchiveBody,archiveKey,repairIdentity};
 }

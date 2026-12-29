@@ -323,6 +323,14 @@ export function extractBaiBaiHistoryChunks(history, options = {}) {
       coveredSpans.push({ level: node.level, start: node.floorStart, end: node.floorEnd });
     }
     if (doneSet.has(node.id)) continue;
+    // Sanitize the local candidate before formatting or truncation, but after
+    // identity and span checks. A rejected parent must not revive its leaves.
+    if (options.cleanText) {
+      const body=options.cleanText(node.text)?.trim();
+      if (!body) continue;
+      node.text=body;
+      node.timeLabel=options.cleanText(node.timeLabel)?.trim()||'';
+    }
     selected.push(node);
   }
 

@@ -52,8 +52,9 @@ export function resolveEffectiveMaxTokens({cfg,maxTokens,purpose='general'}={}) 
   if (![cap,need].every(x=>Number.isSafeInteger(x)&&x>0&&x<=32768)) throw new ProviderError('输出上限无效');
   if (cap < need) throw new ProviderError('输出上限不足，本步骤至少需要 '+need+' Token，未发送');
   if (purpose==='selftest')return need;
-  // A custom model alias must not turn the default 4096 into a hidden 3072.
-  if (purpose.startsWith('world-')&&purpose!=='world-compactor')return cap;
+  // A profile name can hide the model completely. Use the chosen cap for
+  // history as well as world jobs. The meter reserves this exact output.
+  if (purpose==='history-backfill'||purpose.startsWith('world-')&&purpose!=='world-compactor')return cap;
   return cap>DEFAULT_CONFIG.maxTokens || isReasoningModel(cfg?.mode==='profile'?cfg.profileName:cfg?.model)?cap:need;
 }
 
@@ -197,7 +198,11 @@ export function createProvider(deps = {}) {
         signal?.addEventListener('abort',stop,{once:true});
         timer=setTimeout(()=>{timedOut=true;stop()},timeout);
         sent=true;row.cap=cap;
-        const order = {cfg,prompt:text,sentMaxTokens:cap,observe,signal:controller.signal};
+        const content = purpose==='history-backfill' ? (text,thinking) => {
+          row.hasText=!!text.trim();
+          if(typeof thinking==='boolean')row.hasThinking=thinking;
+        } : null;
+        const order = {cfg,prompt:text,sentMaxTokens:cap,observe,signal:controller.signal,content,purpose};
         const pending = cfg.mode === 'profile' ? callProfile({...order,profileSender}) : callEndpoint({...order,fetchImpl});
         if (onSent) Promise.resolve().then(onSent).catch(()=>{});
         const late=settle?.refine;
@@ -280,12 +285,16 @@ export function createProvider(deps = {}) {
   };
 }
 
-async function callProfile({ cfg, prompt, sentMaxTokens, profileSender, observe, signal }) {
-  const r = await profileSender(cfg.profileId, prompt, sentMaxTokens, signal);
+async function callProfile({ cfg, prompt, sentMaxTokens, profileSender, observe, signal, content, purpose }) {
+  const r = await profileSender(cfg.profileId, prompt, sentMaxTokens, signal, purpose);
   observe(r);
   const text = typeof r === 'string'
     ? r
     : (typeof r?.content === 'string' ? r.content : (typeof r?.text === 'string' ? r.text : ''));
+  if(content){
+    const thought=r?.reasoning_content || r?.reasoning || r?.choices?.[0]?.message?.reasoning_content || r?.choices?.[0]?.message?.reasoning;
+    content(text,typeof r==='string'?undefined:typeof thought==='string'&&!!thought.trim());
+  }
   if (!text.trim()) throw new ProviderError('配置档响应里没有可用正文（可能返回为空或格式不符）');
   return text;
 }
@@ -420,7 +429,7 @@ async function readSseStream(res, observe) {
   return { text: '', hasReasoning: false, finishReason: '' };
 }
 
-async function callEndpoint({ cfg, prompt, sentMaxTokens, fetchImpl, observe, signal }) {
+async function callEndpoint({ cfg, prompt, sentMaxTokens, fetchImpl, observe, signal, content: noteContent }) {
   const url = endpointUrl(cfg.url);
   const useStream = cfg.stream;
   const body = {
@@ -482,6 +491,7 @@ async function callEndpoint({ cfg, prompt, sentMaxTokens, fetchImpl, observe, si
     }
 
     const { text: content, hasReasoning, finishReason } = extracted;
+    noteContent?.(content,hasReasoning);
     if (!content) {
       if (hasReasoning) {
         throw new ProviderError('模型只返回了思考内容，输出上限为 '+sentMaxTokens+' Token。请核对设置后手动决定是否再次发送。',{reasoningOnly:true});

@@ -34,6 +34,7 @@ function wake(row,now,floor,deadline) {
   const {task,actor}=row,rest=task.rest;
   if(!Number.isSafeInteger(rest?.floor))return true;
   if(rest.floor>floor)return false;
+  if(Number.isSafeInteger(row.errandFloor)&&row.errandFloor>rest.floor&&row.errandFloor<=floor)return true;
   if(row.startKey&&rest.started!==row.startKey)return true;
   if(((actor.goal||'')!==rest.goal&&!isPassiveHobbyGoal(actor.goal))||(task.next||'')!==rest.next)return true;
   if(deadline!==null&&deadline===now&&rest.deadline!==task.deadlineFactId)return true;
@@ -98,7 +99,7 @@ export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capa
       continue;
     }
     const startKey=gate?.key;
-    if(!wake({actor,task,trigger,startKey},now,floor,deadline)){
+    if(!wake({actor,task,trigger,startKey,errandFloor:row.errandFloor},now,floor,deadline)){
       defer('休眠，等待新的交集或已送达消息');continue;
     }
     const mature=!!trigger||knows(task.needsFactId)||Number.isFinite(task.after)&&task.after>0&&task.after<=now;
@@ -170,6 +171,54 @@ export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capa
   return {ready:chosen,routine,deferred,seeds:traceSeeds(facts.values()),batch,evidence,material,reports,settleCues};
 }
 
+
+// Describe this selection without committing its working copy. Details with
+// names or snippets stay with the current diagnostic operation.
+const waitingLabels=new Map([
+ ['只有设定或提及','尚无直接交集'],
+ ['无待办或行动条件','本轮暂无待办'],
+ ['休眠，等待新的交集或已送达消息','等待新线索'],
+ ['时间依据待核对','时间依据待核对'],
+ ['剧情时间未到','剧情时间未到'],
+ ['已有规则负责当前行动','已有规则负责当前行动'],
+ ['旧档与当前资料有冲突，等待核对','旧档与当前资料有冲突，等待核对'],
+ ['人物身份或所在世界待确认','人物身份或所在世界待确认'],
+ ['同期平行事件','同期平行事件'],
+ ['其他世界角色','不在当前世界'],
+ ['原卡优先','原卡优先'],
+]);
+export function screenResult(selection,candidates,deferred,diagnose,floor) {
+  const pool=selection.screening||[];
+  const pickedNames=new Set(candidates.map(row=>row.actor.name));
+  const later=new Map(deferred.map(d=>[d.who,d.reason]));
+  const totals=new Map(),lines=[];
+  let position=0;
+  for(const row of pool){
+    const picked=!row.reason&&pickedNames.has(row.who);
+    const why=row.reason||later.get(row.who);
+    const reason=picked?'入选':waitingLabels.get(why)||why||'本轮暂缓';
+    if(!picked){
+      totals.set(reason,(totals.get(reason)||0)+1);
+      if(lines.length<30)lines.push('候选 '+(++position)+' · '+reason);
+    }
+    if(diagnose)try{
+      diagnose({kind:'cast',floor,person:row.who,reason,stage:row.reason?'接触与行动':'调度',
+        excerpt:row.excerpt&&Number.isSafeInteger(row.evidenceFloor)?'#'+row.evidenceFloor+' '+row.excerpt:row.source||''});
+    }catch{ /* Optional reporting cannot veto an action. */ }
+  }
+  const total=pool.length;
+  if(!total){
+    const reason='暂无可选人物，可查看人物簿，主角和当前视角不会入选';
+    if(diagnose)try{diagnose({kind:'cast',floor,reason,stage:'初选'})}catch{}
+    return {reason,lines:[]};
+  }
+  const counts=[...totals].sort(([a],[b])=>Number(a==='尚无直接交集')-Number(b==='尚无直接交集'));
+  const reason=counts.length===1&&counts[0][1]===total
+    ? counts[0][0]+'（已检查 '+total+' 人）'
+    : '已检查 '+total+' 人'+(counts.length?'，'+counts.slice(0,3).map(([why,n])=>n+' 人'+why).join('，'):'')+
+      (counts.length>3?'等':'');
+  return {reason,lines};
+}
 export function publicBrief(rows) {
   return [
     '用自然、简洁的现代中文记录以下已确认的独立日常。只按给出的任务行动，缺条件可等待。',

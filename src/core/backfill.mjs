@@ -14,6 +14,7 @@ export const BACKFILL_DEFAULT_MAX_BATCHES = 10;
 export const BACKFILL_SMART_RECENT = 60;
 export const BACKFILL_RECENT_DEFAULT = 80;
 export const BACKFILL_FULL_WARN_THRESHOLD = 300;
+// Minimum requested capacity. The channel applies and reserves its configured cap.
 export const BACKFILL_MAX_TOKENS = 2000;
 
 const HARO_TAG_RE = /\s*(?:<ta_graph_delta\b[^>]*>[\s\S]*?(?:<\/ta_graph_delta\s*>|$)|<graph_op\b[^>]*>[\s\S]*?(?:<\/graph_op\s*>|$))/gi;
@@ -29,7 +30,7 @@ function clip(s, n) {
 // An unmatched draft is ambiguous, so leave that floor pending for inspection.
 function withoutDraft(text) {
   const raw = String(text ?? '');
-  const tags = /<(\/?)(draft|erii_draft|think|thinking|thought|acg_think|recorder_thinking|gm_chain|analysis|chain_of_thought)\b[^>]*>/gi;
+  const tags = /<(\/?)(ta_plan|ep_delta|ta_graph_delta|graph_op|draft|erii_draft|think|thinking|thought|acg_think|recorder_thinking|gm_chain|analysis|chain_of_thought)\b[^>]*>/gi;
   let clean = '', from = 0;
   const stack = [];
   for (const m of raw.matchAll(tags)) {
@@ -42,7 +43,8 @@ function withoutDraft(text) {
       stack.push(name);
     }
   }
-  return stack.length ? null : clean + raw.slice(from);
+  const visible=clean+raw.slice(from);
+  return stack.length||/<\/?(?:ta_plan|ep_delta|ta_graph_delta|graph_op)\b/i.test(visible)?null:visible;
 }
 
 function cleanFloorBody(text, selectStory) {
@@ -160,6 +162,66 @@ export function parseFloorNumbers(raw) {
   return [...selected].sort((a,b)=>a-b);
 }
 
+// Never use the disputed JSON, even as text. A partial or nested
+// protocol is ambiguous. Display containers must close independently.
+// An unfinished translation plan may contain private notes, examples, choices
+// and stale deltas. Only expose a single closed translation to explicit review.
+// Neither this candidate nor the enclosed delta is automatic graph evidence.
+function reviewTranslation(text) {
+  const raw=text.trim();
+  const open=/^<ta_plan\s*>/i.exec(raw);
+  if(!open||/```|~~~|<!--/.test(raw))return '';
+  const body=raw.slice(open[0].length);
+  const fields=['ta_source','ta_zh','ta_hub','ta_record','ta_choices','nsfw_state_delta','updatevariable','ep_delta'];
+  let at=0,index=0,name='',child='',translation='';
+  for(const m of body.matchAll(/<(\/?)([\w:-]+)\b[^<>]*>/gi)){
+    const tag=m[2].toLowerCase();
+    if(!/^<\/?[\w:-]+\s*>$/.test(m[0]))return '';
+    if(name==='updatevariable'&&(tag==='analysis'||tag==='jsonpatch')){
+      if(m[1]?child!==tag:!!child)return '';
+      child=m[1]?'':tag;
+      continue;
+    }
+    if(child||tag!==fields[index])return '';
+    const gap=body.slice(at,m.index);
+    if(!m[1]){
+      if(name||(index?gap.trim():/[<>]|示例|样例|example/i.test(gap)))return '';
+      name=tag;
+    }else{
+      if(name!==tag)return '';
+      if(tag==='ta_zh')translation=gap.trim();
+      name='';index++;
+    }
+    at=m.index+m[0].length;
+  }
+  if(index!==fields.length||at!==body.length||!translation||
+     /[<>]|(?:^|\n)\s*[\[{]|ep_delta|graph_op|ta_graph_delta/i.test(translation))return '';
+  return translation;
+}
+
+function withoutHeldBlocks(source) {
+  if(/<\/?ta_plan\b/i.test(source))return reviewTranslation(source);
+  const tags=/<(\/?)(ep_delta|ta_graph_delta|graph_op|(?:Global)?StatusPlaceHolderImpl(?:_\d+)?)\b[^>]*>/gi;
+  const stack=[],visible=[];
+  let start=0;
+  for(const m of source.matchAll(tags)){
+    const tag=m[2].toLowerCase();
+    const display=tag.includes('placeholder');
+    if(!stack.length)visible.push(source.slice(start,m.index));
+    if(m[1]){
+      if(stack.pop()!==tag)return '';
+    }else if(!m[0].endsWith('/>')){
+      if(stack.length&&(!stack.at(-1).includes('placeholder')||display))return '';
+      stack.push(tag);
+    }else if(!display)return '';
+    start=m.index+m[0].length;
+  }
+  if(stack.length)return '';
+  visible.push(source.slice(start));
+  const text=visible.join('\n');
+  return /<\/?(?:ep_delta|ta_graph_delta|graph_op|(?:Global)?StatusPlaceHolderImpl)\b/i.test(text)?'':text;
+}
+
 function planSelectedFloors(list,state,options,maxBatches) {
   const numbers=parseFloorNumbers(options.floors);
   const {selectionText,onlyPayload}=options;
@@ -183,12 +245,14 @@ function planSelectedFloors(list,state,options,maxBatches) {
     if(recorded.has(floor)||done.has(floor)){skip('done',recorded.has(floor)?'recorded':'checked');continue}
     let detail;
     if(options.checkFloor&&!options.checkFloor(row,floor,k=>{detail=k})){skip('selection',detail);continue}
-    const raw=withoutDraft(String(row.mes??row.content??''));
+    const repair=options.repairFloor===floor;
+    const text=String(row.mes??row.content??'');
+    const raw=withoutDraft(repair?withoutHeldBlocks(text):text);
     if(!raw||onlyPayload(raw)){skip('empty');continue}
     const body=selectionText({...row,mes:raw},{customStoryTags:options.customStoryTags,customExcludeTags:excludes});
     if(!body.trim()||onlyPayload(body)){skip('empty');continue}
     const line='#'+floor+' '+body;
-    const batch={kind:'floors',exact:true,floors:[floor],anchorFloor:floor,text:line,charCount:line.length,
+    const batch={kind:'floors',exact:true,...(repair?{repair:true}:{}),floors:[floor],anchorFloor:floor,text:line,charCount:line.length,
       canInherit:floor<historyBefore,evidenceRows:[{floor,user:false,start:line.length-body.length,length:body.length}]};
     if(options.inputLimit>0&&new TextEncoder().encode(buildBackfillPrompt(batch)).length+64>options.inputLimit){
       skip('size');continue;
@@ -276,12 +340,13 @@ export function planBackfill(chat = [], state = null, options = {}) {
         endFloor: digestEnd,
         maxBatchChars: maxBatchChars,
         doneNodeIds,
+        cleanText:withoutDraft,
       });
       // Finishing the last node must not switch smart mode to an overlapping
       // summary on the next click when the same digest is still available.
       hasBaiBaiSource = bbRes.hasAny || (doneNodeIds.size > 0 &&
         extractBaiBaiHistoryChunks(baibaiHistory, {
-          startFloor:digestStart, endFloor:digestEnd, maxBatchChars,
+          startFloor:digestStart, endFloor:digestEnd, maxBatchChars, cleanText:withoutDraft,
         }).hasAny);
       if (bbRes.hasAny) {
         batches.push(...bbRes.batches);
@@ -521,35 +586,84 @@ export async function runBackfill(options = {}) {
   let accepted = copy(state), attempted = 0, count = 0, stopped = false;
   const failures = [];
   const added = { factsAdded:0, actorsAdded:0, placesAdded:0, moves:0, flagsAdded:0 };
-  const meter = provider.meter?.run, startCalls = meter?.calls ?? 0;
-  const calls = () => meter ? meter.calls - startCalls : attempted;
+  const meter = provider.meter?.run;
+  // A ledger reservation can outlive a cancelled request if releasing it
+  // failed. The provider's transport count is authoritative for this panel.
+  const transport=()=>provider.counters?.()?.total ?? meter?.calls ?? attempted;
+  const startCalls=transport();
+  let sentBatches=0, diagnosis='', stopReason='';
+  const reported=new Set();
+  const calls = () => transport()-startCalls;
   const expired = () => signal?.aborted || shouldStop?.();
-  const fail = (batch, error) => failures.push({ batch, error });
+  const counts=()=>({sentBatches,unsentBatches:limit-sentBatches,
+    unacceptedBatches:sentBatches-count,deferredBatches:used.batches.length-limit});
 
   for (const [index, batch] of batches.entries()) {
     if (expired()) { stopped = true; break; }
     const boundary = Number.isSafeInteger(used.historyBefore) ? used.historyBefore : 0;
-    batch.canInherit = batch.kind === 'floors' && !!batch.floors?.length &&
+    batch.canInherit = !batch.repair && batch.kind === 'floors' && !!batch.floors?.length &&
       batch.floors.every(n => Number.isSafeInteger(n) && n>=0 && n < boundary);
     const prompt = buildBackfillPrompt(batch, accepted);
-    let result;
+    const before=calls();
+    let result, failed=false, dispatched=false;
+    const sent=()=>{
+      if(dispatched)return;
+      dispatched=true;
+      sentBatches++;
+      try {onSend?.(calls(),{sentBatches,failures:failures.length,diagnosis})} catch { /* display only */ }
+    };
     attempted++;
     try {
       result = await provider.complete({
         prompt, maxTokens: BACKFILL_MAX_TOKENS, purpose: 'history-backfill', signal,
-        onSent:onSend ? () => onSend(calls()) : undefined,
+        onSent:sent,
       });
-    } catch {
-      if (expired()) { stopped = true; break; }
-      fail(index, meter?.stopped ? 'limit' : 'request');
-      if (meter?.stopped) { stopped = true; break; }
+    } catch { failed=true; }
+    // Older embeddings expose only the call count. In production onSent
+    // runs after the transport starts, never for a denied reservation.
+    if(!dispatched&&calls()>before){dispatched=true;sentBatches++}
+    let info;
+    try {info=provider.meter?.trace?.backfill?.()} catch { /* observation only */ }
+    function finish(error) {
+      const stored=!error;
+      if(meter?.stopped&&error!=='stale')stopReason=info?.why||'未能核对发送或用量记录';
+      if(!dispatched&&error==='request'&&!stopReason)stopReason='未能开始请求，请核对通道和用量';
+      const reason=stored?'已接收':!dispatched?stopReason||'未发送':
+        error==='stale'?'已停止或任务变化':error==='rejected'?'写入被拒绝':error==='origin'?'写入权限变化':
+        info?.truncated?'达到输出上限，回复截断':info?.problem||(error==='invalid'?'回复格式无效':'请求失败');
+      if(error&&dispatched){
+        failures.push({batch:index,error});
+        if(!reported.has(reason)){
+          const detail=info?.detail||'';
+          const explanation=detail.includes(reason)?detail:[reason,detail].filter(Boolean).join(' · ');
+          diagnosis+=(diagnosis?'\n':'')+'第 '+(index+1)+' 批 · '+explanation;
+          reported.add(reason);
+        }
+      }
+      try {
+        const detail={kind:'backfill',batch:index+1,attempt:1,retry:false,sent:dispatched,stored,reason,
+          stage:stored?'接收':!dispatched?'发送前':error==='invalid'||error==='request'?'回复':'写入'};
+        for(const [key,n] of Object.entries({floor:batch.anchorFloor,configured:info?.configured,limit:info?.limit}))
+          if(Number.isSafeInteger(n)&&n>=0)detail[key]=n;
+        if(info?.finish)detail.finish=info.finish;
+        for(const key of ['hasText','hasThinking'])if(typeof info?.[key]==='boolean')detail[key]=info[key];
+        Promise.resolve(provider.diagnose?.(detail)).catch(()=>{});
+      }catch{ /* diagnostics cannot veto a commit or cause a retry */ }
+    }
+    if (expired()) { finish('stale'); stopped = true; break; }
+    if (failed) {
+      finish('request');
+      if (meter?.stopped || !dispatched) { stopped = true; break; }
       continue; // No retry. A different, independently planned floor can still be checked.
     }
-    if (expired()) { stopped = true; break; }
     let draft, applied;
     try {
       const parsed = parseBackfillReply(result);
-      if (!parsed || (batch.exact && parsed.delta.aliases?.length)) { fail(index, 'invalid'); continue; }
+      if (!parsed || (batch.exact && parsed.delta.aliases?.length)) {
+        finish('invalid');
+        if(meter?.stopped){stopped=true;break}
+        continue;
+      }
       draft = copy(accepted);
       // Evidence is checked on the actual selected input. Do not store the quote.
       if (!Number.isSafeInteger(draft.historyBefore)) draft.historyBefore = boundary;
@@ -583,18 +697,19 @@ export async function runBackfill(options = {}) {
       recordBatchDone(draft, batch, applied);
       buildCanonical(draft);
     } catch {
-      fail(index, 'invalid');
+      finish('invalid');
+      if(meter?.stopped){stopped=true;break}
       continue;
     }
 
-    if (expired()) { stopped = true; break; }
+    if (expired()) { finish('stale'); stopped = true; break; }
     try {
       // onBatch is the old embedding contract, now an explicit veto point.
       // The production application requires an affirmative commit receipt.
       if (commitBatch) {
         const receipt = await commitBatch({ index, batch, state: draft });
         if (receipt?.accepted !== true) {
-          fail(index, receipt?.reason || 'rejected');
+          finish(receipt?.reason || 'rejected');
           stopped = true;
           break;
         }
@@ -603,25 +718,27 @@ export async function runBackfill(options = {}) {
         if (ok === false || ok?.accepted === false) throw Error('rejected');
       }
     } catch {
-      fail(index, 'rejected');
+      finish('rejected');
       stopped = true;
       break;
     }
     accepted = draft;
     count++;
+    finish();
     for (const key of Object.keys(added)) added[key] += applied[key] || 0;
     if (onProgress) {
       try {
         const progress = Object.freeze({ acceptedBatches:count, attempted, limit, callsUsed:calls(),
-          remainingBatches:used.batches.length - count, ...added });
+          remainingBatches:used.batches.length - count, ...counts(), failures:failures.length, diagnosis, ...added });
         Promise.resolve(onProgress(progress)).catch(() => {});
       } catch { /* no observer may veto an accepted batch */ }
     }
+    if(meter?.stopped){stopped=true;break}
   }
   return {
     ok: count > 0, stopped, mode:used.mode, executedBatches:attempted, acceptedBatches:count,
     totalPlannedBatches:limit, remainingBatches:used.batches.length-count,
-    callsUsed:calls(), ...added, failures, state:accepted,
+    callsUsed:calls(), ...counts(), ...added, failures, diagnosis, stopReason, state:accepted,
   };
 }
 

@@ -3,36 +3,52 @@
 
 export const LEVELS = ['debug', 'info', 'warn', 'error'];
 
-const SECRET_PATTERNS = [
-  /(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]+/g,
-  /(gg-gcli-[A-Za-z0-9_\-]{2})[A-Za-z0-9_\-]+/g,
-  /(ark-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]+/g,
-  /(Bearer\s+[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]+/gi,
-];
+const HIDDEN = '[凭据已隐藏]';
+const CREDENTIAL = /(?:api[_ -]?(?:key|secret|token)|x[-_]?(?:api[-_]?)?key|authorization|bearer|password|passwd|passphrase|secret|cookie|token|session[_-]?(?:id|key)|signature|credential|private[_ -]?key|access[_-]?key|(?:密钥|秘钥|口令|密码|凭据|令牌|验证码))/i;
+const LABEL = /(?:\b(?:bearer|basic|digest|apikey|private[-_ ]?key)\s+|(?:[A-Za-z0-9_-]{0,32}(?:token|authorization|api[-_ ]?key|cookie|password|passwd|passphrase|credential|signature|secret|access[-_]?key|session[-_]?id)|key|auth|sig|pwd|bearer|session|session[-_ ]?key|x[-_]?key|密钥|秘钥|密码|令牌|口令|凭据|验证码)["']?\s*(?:[:：=]|%3[dD]|%3[aA]|是|为|\s+\S))/i;
+const field=(o,k)=>o && Object.getOwnPropertyDescriptor(o,k)?.value;
 
+// Scan before shortening any excerpt. Drop the affected line, including
+// quoted values, rather than guessing where a header or URL parameter ends.
 export function redact(text) {
-  let s = String(text ?? '');
-  try{
-    const cfg=globalThis.SillyTavern?.getContext?.()?.extensionSettings?.world_engine;
-    for(const entry of [cfg?.provider,...(cfg?.apiSlots||[]).map(x=>x.config)]){
-      if(entry?.apiKey)s=s.split(entry.apiKey).join('[隐藏]');
+  try {
+    if(typeof text!=='string'&&typeof text!=='number'&&typeof text!=='boolean')return HIDDEN;
+    let s=String(text);
+    if(s.length>65536)return HIDDEN;
+    const cfg=field(globalThis.SillyTavern?.getContext?.()?.extensionSettings,'world_engine');
+    const slots=field(cfg,'apiSlots');
+    const configurations=[cfg,field(cfg,'provider')];
+    if(Array.isArray(slots))for(let i=0;i<slots.length;i++){
+      const slot=field(slots,i);configurations.push(slot,field(slot,'config'));
     }
-  }catch{}
-  for (const re of SECRET_PATTERNS) s = s.replace(re, '$1…');
-  return s;
+    for(const obj of configurations)if(obj&&typeof obj==='object'){
+      for(const key of Object.keys(obj))if(CREDENTIAL.test(key)){
+        const value=field(obj,key);
+        if(typeof value==='string'&&value)s=s.split(value).join(HIDDEN);
+      }
+    }
+    const check=s.normalize('NFKC').replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\\]/gu,'');
+    if(LABEL.test(check)||/-----BEGIN|(?:https?|wss?):\/\/|(?:%3A%2F%2F|%3D)[a-z0-9_-]{4,}|(?:sk-|sk_|gg-gcli-|ark-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA|eyJ)[\w.+/-]{4,}|[A-Za-z0-9_+=/-]{28,}/i.test(check))return HIDDEN;
+    return s;
+  }catch{return HIDDEN}
 }
 
-/** 深度脱敏：对象/数组里的字符串也要打码，防止 detail 漏掉密钥 */
 export function deepRedact(value, depth = 0) {
   if (depth > 4) return '[过深]';
   if (typeof value === 'string') return redact(value);
-  if (Array.isArray(value)) return value.map(v => deepRedact(v, depth + 1));
   if (value && typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = /^(api[_-]?key|authorization|password|secret)$/i.test(k)? "[隐藏]" : deepRedact(v, depth + 1);
-    return out;
+    try{
+      if(value instanceof Error)return {message:redact(field(value,'message'))};
+      const out=Array.isArray(value)?[]:{};
+      for(const k of Object.keys(value).slice(0,80)) {
+        if(['__proto__','prototype','constructor'].includes(k))continue;
+        const key=redact(k);
+        out[key]=CREDENTIAL.test(k)||/^(auth|pwd|key|sig|session)$/i.test(k)?HIDDEN:deepRedact(field(value,k),depth+1);
+      }
+      return out;
+    }catch{return HIDDEN}
   }
-  return value;
+  return value==null||typeof value==='boolean'||typeof value==='number'?value:HIDDEN;
 }
 
 function stamp(d = new Date()) {
@@ -62,7 +78,7 @@ export function createLogger(options = {}) {
     const entry = {
       t: stamp(options.now ? options.now() : new Date()),
       level,
-      tag: String(tag || 'general'),
+      tag: redact(tag || 'general'),
       message: redact(message),
     };
     if (detail !== undefined && detail !== null) {

@@ -18,7 +18,7 @@ import {
   GRAPH_REASONS,
   GRAPH_HOLDS,
   ADVANCE_KINDS,
-  ADVANCE_REASONS, ADVANCE_DETAILS,
+  ADVANCE_REASONS, ADVANCE_DETAILS, CAST_NOTES,
   LOG_LEVELS,
   LOG_SOURCES,
   LOG_TAGS,
@@ -179,7 +179,7 @@ export function classifyGraphReason(raw) {
   for(const [code,label] of Object.entries(GRAPH_HOLDS))if(s===label)return code;
   if (/选稿|依据不一致|撤销|保留旧/.test(s)) return 'held_revision';
   if (/JSON/i.test(s)) return 'json_error';
-  if (/无建图|没有建图|未含建图|没有 <ep_delta>|no.?delta/i.test(s)) return 'no_delta';
+  if (/无建图|没有建图|未含建图|没有 <ep_delta>|no.?delta|未带建图块|未核实本轮的请求参数|本轮请求参数未找到完整建图规则/i.test(s)) return 'no_delta';
   if (/场外|讨论|休眠|ooc/i.test(s)) return 'ooc_skipped';
   if (/失败|异常|错误|fail|error/i.test(s)) return 'failed';
   return 'unknown';
@@ -198,6 +198,7 @@ export function classifyAdvanceReason(raw) {
   if (typeof raw !== 'string') return 'unknown';
   const s = safeString(raw, 256).split(/\s*·\s*实发\s*\d+\s*次/, 1)[0].trim();
   if (ADVANCE_REASON_SET.has(s)) return s;
+  for(const [code,label] of Object.entries(CAST_NOTES))if(s.includes(label))return code;
   if (/未到周期|周期未到|not.?due/i.test(s)) return 'not_due';
   if (/已停止|用户取消|请求取消|已取消|中止|\b(?:abort(?:ed)?|cancel(?:led|ed)?)\b|^stop$/i.test(s)) return 'stopped';
   if (/只有思考内容|只返回了思考/.test(s)) return 'reasoning_only';
@@ -698,6 +699,7 @@ export function formatDiagnosticSummary(snapshot, operationSummaryLines = null, 
     `楼层：${numOrUnknown(cfg.chatLength)}｜场外模式：${cfg.oocMode}｜推进档位：${cfg.simDepth}`,
     `开关：拦截=${boolLabel(cfg.interceptorEnabled)} 实际改写=${boolLabel(cfg.apply)} 建图=${boolLabel(cfg.autoGraph)} 推进=${boolLabel(cfg.simEnabled)}`,
     stateLine,
+    '下面是各功能最近的独立记录，可能来自不同轮次。请以所选操作的步骤为准。',
     interceptorLine,
     graphLine,
     advLine,

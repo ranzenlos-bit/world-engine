@@ -42,3 +42,40 @@ export function hasAgreement(name,lines){
   }
   return open.size>0;
 }
+
+// A direct undertaking in this turn can establish an interaction without a
+// separate "they met" sentence. It is a cue, never a grant or stored contact.
+// Keep only a named subject and an explicit addressee in foreground prose.
+const closed=/取消|作废|失效|撤销|撤回|解除|放弃|拒绝|中止|搁置|终止|完成|解决|办妥|兑现|交差|交付完|结束|履行完|修好了|不必|不再|无需|不用|不需要/u;
+const uncertain=/[?？“”「」]|假设|如果|倘若|要是|也许|或许|可能|似乎|听说|据说|提起|提到|传闻|回忆|想起|曾经|以为|梦见|打算|没有|否认|并未|尚未|并非|没能|拒不|无法|模仿|举例/u;
+const future=/明天|后天|明早|明晚|下周|下个|下月|第[一二三四五六七八九十两\d]+[天日]|[一二三四五六七八九十两\d]+(?:年|月|日|天|周|时|分|秒|点|刻|小时)|之后|以后|再过|才会|之前|等到|届时|到期|[0-9]:[0-9]/u;
+export function directErrand(name,user,lines,after){
+  if(!name||name===user||name.length>80)return null;
+  let cue=null;
+  for(const row of lines){
+    if(row.floor<=after)continue;
+    const text=row.text;
+    if(closed.test(text)){
+      if(cue&&(text.includes(name)||text.includes(cue.topic)||/委托|约定|任务|此事|这件事/u.test(text)))cue=null;
+      continue;
+    }
+    if(!text.startsWith(name)||uncertain.test(text)||speculative.test(text)||text.length>180)continue;
+    const clause=text.slice(name.length).split(/[，,；;。！!]/u)[0].trim()
+      .replace(/^(?:当场|当面|亲口|明确|郑重|已经|正式|刚刚|刚|主动|又|再次)+/u,'');
+    if(future.test(text)||negative.test(clause)||/但|却|不过|作罢|食言|不能|没法|未能|暂缓|推迟/u.test(text))continue;
+    for(const to of ['你',user]){
+      if(!to||to.length>80)continue;
+      const promise=/^(?:答应|承诺)(?:了)?(?:帮|替|为|给)?/u.exec(clause);
+      const accept=/^(?:接下|接手|接受|承接)(?:了)?/u.exec(clause);
+      const rest=clause.slice((promise||accept)?.[0].length||0);
+      if(!rest.startsWith(to))continue;
+      const action=rest.slice(to.length);
+      if(!action||/^(?:们|的朋友|的同伴|方|家人|所说|所提)/u.test(action))continue;
+      const job=accept&&/^的.{0,48}(?:委托|请求|任务)$/u.test(action);
+      if(!job&&!(promise&&action.length>=2&&!/^(?:的|吗|会吗|了吗|这件事|是否)/u.test(action)))continue;
+      cue={floor:row.floor,text,topic:action};
+      break;
+    }
+  }
+  return cue;
+}

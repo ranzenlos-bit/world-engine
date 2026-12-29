@@ -28,7 +28,65 @@ const positiveCap = (v, fb) => (Number.isSafeInteger(v) && v > 0 ? v : fb);
 const TERMINAL_REQ_STATES = new Set(['completed', 'failed', 'cancelled', 'stale', 'denied']);
 const MAX_STALE_ARCHIVE = 40;
 
-export function createDiagTraceStore({ host, limits = {} } = {}) {
+// Local-only records are stored on the original attempt. The public projector
+// never receives arbitrary keys through a spread or a serialized ticket.
+const localKeys = ['person','excerpt','reason','stage','finish'];
+const numericKeys = ['floor','swipe','batch','attempt','configured','limit','facts','grants','moves','flags','calls','tokens'];
+const booleanKeys = ['hasText','hasThinking','retry','sent','stored'];
+function localRow(row,redact) {
+  const value=k=>Object.getOwnPropertyDescriptor(row,k)?.value;
+  const kind=value('kind');
+  if(!['cast','backfill','prompt','graph','session','advance'].includes(kind))return null;
+  const entry={kind};
+  for(const key of localKeys) {
+    const v=value(key);
+    if(typeof v!=='string'||!v.trim())continue;
+    const clean=redact(v).replace(/[\u0000-\u001f\u007f]/g,' ').trim();
+    const max=key==='excerpt'?220:key==='reason'?160:56;
+    entry[key]=clean.length>max?clean.slice(0,max)+'…':clean;
+  }
+  for(const key of numericKeys) {
+    const v=value(key);
+    if(Number.isSafeInteger(v)&&v>=0)entry[key]=v;
+  }
+  for(const key of booleanKeys)if(typeof value(key)==='boolean')entry[key]=value(key);
+  return Object.freeze(entry);
+}
+
+export function createDiagTraceStore({ host, limits = {}, redact, onChange, reloaded=false } = {}) {
+  let gap=reloaded?'reload':'fresh';
+  const changed=()=>{try{onChange?.()}catch{}};
+  function note(ticket,row){
+    try{
+      const rec=attemptByTicketId.get(ticket?.ticketId);
+      if(!rec||rec.op.scopeGen!==scopeGen||rec.attempt.stale||!isSameScope(rec.attempt.scopeToken))return false;
+      const item=localRow(row,redact);
+      if(!item)return false;
+      const att=rec.attempt;
+      if(item.kind==='graph'&&item.floor!=null){
+        rec.op.floorHint=item.floor;
+        if(rec.op.kind==='story'&&!rec.op.isolated&&!rec.op.groupKey)rec.op.groupKey='floor:'+item.floor;
+      }
+      const list=att.notes ||= [];
+      // Keep the first opening and the most recent outcome even for long jobs.
+      if(list.length>=96){list.splice(1,1);att.notesDropped=(att.notesDropped||0)+1}
+      list.push(item);
+      changed();
+      return true;
+    }catch{return false}
+  }
+  function readDetails(selectId){
+    const op=operations.find(v=>v.selectId===selectId);
+    if(!op||op.scopeGen!==scopeGen||(!isSameScope(op.scopeToken)&&!isSameVisit(op.scopeToken)))return null;
+    return op.attempts.map((a,i)=>({
+      attempt:i+1, dropped:a.notesDropped||0,
+      rows:a.stale||(!isSameScope(a.scopeToken)&&!(a.terminal&&isSameVisit(a.scopeToken)))?[]:(a.notes||[]).slice(),
+    }));
+  }
+  function missed(){
+    gap='unlinked';
+    changed();
+  }
   const maxOperations = positiveCap(limits.maxOperations, DEFAULT_MAX_OPERATIONS);
   const maxAttemptsPerOp = positiveCap(limits.maxAttemptsPerOp, DEFAULT_MAX_ATTEMPTS_PER_OP);
   const maxStagesPerAttempt = positiveCap(limits.maxStagesPerAttempt, DEFAULT_MAX_STAGES_PER_ATTEMPT);
@@ -240,6 +298,10 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
       return { ok: false, code: 'truncated' };
     }
     attempt.stages.push(norm);
+    if(norm.kind==='entry')note(ticket,{kind:'session',stage:'入口分类',reason:({
+      story:'普通正文',tool:'辅助请求',manual_ooc:'手动场外',ooc_discussion:'讨论模式'
+    })[norm.mode]||'入口类别未确认'});
+    else changed();
     return { ok: true, code: 'recorded' };
   }
 
@@ -389,9 +451,11 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
   }
 
   function invalidateScope(reason = 'chat_switched') {
+    gap='switch';
     const normReason = normalizeReason(reason, 'chat_switched');
     while (operations.length) {
       const op = operations.shift();
+      for(const a of op.attempts)delete a.notes;
       let keepForSettlement = false;
       for (const att of op.attempts) {
         if (!att.terminal) {
@@ -433,6 +497,8 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
   }
 
   function clear() {
+    for(const op of operations)for(const a of op.attempts)delete a.notes;
+    gap='cleared';
     operations.length = 0;
     unlinked.length = 0;
     // Keep any truly unsettled stale-archive requests intact for accounting settlement,
@@ -482,7 +548,8 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
       truncated,
     });
     const selectIds = Object.freeze(liveOps.map(op => op.selectId));
-    return { safeTrace, selectIds };
+    const state=liveOps.length?'live':operations.length?'expired':droppedActiveCount?'capacity':unlinkedCount?'unlinked':gap;
+    return { safeTrace, selectIds, state };
   }
 
   function exportSafeTrace() {
@@ -509,12 +576,17 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
   function observeManualRequests({ signal } = {}) {
     const origin = captureScope(), generation = scopeGen;
     const pending = new Map();
-    return ev => {
+    let historyTicket=null;
+    function history(floorHint){
+      if(scopeGen!==generation||!isSameScope(origin))return null;
+      return historyTicket ||= beginOperation({kind:'manual_action',floorHint,isolated:true,config:host?.readSafeConfig?.()});
+    }
+    const observe=ev=>{
       if (!ev?.id || ev.late) return;
       const {event, id, purpose} = ev;
       if (event === 'sent' || event === 'denied') {
         if (pending.has(id) || scopeGen !== generation || !isSameScope(origin)) return;
-        const ticket = beginOperation({
+        const ticket = purpose==='history-backfill' ? history(null) : beginOperation({
           kind: purpose === 'world-expect-sort' ? 'manual_sort' : 'manual_action',
           isolated: true, config: host?.readSafeConfig?.(),
         });
@@ -539,9 +611,21 @@ export function createDiagTraceStore({ host, limits = {} } = {}) {
       settleRequest(request, {sent, settled:sent, state:!sent?'cancelled':ok?'completed':'failed', reason});
       finishStoryPhase(ticket, {outcome:stopped?'skipped':ok?'completed':'failed', reason, stopRequested:stopped});
     };
+    observe.diagnose = row=>{
+      try {
+        if(row?.kind!=='backfill')return;
+        const ticket=history(row.floor);
+        if(ticket){
+          note(ticket,row);
+          if(row.sent===false&&!pending.size)finishStoryPhase(ticket,{outcome:'skipped',reason:'not_selected'});
+        }
+      }catch{}
+    };
+    return observe;
   }
 
   return {
+    note, readDetails, missed,
     observeManualRequests,
     beginOperation,
     recordStage,

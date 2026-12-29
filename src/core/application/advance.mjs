@@ -23,7 +23,7 @@ export function createAdvances({ operations, providerFor, simulate, macro, scene
       const automatic=kind==='automatic', macroOnly=kind==='macro';
       const fields=macroOnly?[]:['summary','simLastTurn','simLastScene','lastSimReport'];
       if(automatic)fields.push('lastCycle');
-      let meter,channel;
+      let meter,channel,screening;
       const detail=()=>({reason, cycle, floor, selected:meter?.selected||0, estimate:meter?.estimate||0,
         calls:meter?.calls||0, skip:'', failed:false,diagnosis:channel?.trace?.describe()||''});
       const sources=[];
@@ -46,6 +46,7 @@ export function createAdvances({ operations, providerFor, simulate, macro, scene
         let r;
         try {r=await simulate({state,chat,floor,provider,track,remaining,curPlaceName})}
         finally {await channel.close?.()}
+        if(r.skipped)screening=r.screening;
         if(r.skipped||!r.ok)return r;
         const lastSimReport=report(r,depth,meter.calls,reason,cycle,clock());
         lastSimReport.floor=floor;
@@ -62,7 +63,7 @@ export function createAdvances({ operations, providerFor, simulate, macro, scene
       if(result.status==='failed'&&audit.diagnosis) {
         result.reason=audit.diagnosis+(audit.diagnosis.includes('已收到回复')?' · 结果核验未通过':'');
       }
-      return {...result,audit};
+      return {...result,audit,...(result.status==='skipped'&&screening?{screening}:{})};
     } finally {active.delete(owner)}
   }
   advance.cancel=owner=>active.get(owner)?.abort();
