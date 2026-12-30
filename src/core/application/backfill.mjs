@@ -1,4 +1,30 @@
 import {preserveArchiveOrigins} from '../domain/memory-time.mjs';
+import {originHint} from './operations.mjs';
+
+// Only fixed labels reach the player. Never echo markup, old blocks or a
+// host exception in the explanation for a refused command.
+const repairHints=new Map([
+  ['planShape','计划区的标签有缺失、重复或层级不清，无法确定唯一译文。'],
+  ['planUnsafe','译文与示例、标记或其他内容混在一起，不能只取出剧情。'],
+  ['planEmpty','没有找到可单独核对的译文，请查看当前回复的译文部分。'],
+  ['repairBlocks','建图块或显示标签的边界不完整，无法排除旧内容。'],
+  ['repairEmpty','排除旧块和非剧情内容后，没有可核对的正文。'],
+  ['unseeded','缺少本楼的选稿记录。请等酒馆保存后重新打开聊天，再免费预览。'],
+  ['swipe','当前显示的正文与所选稿无法对应，请先确定使用哪一稿。'],
+  ['withdrawn','这楼有撤销或保留记录，请先在「单楼建图」核对。'],
+  ['pending','选稿、变量或后台写入尚未完成，请等操作结束后再免费预览。'],
+  ['parallel','这楼是场外事件，不能作为当前剧情重新提取。'],
+  ['changed','本楼正文或选稿与记录不一致，请确认当前稿后再免费预览。'],
+  ['confirmed','本楼已有接收依据，不覆盖原记录。'],
+  ['done','本楼已有接收依据，不覆盖原记录。'],
+  ['size','本楼超出输入上限，不能截断提取。'],
+  ['empty','没有可单独核对的剧情正文。'],
+]);
+function repairRefusal(problem){
+  const hint=repairHints.get(problem?.detail)||repairHints.get(problem?.reason);
+  return (hint||'无法核实本楼的选稿依据，请先确认当前稿。')+'本次不会发送。';
+}
+
 
 // Application entry point. The panel gets scalar views and opaque intents
 // only. A request closes over its own session, never a panel or DOM node.
@@ -82,10 +108,7 @@ export function createBackfill({ host, receive, run }) {
       if(frame.error||!frame.valid()||!source.frame.valid())return stale;
       const problem=frame.plan.skipped[0];
       if(problem||frame.plan.batches.length!==1||!frame.review){
-        const error=problem?.reason==='size'?'本楼超出输入上限，不能截断提取。':
-          problem?.detail==='confirmed'||problem?.reason==='done'?'本楼已有接收依据，不覆盖原记录。':
-          '无法安全分离当前正文，或选稿仍在变化。本次不会发送。';
-        return {error};
+        return {error:repairRefusal(problem)};
       }
       const batch=frame.plan.batches[0];
       if(!batch.repair||batch.anchorFloor!==floor||!batch.exact||batch.floors.length!==1)return stale;
@@ -118,6 +141,10 @@ export function createBackfill({ host, receive, run }) {
     }
     let admitted = () => true;
     const valid = () => !controller.signal.aborted && tasks.get(owner) === job && admitted() && frame.valid();
+    function explainOrigin(error){
+      const hint=originHint(error);
+      if(hint)change({originHint:hint});
+    }
     async function execute() {
       if (frame.error) return frame.error;
       if (reset && prior?.view.running) await prior.result;
@@ -131,7 +158,12 @@ export function createBackfill({ host, receive, run }) {
           if (current) admitted = current;
           if (!admitted()) return 'origin';
           if (!valid()) return 'stale';
-          const commitBatch = receive({ operation, valid, fence, publish:frame.publish });
+          const commitBatch = receive({ operation, valid, publish:frame.publish,
+            fence:async apply=>{
+              try {return await fence(apply)}
+              catch(error){explainOrigin(error);throw error}
+            },
+          });
           if (reset) {
             preserveArchiveOrigins(frame.state);
             delete frame.state.backfillMeta;
@@ -158,7 +190,7 @@ export function createBackfill({ host, receive, run }) {
           if (summary.failures.length) return summary.failures.some(f => f.error === 'invalid') ? 'invalid' : 'request';
           return 'complete';
         });
-      } catch { return 'origin'; }
+      } catch(error) { explainOrigin(error);return 'origin'; }
     }
 
     // Install the run and its promise before calling an observer or awaiting I/O.

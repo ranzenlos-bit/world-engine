@@ -175,7 +175,7 @@ export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capa
 // Describe this selection without committing its working copy. Details with
 // names or snippets stay with the current diagnostic operation.
 const waitingLabels=new Map([
- ['只有设定或提及','尚无直接交集'],
+ ['只有设定或提及','尚无直接交集记录'],
  ['无待办或行动条件','本轮暂无待办'],
  ['休眠，等待新的交集或已送达消息','等待新线索'],
  ['时间依据待核对','时间依据待核对'],
@@ -187,11 +187,24 @@ const waitingLabels=new Map([
  ['其他世界角色','不在当前世界'],
  ['原卡优先','原卡优先'],
 ]);
-export function screenResult(selection,candidates,deferred,diagnose,floor) {
+export function screenResult(selection,candidates,deferred,diagnose,floor,excluded=[]) {
   const pool=selection.screening||[];
   const pickedNames=new Set(candidates.map(row=>row.actor.name));
   const later=new Map(deferred.map(d=>[d.who,d.reason]));
   const totals=new Map(),lines=[];
+  // Exclusions are diagnostic evidence only, never candidates, actor grants
+  // or part of the saved decision list. Leave room for the actual decisions.
+  if(excluded.length){
+    lines.push('另有 '+excluded.length+' 人未进入本轮候选，具体原因见按轮诊断。');
+    if(diagnose)try{
+      const limit=Math.min(24,Math.max(0,64-pool.length));
+      for(const row of excluded.slice(0,limit)){
+        diagnose({kind:'cast',floor,stage:'未进入候选',person:row.who,reason:row.reason});
+      }
+      if(excluded.length>limit)diagnose({kind:'cast',floor,stage:'初选',
+        reason:'另有 '+(excluded.length-limit)+' 人未进入候选，超过详情显示上限。'});
+    }catch{ /* Optional reporting cannot affect the simulation. */ }
+  }
   let position=0;
   for(const row of pool){
     const picked=!row.reason&&pickedNames.has(row.who);
@@ -208,11 +221,11 @@ export function screenResult(selection,candidates,deferred,diagnose,floor) {
   }
   const total=pool.length;
   if(!total){
-    const reason='暂无可选人物，可查看人物簿，主角和当前视角不会入选';
+    const reason=excluded.length?'暂无可选人物，'+excluded.length+' 人未进入候选。请看按轮诊断。':'暂无可选人物，可查看人物簿，主角和当前视角不会入选';
     if(diagnose)try{diagnose({kind:'cast',floor,reason,stage:'初选'})}catch{}
-    return {reason,lines:[]};
+    return {reason,lines};
   }
-  const counts=[...totals].sort(([a],[b])=>Number(a==='尚无直接交集')-Number(b==='尚无直接交集'));
+  const counts=[...totals].sort(([a],[b])=>Number(a==='尚无直接交集记录')-Number(b==='尚无直接交集记录'));
   const reason=counts.length===1&&counts[0][1]===total
     ? counts[0][0]+'（已检查 '+total+' 人）'
     : '已检查 '+total+' 人'+(counts.length?'，'+counts.slice(0,3).map(([why,n])=>n+' 人'+why).join('，'):'')+

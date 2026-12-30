@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.9';
+const PLUGIN_VERSION = 'v0.12.10';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -661,9 +661,12 @@ async function loadBackfillPanel() {
         if(repair){
           if(!planned&&!v.page.embeddedGraph&&!v.page.ignore)return skip('changed');
           if(v.last?.confirmed||v.page.confirmed||v.last?.archiveKey||v.last?.repairKey)return skip('confirmed');
-          if(v.changed||!v.last||v.last.blocked||v.last.muted||v.page.holds?.length||
-             v.last.holds?.length||!Number.isSafeInteger(row.swipe_id??0)||(row.swipe_id??0)<0||
-             commands.pages.unsettled(store,chat)||c.parallelFloor(row))return skip('pending');
+          if(!v.last)return skip('unseeded');
+          if(!Number.isSafeInteger(row.swipe_id??0)||(row.swipe_id??0)<0)return skip('swipe');
+          if(v.last.muted||v.page.holds?.length||v.last.holds?.length)return skip('withdrawn');
+          if(v.changed)return skip('changed');
+          if(v.last.blocked||commands.pages.unsettled(store,chat))return skip('pending');
+          if(c.parallelFloor(row))return skip('parallel');
           return {...v.page,repairKey:commands.pages.repairIdentity(row,v.page),conflictReason:planned?'外层计划标签未闭合。请确认下面的译文是当前正文，原建图块不会采用。':heldDetail(v.page)};
         }
         if(planned||v.page.embeddedGraph||v.page.ignore)return skip('held');
@@ -1692,9 +1695,25 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   const maxContextChars = c.DEFAULT_SIM_SAFETY_CHARS || 36000;
   const recheckIds=new Set(l.tasks.filter(t=>t.world===env.world).map(t=>t.id));
   const selectionText=m=>c.selectionText(m,{customStoryTags,customExcludeTags,promptOnlyRegexes});
+  // Rank and verify contact against the same selected foreground. Do not
+  // promote a cold character through withdrawn, unconfirmed or future text.
+  const eligibleChat=selectionHistory(chat,chatStore(),floor);
+  const excluded=[];
+  const excludedIds=new Set(excludeActorIds);
+  const playerName=currentUserName(),speakerName=currentSpeakerName();
   const pool = c.selectCandidates(state, {
+    world:env.world, locked:env.locked,
+    onExclude:(actor,reason)=>{
+      if(!actor?.name)return;
+      if(reason==='主角、当前视角或同名保护'){
+        reason=actor.name===playerName?'玩家角色不参与后台行动':
+          excludedIds.has(actor.id)||actor.name===speakerName?'当前视角或发言角色不参与后台行动':
+          '姓名或别名与受保护角色重合';
+      }
+      excluded.push({who:actor.name,reason});
+    },
     recheckIds, includeStandby:!!(prefs.warm||prefs.allow),
-    focusPlaceId: scene, floor, limit: Math.max(12,state.actors.length), chat: chat || [],
+    focusPlaceId: scene, floor, limit: Math.max(12,state.actors.length), chat: eligibleChat.slice(-30),
     worldbookDict, excludeActorIds, excludeActorNames, preferOffscreen: true, coldStartMax:0,selectionText,
   });
 
@@ -1703,7 +1722,7 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   const capacity=individual?Math.max(2,Math.min(6,Math.trunc(s.simDeepActors)||3)):Infinity;
   const starts=scheduledActions(c,state,env,floor,chat,track);
   const rank=options=>commands.planning.rankTasks({...options,capacity,starts});
-  const selection=c.choose(state,prefs,pool,selectionHistory(chat,chatStore(),floor),currentUserName(),env,floor,rank,commands.actions,since,selectionText);
+  const selection=c.choose(state,prefs,pool,eligibleChat,currentUserName(),env,floor,rank,commands.actions,since,selectionText);
   // Keep the branch-local index out of prompts and saves. Only count entries.
   l.audit.seedCount=selection.seeds?.length||0;
   const {candidates:group,held,isolated}=selection.batch;
@@ -1730,7 +1749,7 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   }
   if(constrained)for(const row of selection.ready)if(!candidates.includes(row))
     deferred.push({who:row.actor.name,reason:'当前额度不足以完成原任务'});
-  const screening=commands.planning.screenResult(selection,candidates,deferred,provider.diagnose,floor);
+  const screening=commands.planning.screenResult(selection,candidates,deferred,provider.diagnose,floor,excluded);
   const mw=c.ensureMacroWorld(state);
   const eligible=mw.events.some(e=>e.status==='active'&&(e.world?e.world===env.world:!env.locked));
   const crisis=!env.locked&&state.facts.slice(-8).some(x=>!x.isSecret&&!x.isFalse&&!x.retracted&&!x.pendingHistory&&!(x.floor>floor)&&
@@ -2097,7 +2116,7 @@ async function advanceNow(kind,floor,store,cycle,reason=kind,originTicket=null){
   display(()=>{
     if(status==='failed'||status==='rejected'||info?.partial)
       advanceLog?.warn('simulate',(status==='rejected'?'未能保存':info?.partial?'部分完成':'推进失败')+
-        ' · '+(audit.diagnosis||result.reason||'未能完成本步'),audit);
+        ' · '+((status==='rejected'&&result.reason)||audit.diagnosis||result.reason||'未能完成本步'),audit);
     else advanceLog?.info('simulate',kind+' · '+status,audit);
   });
   try {
@@ -5561,7 +5580,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.9</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.10</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -5834,7 +5853,7 @@ async function buildPanel() {
     const readout=skip?[
       '上次检查 #'+skip.floor+' · '+skip.reason,
       ...(skip===current?.entry?current.lines:[]),
-      ...(skip===current?.entry&&current.lines.length?['要查看具体人物与依据，请打开「按轮诊断」。']:[]),
+      ...(skip===current?.entry&&current.lines.length?['在「按轮诊断」展开「本次操作的判定依据」查看人物与原因。']:[]),
     ]:[];
     const injected=feedbackUsage.get(ctxInfo()?.chatMetadata)??a.injected??0;
     const bb=c.detectBaiBaiEnvironment({globalObj:globalThis});

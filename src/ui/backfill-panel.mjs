@@ -7,7 +7,7 @@ const labels = {
   preview:'当前是示例预览，无法写入。',
   unsupported:'图谱格式有待核对，已保留原记录。',
   unavailable:'资料不可用，请检查来源。未自动重试。',
-  origin:'另一页可能正在回填，或本地版本无法核对。请先核对最新存档，当前仅可预览。',
+  origin:'暂时无法核对写入权限，请检查当前聊天和浏览器存储。当前仅可预览。',
   stale:'聊天、正文、资料或设置有变动，已停止，未接收过期结果。',
   rejected:'写入被拒绝，已停止。未接收的批次不记进度。',
   request:'有请求失败，未自动重试。已发送的请求可能计费。',
@@ -124,7 +124,7 @@ export function attachBackfill({ root, app, progress, refresh }) {
     const proposal=app.prepareRepair(conflicts.command,floor);
     if(proposal?.error||!proposal?.command||proposal.floor!==floor||
        typeof proposal.body!=='string'||!proposal.body.trim()){
-      el('proof').text(proposal?.error||labels.stale);
+      el('proof').text('第 '+floor+' 楼 · '+(proposal?.error||labels.stale));
       return;
     }
     el('proof').text([
@@ -179,7 +179,8 @@ export function attachBackfill({ root, app, progress, refresh }) {
     ].filter(Boolean).join('\n'));
     const pending=v.sentBatches-n-v.failures;
     el('out').text([
-      v.status==='limit'&&v.stopReason ? v.stopReason+'，已停止。' : labels[v.status] || labels.unavailable,
+      v.status==='origin'&&v.originHint ? v.originHint+' 当前仅可预览。' :
+        v.status==='limit'&&v.stopReason ? v.stopReason+'，已停止。' : labels[v.status] || labels.unavailable,
       limit && ('本次已接收 ' + n + '/' + limit + ' 批 · 已发请求 ' + v.callsUsed + ' 次'),
       limit && ['已发未接收 '+v.failures+' 批',pending>0&&('处理中 '+pending+' 批'),
         '本次未发 '+(limit-v.sentBatches)+' 批',v.deferredBatches&&('本次范围外 '+v.deferredBatches+' 批')].filter(Boolean).join(' · '),

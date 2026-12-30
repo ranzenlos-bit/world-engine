@@ -14,7 +14,7 @@ function isValidForegroundFact(f) {
   return f && !f.observationOnly && f.origin !== 'sim' && !f.isFalse && !f.retracted && !f.pendingHistory;
 }
 
-export function createContactIndex(state, chat, user, { isParallelFloor, separateAt=()=>false } = {}) {
+export function createContactIndex(state, chat, user, { isParallelFloor, separateAt=()=>false, acceptRecorded=()=>true } = {}) {
   let recordedIds = null;
   let recentLines = null;
   let sharedDirectIds = null;
@@ -24,7 +24,7 @@ export function createContactIndex(state, chat, user, { isParallelFloor, separat
     const contacts = state?.living?.contacts;
     if (Array.isArray(contacts)) {
       for (const x of contacts) {
-        if (x) recordedIds.add(x.id);
+        if (x && acceptRecorded(x)) recordedIds.add(x.id);
       }
     }
   }

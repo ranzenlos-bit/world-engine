@@ -203,21 +203,34 @@ export function selectCandidates(state, options = {}) {
   const minActiveCount = options.minActiveCount === undefined ? 3 : Math.max(0, Number(options.minActiveCount) || 0);
   const expCtx = buildExposureContext(state, options.chat,options);
 
+  // A prior foreground encounter can outlive both the mention window and
+  // an imported actor's lastSeenFloor. It admits a check, never an action.
+  const met = new Set();
+  if (options.world) for (const row of state.living?.contacts || []) {
+    if (!['见面或通信','共同亲历','正文同行'].includes(row?.source)) continue;
+    if (!row?.id || !Number.isSafeInteger(row.floor) || row.floor < 0 || row.floor > options.floor) continue;
+    const time = state.clock?.timeline?.rows?.[row.floor];
+    const world = row.world || (typeof time === 'number' ? '当前世界' : time?.world);
+    if (world ? world !== options.world : options.locked) continue;
+    met.add(row.id);
+  }
+  const omitted = typeof options.onExclude === 'function' ? new Map() : null;
   const activeList = [];
   const coldList = [];
   for (const a of state.actors) {
-    if (!a || a.alive === false) continue;
-    if (isExcluded(a)) continue;
+    if (!a) continue;
+    if (a.alive === false) { omitted?.set(a,'人物已退场');continue; }
+    if (isExcluded(a)) { omitted?.set(a,'主角、当前视角或同名保护');continue; }
     const exp = classifyActorExposure(state, a, expCtx);
-    if (exp.tier === 'active' || options.recheckIds?.has(a.id)) {
+    if (exp.tier === 'active' || options.recheckIds?.has(a.id) || met.has(a.id)) {
       const { score, reasons } = heatOf(state, a, options, expCtx);
       if (exp.mentioned && !reasons.includes('剧情提及')) reasons.push('剧情提及');
       activeList.push({ actor: a, score, reasons });
-    } else if (coldStartMax > 0) {
-      coldList.push({actor:a, ...heatOf(state,a,options,expCtx)});
-    } else if (options.includeStandby) {
-      // Keep supplemental actors in input order and apply the very same exclusions.
-      coldList.push({actor:a,score:0,reasons:[]});
+      omitted?.set(a,'本次候选已满');
+    } else {
+      omitted?.set(a,'仅有设定或近期无有效线索');
+      if (coldStartMax > 0) coldList.push({actor:a, ...heatOf(state,a,options,expCtx)});
+      else if (options.includeStandby) coldList.push({actor:a,score:0,reasons:[]});
     }
   }
 
@@ -233,8 +246,14 @@ export function selectCandidates(state, options = {}) {
   }
 
   out.sort(byScoreName);
-  if (options.includeStandby && coldStartMax === 0) return out.concat(coldList).slice(0,limit);
-  return out.slice(0, limit);
+  const selected = (options.includeStandby && coldStartMax === 0 ? out.concat(coldList) : out).slice(0,limit);
+  if (omitted) {
+    for (const row of selected) omitted.delete(row.actor);
+    for (const [actor,reason] of omitted) {
+      try { Promise.resolve(options.onExclude(actor, reason)).catch(()=>{}); } catch { /* diagnostic only */ }
+    }
+  }
+  return selected;
 }
 
 /** 给模型看的一句话候选描述（可选附带世界书人设卡摘要） */

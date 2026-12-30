@@ -162,45 +162,71 @@ export function parseFloorNumbers(raw) {
   return [...selected].sort((a,b)=>a-b);
 }
 
-// Never use the disputed JSON, even as text. A partial or nested
-// protocol is ambiguous. Display containers must close independently.
-// An unfinished translation plan may contain private notes, examples, choices
-// and stale deltas. Only expose a single closed translation to explicit review.
-// Neither this candidate nor the enclosed delta is automatic graph evidence.
-function reviewTranslation(text) {
-  const raw=text.trim();
+// Only an explicit one-floor review may offer a translation from an
+// unfinished plan. Other children, including the delta, are never evidence.
+function reviewTranslation(source,excludes) {
+  const shape={detail:'planShape'},unsafe={detail:'planUnsafe'},empty={detail:'planEmpty'};
+  const blocked=new Set(excludes.map(s=>String(s).trim().toLowerCase()));
+  if(blocked.has('ta_plan')||blocked.has('ta_zh'))return empty;
+  // Comments may describe formatting, but cannot conceal tags or examples.
+  if(/(?:示例|样例|example)/i.test(source))return unsafe;
+  const raw=source.replace(/<!--[^<]*?-->/g,'\n').trim();
+  if(/<!--|-->/.test(raw))return unsafe;
   const open=/^<ta_plan\s*>/i.exec(raw);
-  if(!open||/```|~~~|<!--/.test(raw))return '';
-  const body=raw.slice(open[0].length);
-  const fields=['ta_source','ta_zh','ta_hub','ta_record','ta_choices','nsfw_state_delta','updatevariable','ep_delta'];
-  let at=0,index=0,name='',child='',translation='';
-  for(const m of body.matchAll(/<(\/?)([\w:-]+)\b[^<>]*>/gi)){
-    const tag=m[2].toLowerCase();
-    if(!/^<\/?[\w:-]+\s*>$/.test(m[0]))return '';
-    if(name==='updatevariable'&&(tag==='analysis'||tag==='jsonpatch')){
-      if(m[1]?child!==tag:!!child)return '';
-      child=m[1]?'':tag;
-      continue;
-    }
-    if(child||tag!==fields[index])return '';
-    const gap=body.slice(at,m.index);
-    if(!m[1]){
-      if(name||(index?gap.trim():/[<>]|示例|样例|example/i.test(gap)))return '';
-      name=tag;
-    }else{
-      if(name!==tag)return '';
-      if(tag==='ta_zh')translation=gap.trim();
-      name='';index++;
-    }
+  if(!open)return /<ta_plan\b/i.test(raw)?unsafe:shape;
+  // Accept a fenced payload only when the *whole* payload belongs to a
+  // discarded data field. Never unwrap a plan, translation or nested protocol.
+  const text=raw.slice(open[0].length).replace(
+    /<(UpdateVariable|JSONPatch|nsfw_state_delta|ep_delta)\s*>\s*(\x60{3}|~~~)(?:json(?:c|5|patch)?)?[ \t]*\r?\n([^<>]*?)\r?\n[ \t]*\2\s*<\/\1\s*>/gi,
+    (all,tag,_,data)=>/^\s*[\[{]/.test(data)&&!/\x60{3}|~~~/.test(data)?'<'+tag+'></'+tag+'>':all);
+  if(/\x60{3}|~~~/.test(text))return unsafe;
+  const pending=new Set(['ta_source','ta_zh','ta_hub','ta_record','ta_choices','nsfw_state_delta','updatevariable','ep_delta']);
+  const stack=[];
+  let at=0,name='',translation='',started=false;
+  for(const m of text.matchAll(/<(\/?)([\w:-]+)\s*(\/?)>/gi)){
+    const gap=text.slice(at,m.index),tag=m[2].toLowerCase();
+    if(gap.includes('<')||(name==='ta_zh'&&gap.includes('>')))return unsafe;
+    if(name==='ta_zh')translation+=gap;
+    else if(!name&&started&&gap.replace(/[\s\u200b\u2060]/gu,''))return unsafe;
     at=m.index+m[0].length;
+    if(!name&&m[3]&&!m[1]&&/^(?:global)?statusplaceholderimpl(?:_\d+)?$/.test(tag))continue;
+    if(!name){
+      if(m[1]||m[3]||!pending.has(tag)||(tag==='ep_delta'&&pending.size!==1))return shape;
+      name=tag;
+      pending.delete(tag);
+      started=true;
+    }else if(m[1]){
+      if(m[3])return unsafe;
+      if(stack.length){
+        if(stack.pop()!==tag)return unsafe;
+        if(name==='ta_zh'&&(tag==='p'||tag==='div'))translation+='\n';
+      }else{
+        if(name!==tag)return shape;
+        name='';
+      }
+    }else if(name==='updatevariable'&&!stack.length&&!m[3]&&/^(analysis|jsonpatch)$/.test(tag)){
+      stack.push(tag);
+    }else if(name==='ta_zh'||name==='ta_source'){
+      // Only balanced, attribute-free typography. No hidden sections.
+      if(name==='ta_zh'&&blocked.has(tag))return empty;
+      if(tag==='br'){
+        if(name==='ta_zh')translation+='\n';
+      }else if(!m[3]&&/^(p|div|span|em|strong|b|i|u)$/.test(tag)){
+        stack.push(tag);
+        if(name==='ta_zh'&&(tag==='p'||tag==='div'))translation+='\n';
+      }else return unsafe;
+    }else return unsafe;
   }
-  if(index!==fields.length||at!==body.length||!translation||
-     /[<>]|(?:^|\n)\s*[\[{]|ep_delta|graph_op|ta_graph_delta/i.test(translation))return '';
-  return translation;
+  if(name||stack.length||pending.size||text.slice(at).trim())return shape;
+  const body=translation.trim();
+  if(!body)return empty;
+  if(/(?:^|\n)\s*[\[{]|ep_delta|graph_op|ta_graph_delta|&(?:lt|#0*60|#x0*3c);/i.test(body))return unsafe;
+  return {body};
 }
 
+// Never use the disputed JSON, even as text. A partial or nested
+// protocol is ambiguous. Display containers must close independently.
 function withoutHeldBlocks(source) {
-  if(/<\/?ta_plan\b/i.test(source))return reviewTranslation(source);
   const tags=/<(\/?)(ep_delta|ta_graph_delta|graph_op|(?:Global)?StatusPlaceHolderImpl(?:_\d+)?)\b[^>]*>/gi;
   const stack=[],visible=[];
   let start=0;
@@ -209,17 +235,17 @@ function withoutHeldBlocks(source) {
     const display=tag.includes('placeholder');
     if(!stack.length)visible.push(source.slice(start,m.index));
     if(m[1]){
-      if(stack.pop()!==tag)return '';
+      if(stack.pop()!==tag)return null;
     }else if(!m[0].endsWith('/>')){
-      if(stack.length&&(!stack.at(-1).includes('placeholder')||display))return '';
+      if(stack.length&&(!stack.at(-1).includes('placeholder')||display))return null;
       stack.push(tag);
-    }else if(!display)return '';
+    }else if(!display)return null;
     start=m.index+m[0].length;
   }
-  if(stack.length)return '';
+  if(stack.length)return null;
   visible.push(source.slice(start));
   const text=visible.join('\n');
-  return /<\/?(?:ep_delta|ta_graph_delta|graph_op|(?:Global)?StatusPlaceHolderImpl)\b/i.test(text)?'':text;
+  return /<\/?(?:ep_delta|ta_graph_delta|graph_op|(?:Global)?StatusPlaceHolderImpl)\b/i.test(text)?null:text;
 }
 
 function planSelectedFloors(list,state,options,maxBatches) {
@@ -247,10 +273,15 @@ function planSelectedFloors(list,state,options,maxBatches) {
     if(options.checkFloor&&!options.checkFloor(row,floor,k=>{detail=k})){skip('selection',detail);continue}
     const repair=options.repairFloor===floor;
     const text=String(row.mes??row.content??'');
-    const raw=withoutDraft(repair?withoutHeldBlocks(text):text);
-    if(!raw||onlyPayload(raw)){skip('empty');continue}
+    const plan=repair&&/<\/?ta_plan\b/i.test(text)?reviewTranslation(text,excludes):null;
+    if(plan?.detail){skip('empty',plan.detail);continue}
+    const selectedText=plan?plan.body:repair?withoutHeldBlocks(text):text;
+    if(selectedText===null){skip('empty','repairBlocks');continue}
+    const raw=withoutDraft(selectedText);
+    const missing=plan?'planEmpty':repair?'repairEmpty':undefined;
+    if(!raw||onlyPayload(raw)){skip('empty',missing);continue}
     const body=selectionText({...row,mes:raw},{customStoryTags:options.customStoryTags,customExcludeTags:excludes});
-    if(!body.trim()||onlyPayload(body)){skip('empty');continue}
+    if(!body.trim()||onlyPayload(body)){skip('empty',missing);continue}
     const line='#'+floor+' '+body;
     const batch={kind:'floors',exact:true,...(repair?{repair:true}:{}),floors:[floor],anchorFloor:floor,text:line,charCount:line.length,
       canInherit:floor<historyBefore,evidenceRows:[{floor,user:false,start:line.length-body.length,length:body.length}]};

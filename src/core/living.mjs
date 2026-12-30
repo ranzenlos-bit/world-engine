@@ -339,24 +339,108 @@ export function durationLabel(ms){
 // pass plain story text, but must not infer an action from embedded data.
 function plainCue(m){
  if(!m||m.is_system||m.extra?.is_hidden||m.extra?.world_engine_non_story||m.extra?.isSmallSys||m.extra?.tool_invocations?.length||['system','tool'].includes(m.role))return '';
- return String(m.mes||'').replace(/<(ep_delta|ta_graph_delta|graph_op|think|review|draft|UpdateVariable|tableEdit)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'\n');
+ return String(m.mes||'').replace(/<(ep_delta|ta_graph_delta|graph_op|think|review|draft|ta_plan|UpdateVariable|tableEdit)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'\n');
+}
+// Only the named participants in an explicit, foreground pairing count.
+// A third name elsewhere in the sentence, a proposed trip or an old plan
+// cannot establish a contact. Never grant knowledge or create a task here.
+const party=/同行|结伴|同伴|队友|结队|一同|一块|一起|并肩|搭档|同路|随行/u;
+const proposed=/[?？“”「」<>]|听说|传闻|听闻|提到|谈到|假如|如果|要是|似乎|想象|梦见|回忆|也许|尚未|没有|并未|从未|并非|并不|打算|计划|明天|将要|准备|约好|邀约|拒绝|取消|曾经|并没|据说|原本|希望|能否|是否|谣言|谎称|其实不|传言|听人说|据传|假设|猜测|猜想|可能|谎话|不实|误传|是假的|是假话|并无此事|未必|不曾|吗|么[。！!，,；;\s]*$|[「」『』“”"]/u;
+// Only strip the disputed pairing clause from the old direct-contact
+// path. A separate greeting before a suggestion still counts as before.
+function contactLines(text,observe){
+ const lines=[];
+ for(const sentence of text.split(/(?<=[。！？!?])|\n/u)){
+   if(!party.test(sentence)){lines.push(sentence);continue}
+   observe(sentence);
+   const [first,...other]=sentence.split(/[，,；;]/u);
+   if(!party.test(first))lines.push(first);
+   // Never attribute the trip to a third name in another clause. Keep
+   // independently stated face-to-face evidence in that clause.
+   if(!proposed.test(sentence))for(const part of other){
+     if(!party.test(part)&&/当面|见面|对视|握手|交谈|通话|打招呼/u.test(part))lines.push(part);
+   }
+ }
+ return lines;
+}
+function partyContact(state,user){
+ const roster=new Map();
+ for(const a of state.actors||[]){
+  for(const name of [a.name,...(a.aliases||[])]){
+   if(!name||typeof name!=='string'||name.length>80)continue;
+   if(!roster.has(name))roster.set(name,a);
+   else if(roster.get(name)!==a)roster.set(name,null);
+  }
+ }
+ const player=roster.get(user);
+ if(roster.has(user)&&!player)return ()=>undefined;
+ const you=['你',user].filter(name=>name&&(!roster.has(name)||roster.get(name)===player));
+ const action=/^(?!.*(?:的朋友|的同伴|的队友|同行者|的搭档|同行的|随行的|一起并不))(?:一路|一直|已经|正在|继续|仍然|始终|此时|并肩|一同|一起|一块|再次|结伴|共同|结队|两人|二人)*(?:同行|同路|随行|结伴$|结队$|出发|上路|赶路|前行|前往|赶往|走进|走出|到达|抵达|行动|作战|战斗|冒险|旅行|出城|进城|探险|组队|巡逻|交谈|聊天|喝茶|吃饭|会面|见面|核对|走$|离开|工作|走向|走到)/u;
+ return (sentence,floor)=>{
+  if(!party.test(sentence))return;
+  const line=sentence.trim().replace(/^(?:这时|此时|随后|当时|如今|现在|一路上|此刻)[，, ]?/u,'');
+  const part=line.split(/[，,；;。！!]/u)[0].replace(/\s+/gu,'');
+  if(proposed.test(sentence)&&!(part.endsWith('见面')||part.endsWith('打招呼')))return;
+  if(proposed.test(part))return;
+  const zone=state.clock?.timeline?.rows?.[floor];
+  const world=typeof zone==='number'?'当前世界':zone?.world;
+  function candidate(name){
+   const actor=roster.get(name);
+   if(!actor||actor===player||actor.alive===false||roster.get(actor.name)!==actor||
+      world&&actor.world&&world!==actor.world||separateAt({floor},actor,player))return;
+   return {id:actor.id,floor,world,source:party.test(part)?'正文同行':'见面或通信'};
+  }
+  for(const subject of you){
+   if(part.endsWith('向'+subject+'打招呼'))return candidate(part.slice(0,-4-subject.length));
+   for(const m of part.matchAll(/[与和跟陪]/gu)){
+    const left=part.slice(0,m.index).replace(/(?:一路|一直|正在|继续|仍然|始终|此时|再次|已经)$/u,'');
+    const right=part.slice(m.index+1);
+    if(right.startsWith(subject)&&action.test(right.slice(subject.length)))return candidate(left);
+    if(left===subject){
+     const at=right.search(/同行|一同|一起|一块|一路|结队|结伴|并肩|同路|随行/u);
+     if(at>0&&action.test(right.slice(at)))return candidate(right.slice(0,at));
+    }
+   }
+   const rel=part.indexOf('是'+subject+'的');
+   if(rel>0&&/^(?:同伴|队友|搭档|同行者)$/u.test(part.slice(rel+subject.length+2)))return candidate(part.slice(0,rel));
+   const reverse=subject+'的';
+   if(part.startsWith(reverse)){
+    const who=/^(?:同伴|队友|搭档|同行者)是(.+)$/u.exec(part.slice(reverse.length));
+    if(who)return candidate(who[1]);
+   }
+  }
+ };
 }
 export function noteContact(state,chat,floor,user,selectionText=plainCue){
- const l=life(state),m=chat[floor];if(!m||parallelFloor(m)||m.is_user||m.is_system||m.extra?.is_hidden||m.extra?.world_engine_non_story)return;
+ const l=life(state),m=chat[floor];if(!m||parallelFloor(m)||m.is_user||m.role==='user'||m.is_system||m.extra?.is_hidden||m.extra?.world_engine_non_story)return;
  const msg=selectionText(m);
+ const companion=party.test(msg)?partyContact(state,user):null;
+ const namesSeen=new Map();
+ const lines=contactLines(msg,line=>{
+   const hit=companion(line,floor);
+   if(hit)namesSeen.set(hit.id,hit);
+ });
  const player=state.actors.find(x=>x.name===user)?.id;
  for(const a of state.actors){
-  if(a.name===user||!a.name||!msg.includes(a.name))continue;
+  const companionHit=namesSeen.get(a.id);
+  if(a.name===user||!a.name||(!companionHit&&!msg.includes(a.name)))continue;
   const paired=state.facts.some(f=>f.floor===floor&&f.origin!=='sim'&&!f.retracted&&!f.pendingHistory&&!f.isFalse&&player&&
     !separateAt(f,a,state.actors.find(x=>x.id===player))&&
     [a.id,player].every(id=>state.grants.some(g=>g.factId===f.id&&g.actorId===id&&['ACTOR','WITNESS'].includes(g.sourceType))));
-  const evidence=msg.split(/[。！？\n]/).find(x=>x.includes(a.name)&&/(当面|握手|见面|对视|向你|对你|你与|你和|你面前|回复你|给你回|通话|互发|与你交谈|与你对话|相遇|正式交往|成为恋人)/.test(x)&&!/(听说|提到|想象|并未|没有|假如|如果)/.test(x));
-  if((paired||evidence)&&!l.contacts.some(x=>x.id===a.id))l.contacts.push({id:a.id,floor,source:paired?'共同亲历':'见面或通信'});
+  const evidence=lines.find(x=>x.includes(a.name)&&/(当面|握手|见面|对视|向你|对你|你与|你和|你面前|回复你|给你回|通话|互发|与你交谈|与你对话|相遇|正式交往|成为恋人)/.test(x)&&!/(听说|提到|想象|并未|没有|假如|如果)/.test(x));
+  // Keep the source floor for rollback. A pairing never masks a later
+  // independent encounter with stronger evidence for other consumers.
+  if((paired||evidence||companionHit)&&!l.contacts.some(x=>x.id===a.id&&
+      (!(paired||evidence)||x.source!=='正文同行')&&(!x.world||!companionHit?.world||x.world===companionHit.world))){
+   const contact={id:a.id,floor,source:paired?'共同亲历':evidence?'见面或通信':companionHit.source};
+   if(companionHit?.world)contact.world=companionHit.world;
+   l.contacts.push(contact);
+  }
  }
 }
-function hasContact(state,a,chat,user){
+function hasContact(state,a,chat,user,acceptRecorded){
  const l=life(state);
- if(l.contacts.some(x=>x.id===a.id))return true;
+ if(l.contacts.some(x=>x.id===a.id&&acceptRecorded(x)))return true;
  // Older saves do not carry contacts. Only use foreground evidence.
  if(a.lastSeenFloor===0&&!a.fromWorldbook&&!a.fromTable&&!a.fromLlm&&a.goal)return true;
  const recent=chat.slice(-30).filter(m=>m&&!m.extra?.is_hidden&&!m.extra?.world_engine_non_story);
@@ -367,7 +451,28 @@ function hasContact(state,a,chat,user){
 }
 export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,selectionText=plainCue){
  const visible=chat.slice(-30).map(m=>m&&!m.is_user&&m.role!=='user'&&!parallelFloor(m)?{mes:selectionText(m)}:null);
- const contacts=actions?.createContactIndex?.(state,visible,user,{separateAt});
+ const worldMatch=world=>world?world===env.world:!env.locked;
+ const acceptRecorded=x=>{
+  if(x.floor>floor)return false;
+  const time=state.clock?.timeline?.rows?.[x.floor];
+  const zone=typeof time==='number'?'当前世界':time?.world;
+  return (!zone||zone===env.world)&&(!x.world||x.world===env.world)&&
+   (x.source!=='正文同行'||worldMatch(x.world||zone));
+ };
+ const companions=new Map();
+ let companion;
+ const contactRows=visible.map((m,i)=>{
+  const at=chat.length-visible.length+i;
+  if(at>floor)return null;
+  if(!m||!party.test(m.mes))return m;
+  companion??=partyContact(state,user);
+  const other=contactLines(m.mes,line=>{
+    const hit=companion(line,at);
+    if(hit&&worldMatch(hit.world))companions.set(hit.id,hit);
+  });
+  return {mes:other.join('\n')};
+ });
+ const contacts=actions?.createContactIndex?.(state,contactRows,user,{separateAt,acceptRecorded});
  const cues=visible.slice(-16).flatMap(m=>m?m.mes.split(/(?<=[。！？!?])|\n/u):[]);
  const l=life(state),allow=new Set(names(p.allow));
  const tasks=new Map(), otherWorld=new Set(), seenNames=new Set(), duplicate=new Set(), hooks=new Map();
@@ -423,7 +528,8 @@ export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,
     &&!duplicate.has(a.name)&&!ambiguous.has(a.name)&&actions?.directErrand?.(a.name,user,recentCues,checked);
   const agreement=!liveGoal&&actions?.hasAgreement?.(a.name,cues);
   const goal=liveGoal||(agreement||errand?'履行近期约定':'')||hooks.get(a.id);
-  const known=!!errand||(contacts?contacts.has(a):hasContact(state,a,visible,user));
+  const companionHit=companions.get(a.id);
+  const known=!!errand||!!companionHit||(contacts?contacts.has(a):hasContact(state,a,contactRows,user,acceptRecorded));
   const trigger=lookup?.triggers.get(a.id);
   const permit=allow.has(a.name);
   // Only the addressee of the matching, actually delivered prerequisite can
@@ -452,7 +558,7 @@ export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,
    selected.push({...x,task,indirect,deadlineOnly,errandFloor:errand?.floor,score:x.score+Math.min(task.miss,5)*3,reasons:[...x.reasons,indirect?'限间接影响':permit?'指定':delivered?'消息已送达':errand?'直接约定':'熟人',task.goal]});
   }
    if(rank)screening.push({who:a.name,reason,source:errand?'正文约定':delivered?'消息已送达':trigger?.reason||
-     (liveGoal?'当前目标':agreement?'近期约定':task?.next?'待办行动':permit?'指定人物':''),
+     (companionHit?companionHit.source:liveGoal?'当前目标':agreement?'近期约定':task?.next?'待办行动':permit?'指定人物':''),
      evidenceFloor:errand?.floor??trigger?.at,excerpt:errand?.text});
   decisions.push(a.name+' · '+(reason||trigger?.reason||task.goal)+(task?.miss>=3?'（积压）':''));
  }
