@@ -120,7 +120,7 @@ const lookupWords={
  'we-copy-details':'存档进度不同 跨设备 无法推进 进度冲突 手机 电脑 旧档安全副本',
  timeline:'时间线 个人记忆 什么时候 第几天 等多久 谁知道了什么 时间锁 传闻',
  'we-ooc-mode':'全知 读心 串戏 讨论模式 看不到记忆 上帝视角','we-preview-out':'角色知道什么 遮罩',
- 'we-scene-echo':'正文没反应 带入正文 不影响正文 世界回响 自动回响','we-backfill-details':'失忆 漏记 漏了几楼 旧档补图',
+ 'we-scene-echo':'世界丰富度 token 旧限制 正文没反应 带入正文 不影响正文 世界回响 自动回响','we-backfill-details':'失忆 漏记 漏了几楼 旧档补图',
  'we-api-summary':'花钱 少花钱 省钱 省额度 免费 限额 多少钱','we-sim':'关闭后台 自动推进 档位 推演 频率',
  'we-graph-floor':'旧建图块 重写 换稿 切稿','we-diag-ops-box':'没建图 不建图 卡住 报错 发送失败 排查 反馈 复制日志 ep_delta'
 };

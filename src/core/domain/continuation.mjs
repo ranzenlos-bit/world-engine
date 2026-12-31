@@ -67,7 +67,8 @@ export function beginArchive(first, {validate,compare} = {}) {
     if(issues.length<8)issues.push({floor:count,code});
     blocked++;
   }
-  function add(line) {
+  function add(line, onBlocked) {
+    const before=blocked;
     checkEncoding(line);
     const row=parse(line);
     if(typeof row.mes!=='string'||typeof row.name!=='string'||typeof row.is_user!=='boolean'||
@@ -91,6 +92,8 @@ export function beginArchive(first, {validate,compare} = {}) {
         else { repairs.push(count);edit=i; }
       }
     }else if(issue)block(issue);
+    // Let the file reader index blocked rows without sending any text to diagnostics.
+    if(blocked!==before)onBlocked?.(count,issue==='display'||issue==='repair'?'ambiguous':issue);
     count++;choices+=Math.max(0,(row.swipes?.length||1)-1);
     return edit;
   }

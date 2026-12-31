@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.11';
+const PLUGIN_VERSION = 'v0.12.12';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -2097,6 +2097,7 @@ async function loadOperations() {
     import(coreUrl('./src/core/application/outline.mjs')),
     import(coreUrl('./src/core/application/rewind.mjs')),
     import(coreUrl('./src/core/application/calendar-display.mjs')),
+    import(coreUrl('./src/core/domain/prompt-budget.mjs')),
   ]);
 }
 
@@ -2113,7 +2114,7 @@ async function loadBookData(value) {
   return view.sources[embedded?0:1].usable;
 }
 
-function composeOperations(c,[service,host,app,advance,imports,fillApp,account,requests,planning,budgetUI,compat,editions,withdrawal,memory,time,actions,sources,bookUI,chronology,outlineTime,rewind,displayCalendar]) {
+function composeOperations(c,[service,host,app,advance,imports,fillApp,account,requests,planning,budgetUI,compat,editions,withdrawal,memory,time,actions,sources,bookUI,chronology,outlineTime,rewind,displayCalendar,promptBudget]) {
   const budget=requests.createBudgetService({
     store:account.createRequestStore(),settings,day:todayKey,save:persistSettings,reconcile:c.reconcileUsage,
   });
@@ -2205,7 +2206,7 @@ function composeOperations(c,[service,host,app,advance,imports,fillApp,account,r
     const block=c.graphMarkup(raw).match(/<ep_delta>[\s\S]*?<\/ep_delta\s*>/i);
     return block&&c.parseDelta(block[0]);
   });
-  return { displayCalendar, travel:rewind.createTravel(c,withdrawal.withdraw,publishChanges), captureVisit:host.captureVisit, capturePromptOpening:host.capturePromptOpening, chronology,outlineTime,bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
+  return { promptBudget, displayCalendar, travel:rewind.createTravel(c,withdrawal.withdraw,publishChanges), captureVisit:host.captureVisit, capturePromptOpening:host.capturePromptOpening, chronology,outlineTime,bookUI,previewCost:requests.previewCost,sources,actions,memory, pages, prune:withdrawal.prune,clock:time.createStoryClock(c,compat,pages,publishChanges),compat,withdraw:withdrawal.withdraw,reconstruct:withdrawal.reconstruct,start, fill, planning, budget, budgetUI, trigger, profileInputs:host.profileInputs, importData:imports.createImports(c,operations) };
 }
 
 const skippedSelection=new WeakMap();
@@ -2365,10 +2366,12 @@ function currentBridgeContext(coreMod) {
       policy: { mode: s.bridgeMode || 'auto', coopActive: false, yieldDeltaRule: false, parseHaroDelta: false, yieldFloorMask: false, skipHaroPrompts: false },
     };
   }
+  const ctx=ctxInfo();
   const env = c.detectHaroEnvironment({
     globalObj: globalThis,
     extSettings: extensionSettings(),
-    chatMetadata: ctxInfo()?.chatMetadata || null,
+    chatId: ctx?.chatId,
+    chatMetadata: ctx?.chatMetadata || null,
   });
   const policy = c.resolveBridgePolicy(s, env);
   return { env, policy };
@@ -2555,6 +2558,7 @@ function preserveRulePosition(list,watch){
   list.splice(candidate,1);
   list.splice(pos,0,item);
   watch.body=body;
+  promptRun?.promptMeter?.adjustRule(body);
   watch.positioned=true;
   watch.item=item;
   if(SCRIPT_MODE)issuedReminders.set(item,body);
@@ -3027,15 +3031,16 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
 
     // 3. 最后再注入【在场动态回响】【世界动态】与【本回合建图】（协作让渡时不再重复塞 <ep_delta>）
     const issued = [];
+    const meter=promptMeter(s,run,s.autoGraph&&!policy.yieldDeltaRule?c.buildDeltaRule():'',null,contextSize);
     try{
-      const blocks=worldBlocks(c,s,curState,perspective);
+      const blocks=worldBlocks(c,s,curState,perspective,meter);
       if(blocks.echo && c.injectSceneEcho(chat,blocks.echo))
         issued.push({name:c.SCENE_ECHO_ID, body:blocks.echo.trim()});
       if(blocks.feed && c.injectWorldFeed(chat,blocks.feed))
         issued.push({name:c.WORLDFEED_ID, body:c.buildWorldFeed(blocks.feed)});
     }catch(e){c.logger?.warn('simulate','注入失败',{name:e.name})}
 
-    if (s.autoGraph && !policy.yieldDeltaRule) {
+    if (s.autoGraph && !policy.yieldDeltaRule && meter.body('graph')) {
       const size=chat.length;
       const prior=owner&&nativeInsertions.get(owner);
       const prepared=lastUserTextFromList(chat);
@@ -3055,7 +3060,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
     if(!s.autoGraph||policy.yieldDeltaRule)noteRule(run,'初始规则',s.autoGraph?'协作让渡，未插入':'自动建图关闭，未插入');
     if (owner){
       const input=ctxInfo().chat?.at(-1);
-      nativeInsertions.set(owner,{epoch,issued,run,state:curState,input,text:msgText(input),slot:input?.swipe_id,
+      nativeInsertions.set(owner,{epoch,issued,run,meter,state:curState,input,text:msgText(input),slot:input?.swipe_id,
         list:chat,ruleRow:chat.find(m=>m?.is_system&&m.name===c.DELTA_RULE_ID)});
     }
 
@@ -3205,6 +3210,7 @@ function stopBeforeSend(data){
   try{checkAdditional(data,run,ctx)}catch{
     if(run?.delivery)display(()=>core?.logger?.warn('interceptor','未完成追加记忆检查，请核对本轮发送情况'));
   }
+  if(data?.type==='normal'&&!data.dryRun&&!data.quiet&&!data.isQuiet)notePromptUsage(run,data.messages,true);
   if(!run?.pendingStop || !Array.isArray(data?.messages) || !run.matches(ctx) ||
      run.epoch!==simulationEpoch || run.chatId!==ctx?.chatId || !settings().apply)return;
   if(!data.messages.some(m=>run.pendingStop.has(m) && run.pendingStop.get(m)===m.content))return;
@@ -3339,6 +3345,119 @@ function repeatCatgod({key,rows},messages,ctx,run,epoch){
      scope.outgoing!==scope.user.content)return null;
   return {...scope,repeated:true,issued:rows.map(x=>x.item)};
 }
+// Per-generation accounting is independent of graph creation and paid operations.
+// Only aggregate counts survive generation; a visit change invalidates the view.
+const promptUsage = new WeakMap();
+function getPromptUsage(){
+  const ctx=ctxInfo(), snapshot=promptUsage.get(ctx?.chatMetadata);
+  return snapshot && snapshot.chatId===ctx?.chatId && snapshot.visit(ctx) ? snapshot.report : null;
+}
+function localPromptCounter(ctx) {
+  // getTokenCount(Async) in ST may call the server. Only use an explicitly
+  // local, synchronous tokenizer for the actual model, never a generic API.
+  try {
+    const tok=ctx?.localTokenizer, cc=ctx?.chatCompletionSettings;
+    if(!tok || tok.local!==true)return;
+    const model=ctx?.getTokenizerModel?.();
+    if(!model || tok.model!==model || typeof tok.encode!=='function' ||
+       (cc?.chat_completion_source==='custom' && cc.custom_model!==model))return;
+    return text=>tok.encode(text)?.length;
+  }catch { return; }
+}
+function promptMeter(s,run,rule,frame,inputLimit,messages) {
+  const ctx=ctxInfo(),cc=ctx?.chatCompletionSettings;
+  const meter=commands.promptBudget.createPromptBudget({
+    preferences:peekChatStore()?.livingPrefs||{},density:s.echoDensity,
+    localCount:localPromptCounter(ctx),context:Number(cc?.openai_max_context),
+    output:Number(cc?.openai_max_tokens),inputLimit:Number(inputLimit),
+  });
+  if(messages)meter.accountForHost(messages);
+  if(rule)meter.take('graph',frame?core.catgod.ruleText(rule):rule);
+  if(run)run.promptMeter=meter;
+  return meter;
+}
+function notePromptUsage(run,list,verified=false){
+  try{
+    const ctx=ctxInfo(),meter=run?.promptMeter;
+    if(!meter||run!==promptRun||!Array.isArray(list)||run.type!=='normal'||previewFixture||
+       run.stopping||run.pendingStop||!ctx?.chatMetadata||ctx.chat===list||ctx.chatId!==run.chatId||
+       run.owner!==ctx.chatMetadata||!run.matches(ctx)||simulationEpoch!==run.epoch)return;
+    const user=list.findLast(m=>m?.role==='user'&&!m.injected);
+    if(!user)return;
+    if(verified){
+      const anchor=run.usageAnchor;
+      if(!anchor||anchor.input!==ctx.chat.at(-1)||anchor.slot!==anchor.input?.swipe_id||
+         anchor.text!==msgText(anchor.input)||anchor.user!==user||anchor.content!==user.content||anchor.list!==list&&anchor.length!==list.length)return;
+    }else{
+      const input=ctx.chat.at(-1);
+      run.usageAnchor={input,slot:input?.swipe_id,text:msgText(input),list,user,content:user.content,length:list.length};
+    }
+    const report=meter.report(list,verified,run.ruleWatch?.body);
+    report.floor=ctx.chat.length;
+    promptUsage.set(ctx.chatMetadata,{report,chatId:run.chatId,visit:run.matches});
+  }catch { /* reporting cannot block a reply */ }
+}
+// ST can keep is_system dynamic entries as assistant rows, optionally
+// prepending the extension's exact name. A label alone is never proof.
+function matchingPromptRows(messages,key,body) {
+  if(!body)return [];
+  const name=key==='scene'?core.SCENE_ECHO_ID:key==='world'?core.WORLDFEED_ID:null;
+  return messages.filter(m=>m && (m.role==='system'||name&&m.role==='assistant') &&
+    !m.tool_calls&&!m.tool_call_id&&!m.images?.length&&!m.media?.length&&
+    (m.content===body || name&&m.content===name+': '+body));
+}
+function reconcileNativeBudget(meter,messages,frame,run){
+  // Only remove our complete, unique system blocks. Never touch player text,
+  // a merged message or a tool argument. The graph rule has first claim.
+  meter.clearLate();
+  const owned=new Map();
+  for(const key of ['graph','world','scene']){
+    const body=meter.body(key);
+    if(!body)continue;
+    if(key==='graph'&&frame)meter.adjustRule(core.catgod.ruleText(core.buildDeltaRule()));
+    const rows=matchingPromptRows(messages,key,meter.body(key));
+    if(rows.length===1)owned.set(key,rows[0]);
+  }
+  meter.accountForHost(messages,new Set(owned.values()));
+  meter.trim((key,body,smaller)=>{
+    const row=owned.get(key),i=messages.indexOf(row);
+    if(!row||i<0||Object.isFrozen(messages)||Object.isSealed(messages))return false;
+    if(smaller){
+      if(!Object.getOwnPropertyDescriptor(row,'content')?.writable)return false;
+      row.content=row.content.slice(0,-body.length)+smaller;
+      const moved=movedCatgod.get(row);
+      if(moved){moved.content=smaller;moved.item={...moved.item,body:smaller};}
+    }else messages.splice(i,1);
+    const stage=run?.feedback;
+    if(stage&&key!=='graph'){
+      if(key==='scene'){
+        stage.echo=smaller;
+        stage.rows=stage.rows.filter(r=>smaller.split('\n').includes('来自'+r.source+'的'+r.channel+'（可自然体现）：'+r.text));
+      }else stage.feed='';
+      stage.used=stage.echo.length+stage.feed.length;
+    }
+    return true;
+  });
+}
+function takeSupplement(meter,key,body){
+  if(!meter||!body)return false;
+  if(meter.usedChars+body.length>meter.maxChars){meter.reasons.add('budget');return false;}
+  return meter.take(key,body);
+}
+function countedCastTurns(chat) {
+  // Rebuild from selected story slots. Preview, reroll and repeated callbacks
+  // have no cursor to advance, and an abandoned branch cannot spend a slot.
+  let n=0;
+  for(let i=1;i<chat.length;i++){
+    const m=chat[i];
+    if(!m||m.is_user||m.role==='user'||m.is_system||m.role==='system'||m.role==='tool'||
+       m.extra?.is_hidden||m.extra?.isSmallSys||m.extra?.tool_invocations?.length||
+       !msgText(m).trim()||m.extra?.world_engine_non_story)continue;
+    if(chat[i-1]?.is_user||chat[i-1]?.role==='user')n++;
+  }
+  return n;
+}
+
 const feedbackUsage=new WeakMap();
 // Use only the remaining scene budget. Never replace existing echoes or add a
 // second copy when the host already supplied the material.
@@ -3351,6 +3470,9 @@ function finalFeedback(messages,run){
      !run.matches(ctx)||run.epoch!==simulationEpoch||run.chatId!==ctx.chatId||
      stage.input!==ctx.chat.at(-1)||stage.text!==msgText(stage.input)||!settings().sceneEchoInject)return;
   const sent=messages.filter(m=>m?.role==='system'&&typeof m.content==='string').map(m=>m.content);
+  for(const [key,body] of [['scene',stage.echo],['world',stage.feed]]){
+    if(body&&!sent.includes(body)&&matchingPromptRows(messages,key,body).length===1)sent.push(body);
+  }
   const rows=stage.echo&&sent.includes(stage.echo.trim())?stage.rows:[];
   feedbackUsage.set(run.owner,sent.filter(t=>t===stage.echo||t===stage.feed||t===stage.offer?.body).reduce((n,t)=>n+t.length,0));
   const asked=stage.offer&&sent.includes(stage.offer.body)?stage.offer.row:null;
@@ -3375,7 +3497,7 @@ function addPersonalShots(c,s,state,perspective,messages,frame,plan) {
   const store=ctx.chatMetadata?.[CHAT_KEY];
   const p=c.preferences({...store});
   const used=run.feedback?.used||0;
-  const total=Number(p.budget)||c.ECHO_MODES[s.echoDensity]?.maxChars||c.ECHO_MODES.standard.maxChars;
+  const total=run.promptMeter?.maxChars||Number(p.budget)||c.ECHO_MODES[s.echoDensity]?.maxChars||c.ECHO_MODES.standard.maxChars;
   const projection=correctionsFor(state,perspective.actorIds);
   if(projection?.omitDigest)return;
   const line=commands.memory.personalShots(c,state,perspective,messages,{
@@ -3384,7 +3506,9 @@ function addPersonalShots(c,s,state,perspective,messages,frame,plan) {
   if(!line)return;
   const boundary=state.living?.boundary;
   if(boundary?.env && c.restriction(line,{...boundary,p}))return;
+  if(!takeSupplement(run.promptMeter,'shots',line))return;
   const added=placeReminder(c,messages,frame,line);
+  if(!added)run.promptMeter.forget('shots');
   if(added){
     issuedReminders.set(added,line);plan.shotSize=line.length;
     run.delivery.watch=commands.memory.watchPrompt(messages);
@@ -3405,21 +3529,24 @@ function remind(c,s,plan,ids,messages,frame){
   });
   const chat=ctxInfo().chat,input=lastUserTextFromList(chat);
   const past=store?.storyTrips?.length?commands.travel.personal(store,ids,input):'';
-  const raw=commands.memory.reminder(c,store,s,ids,messages,store?.storyTrips?.length?selectedHistory(chat):chat,input,used,selected,story,
+  const meter=promptRun?.promptMeter;
+  const scoped=meter?{state:store?.state,livingPrefs:{...store?.livingPrefs,budget:meter.maxChars}}:store;
+  const raw=commands.memory.reminder(c,scoped,s,ids,messages,store?.storyTrips?.length?selectedHistory(chat):chat,input,used,selected,story,
     option?.body||(past&&(!stage?.scene||stage.scene.clean(past))?past:''),stage?.scene);
   const body=raw&&s.apply?correctionsFor(store?.state,ids)?.revise(raw)??raw:raw;
-  if(!body)return;
+  if(!takeSupplement(meter,'reminder',body))return;
   const added=placeReminder(c,messages,frame,body);
+  if(!added)meter.forget('reminder');
   if(added){
     issuedReminders.set(added,body);
     if(option&&body===c.SCENE_ECHO_MARK+option.body)stage.offer={body,row:{...option.row}};
   }
 }
 
-function worldBlocks(c,s,state,perspective){
+function worldBlocks(c,s,state,perspective,meter){
   const chat=selectedHistory(ctxInfo()?.chat||[]), floor=chat.length-1;
-  const p=c.preferences({...chatStore()}), mode=['compact','standard','detailed'].includes(s.echoDensity)?s.echoDensity:'standard';
-  const cap=Number(p.budget)||({compact:2000,standard:6000,detailed:12000})[mode];
+  const p=c.preferences({...chatStore()}),mode=meter.mode,cap=meter.maxChars;
+  const castReport={};
   const ids=perspective?.actorIds||[],user=currentUserName(),input=chat.at(-1);
   const original=state;
   // The host can build a preview before announcing a generation. Project all
@@ -3446,6 +3573,7 @@ function worldBlocks(c,s,state,perspective){
     (ids.length ? c.maskText(state,text,ids,{observedPlace,view:knowledge}).text : '');
   if(commands.pages.waiting(chatStore(),chat)||commands.pages.local(chatStore()).fault)return {echo:'',feed:''};
   let echo='',feed=s.worldFeedInject?visible(chatSummary()||state?.worldDigest||''):'';
+  if(!state&&feed&&!takeSupplement(meter,'world',c.buildWorldFeed(feed)))feed='';
   if(state){
     const l=c.life(state);
     const projection=s.apply?correctionsFor(original,ids):null;
@@ -3457,13 +3585,19 @@ function worldBlocks(c,s,state,perspective){
     if(state.facts.some(f=>f.isSecret&&f.content&&feed.includes(f.content)))feed='';
     // An address is not proof of physical presence or delivery.
     if(!perspective?.provisional&&s.sceneEchoInject && (ids.length || s.worldFeedOmniscient || publicOnly)){
-      const raw=c.buildSceneEcho(state,{scene,presentActorIds:ids,focusPlaceId:place,userActorId:c.resolveActorId(state,currentUserName()),currentFloor:floor,mode,maxChars:cap,recentText:chat.slice(-2).map(msgText).join('\n').slice(0,4000)});
+      const raw=c.buildSceneEcho(state,{scene,presentActorIds:ids,focusPlaceId:place,userActorId:c.resolveActorId(state,currentUserName()),currentFloor:floor,mode,maxChars:cap,
+        castReport,castFits:text=>meter.fits('scene',text),castTurn:countedCastTurns(chat),
+        castInput:input?.is_user&&!input.is_system&&!input.extra?.is_hidden?msgText(input):'',
+        recentText:chat.slice(-2).map(msgText).join('\n').slice(0,4000)});
       const exRaw=readExpectRawReadOnly();
       const guideFn=exRaw?.items?.length&&expectSuite?.guide?(lines,info)=>expectSuite.guide.apply(lines,info):null;
       const content=c.visiblePack(state,p,chat,placeName,present,visible(raw.replace(c.SCENE_ECHO_MARK,''),place),'',cap-c.SCENE_ECHO_MARK.length,commands.actions,user,scene,guideFn);
       if(content)echo=c.SCENE_ECHO_MARK+(corrected?corrected(content):content);
     }
-    if(echo.includes(feed)||echo.length+c.buildWorldFeed(feed).length>cap)feed='';
+    if(castReport.omitted>0)meter.reasons.add('rotation');
+    echo=meter.fitScene(echo,castReport.actorLines);
+    if(echo&&(echo.length>cap||!meter.take('scene',echo,castReport.actorLines)))echo='';
+    if(echo.includes(feed)||!takeSupplement(meter,'world',c.buildWorldFeed(feed)))feed='';
     if(promptRun&&promptRun.matches(ctxInfo())&&promptRun.epoch===simulationEpoch&&input){
       let option;
       if(s.sceneEchoInject&&ids.length&&!projection?.omitDigest&&p.parallel!=='native'){
@@ -3496,6 +3630,7 @@ function insertPromptSystem(messages, text, marker) {
   const msg = { role: 'system', content: body };
   if (idx >= 0) messages.splice(idx, 0, msg);
   else messages.push(msg);
+  if(SCRIPT_MODE)issuedReminders.set(msg,body);
   return msg;
 }
 
@@ -3525,10 +3660,10 @@ function offerOutline(c,s,messages,frame,run,eventData){
        !messages.some(m=>m?.role==='user'&&!m.injected&&typeof m.content==='string'&&m.content.includes(input.trim())))return;
     const line=expectSuite.outline.prompt(input);
     if(!line||messages.some(m=>m?.role==='system'&&m.content===line))return;
-    const cap=Number(peekChatStore()?.livingPrefs?.budget)||({compact:2000,standard:6000,detailed:12000})[s.echoDensity]||6000;
-    if((run.feedback?.used||0)+line.length>cap)return;
+    if(!takeSupplement(run.promptMeter,'outline',line))return;
     const added=placeReminder(c,messages,frame,line);
     if(added)issuedReminders.set(added,line);
+    else run.promptMeter.forget('outline');
   }catch{/* A missing or incompatible outline must not interrupt the user's message. */}
 }
 
@@ -3638,8 +3773,10 @@ async function runScriptModePromptStage(messages,eventData,previous) {
     return;
   }
   const issued = [];
+  const requestedRule=s.autoGraph&&!policy.yieldDeltaRule?c.buildDeltaRule():'';
+  const meter=promptMeter(s,run,requestedRule,frame,null,messages);
   try{
-    const blocks=worldBlocks(c,s,curState,perspective);
+    const blocks=worldBlocks(c,s,curState,perspective,meter);
     if (frame) {
       issued.push({body:blocks.echo}, {body:c.buildWorldFeed(blocks.feed)});
     } else {
@@ -3648,7 +3785,7 @@ async function runScriptModePromptStage(messages,eventData,previous) {
     }
   }catch(e){c.logger?.warn('simulate','发送前注入失败',{name:e.name})}
 
-  const rule = s.autoGraph && !policy.yieldDeltaRule ? c.buildDeltaRule() : '';
+  const rule = meter.body('graph') ? requestedRule : '';
   if (rule) {
     if (frame) issued.push({body:rule, rule:true});
     else insertPromptSystem(messages, rule, '【本回合建图】');
@@ -3659,10 +3796,11 @@ async function runScriptModePromptStage(messages,eventData,previous) {
   offerOutline(c,s,messages,frame,run,eventData);
 
   Object.assign(report, graphRuleCheck(messages, rule));
-  noteRule(generation,'脚本提示词',rule?measuredRule(report.ruleCheck):s.autoGraph?'协作让渡，未插入':'自动建图关闭，未插入');
+  noteRule(generation,'脚本提示词',meter.reasons.has('noGraphRoom')?'空间不足，未加入建图规则与可选资料':rule?measuredRule(report.ruleCheck):s.autoGraph?'协作让渡，未插入':'自动建图关闭，未插入');
   s.lastReport = report;
   try { bindRuleCheck(generation, messages, rule, report, 'script',
     !frame && report.ruleCheck==='system' ? {} : null); } catch { /* diagnostics only */ }
+  if(generation)notePromptUsage(generation,messages);
   paintReport();
 }
 
@@ -3708,7 +3846,7 @@ async function onChatCompletionPromptReady(eventData) {
   const owner = ctxInfo()?.chatMetadata, epoch = simulationEpoch, run=promptRun;
   const pending=nativeInsertions.get(owner)||repeatCatgod(previous,messages,ctxInfo(),run,epoch);
   if (!s.interceptorEnabled && !pending?.issued.length) return;
-  let observe;
+  let observe,reportUsage=false;
   try {
     const c = await loadCore();
     if (run!==promptRun || (run && !run.matches(ctxInfo())) || epoch !== simulationEpoch || owner !== ctxInfo()?.chatMetadata) return;
@@ -3724,9 +3862,10 @@ async function onChatCompletionPromptReady(eventData) {
     if(pending?.epoch===simulationEpoch){
       const disabled=item=>!item.rule&&(item.name===c.SCENE_ECHO_ID?!s.sceneEchoInject:!s.worldFeedInject);
       const invalid=aux||offstage||!eligible;
-      if(!pending.repeated)for(let i=messages.length-1;i>=0;i--){
-        const m=messages[i];
-        if(m?.role==='system'&&pending.issued.some(b=>!b.rule&&b.body===m.content&&(invalid||disabled(b))))messages.splice(i,1);
+      if(!pending.repeated)for(const b of pending.issued){
+        if(b.rule||!invalid&&!disabled(b))continue;
+        const found=matchingPromptRows(messages,b.name===c.SCENE_ECHO_ID?'scene':'world',b.body);
+        if(found.length===1)messages.splice(messages.indexOf(found[0]),1);
       }
       pending.issued=pending.issued.filter(item=>item.rule||!invalid&&!disabled(item));
       if(invalid&&run)delete run.feedback;
@@ -3737,7 +3876,7 @@ async function onChatCompletionPromptReady(eventData) {
           let echo='',feed='';
           try{
             const state=activeState();
-            const visible=worldBlocks(c,s,state,state&&frontPerspective(c,s,state));
+            const visible=worldBlocks(c,s,state,state&&frontPerspective(c,s,state),promptMeter(s,null,s.autoGraph&&!policy.yieldDeltaRule?c.buildDeltaRule():'',frame));
             echo=visible.echo.trim();
             feed=c.buildWorldFeed(visible.feed);
           }catch{ /* omit on failure */ }
@@ -3766,6 +3905,16 @@ async function onChatCompletionPromptReady(eventData) {
       (!pending.repeated || frame)
       ? pending.issued.find(b => b.rule)?.body : null;
     const active = run && run.type==='normal' && run.owner===owner && run.epoch===epoch && !run.stopping;
+    if(active&&!eventData?.quiet&&!eventData?.isQuiet){
+      const meter=(eligible&&pending?.meter)||run.promptMeter||
+        promptMeter(s,run,rule||'',frame);
+      reconcileNativeBudget(meter,messages,frame,run);
+      reportUsage=true;
+      if(meter.reasons.has('noGraphRoom')){
+        delete run.ruleWatch;
+        noteRule(run,'本轮预算','空间不足，未加入建图规则与可选资料');
+      }
+    }
     const watchOnly = active && !pending && !run.ruleWatch && s.autoGraph && !policy.yieldDeltaRule &&
       !pendingGenReport && !eventData?.quiet && !eventData?.isQuiet;
     // A second prompt-ready pass also rebuilds the mask report. Retain the
@@ -3776,7 +3925,7 @@ async function onChatCompletionPromptReady(eventData) {
       prior.input===ctxInfo()?.chat?.at(-1) && prior.slot===prior.input.swipe_id &&
       prior.text===msgText(prior.input) && prior.state===activeState() &&
       messages.includes(prior.user) && prior.outgoing===prior.user.content;
-    const expected = rule || (repeat ? prior.body : watchOnly ? c.buildDeltaRule() : null);
+    const expected = run?.promptMeter?.reasons.has('noGraphRoom') ? null : rule || (repeat ? prior.body : watchOnly ? c.buildDeltaRule() : null);
     if(repeat)observe={repeat:prior};
     const check = graphRuleCheck(messages, expected);
     noteRule(run,'提示词就绪',measuredRule(check.ruleCheck));
@@ -3880,6 +4029,7 @@ async function onChatCompletionPromptReady(eventData) {
         }else bindRuleCheck(run,messages,observe.body,s.lastReport,observe.origin,observe.proof);
       } catch { /* diagnostics only */ }
     }
+    if(reportUsage)notePromptUsage(run,messages);
   }
 }
 
@@ -4871,6 +5021,50 @@ async function checkNotice(manual=false){
  }).catch(()=>manual?'更新检查失败，可直接前往社区。':'').finally(()=>{checkingNotice=null});
  return checkingNotice;
 }
+// The global echo density is a read-only fallback until this chat chooses a tier.
+const WORLD_TIERS = Object.freeze({
+  light: ['轻量',5000], standard: ['标准',10000], rich: ['丰富',20000], immersive: ['沉浸',30000],
+});
+function worldTierName(p, density) {
+  return Object.hasOwn(WORLD_TIERS,p?.richness) ? p.richness :
+    density==='compact' ? 'light' : density==='detailed' ? 'rich' : 'standard';
+}
+function worldAmount(n) {
+  return Number.isFinite(n)&&n>=0 ? Math.ceil(n).toLocaleString('en-US') : '—';
+}
+function renderWorldUsage(root,report) {
+  const target=root.find('#we-world-use');
+  if(!report || !Object.hasOwn(WORLD_TIERS,report.richness) || !Number.isFinite(report.used)) {
+    target.text('这个聊天还没有本轮用量记录。发送一次正文后，可以在这里查看。');
+    return;
+  }
+  const [tier,cap]=WORLD_TIERS[report.richness];
+  const amount=worldAmount(report.used);
+  const reasons={
+    context:'留出正文的回复空间后，能带入的内容较少。',
+    noGraphRoom:'剩余空间放不下完整建图规则，这次未加入规则和人物近况。',
+    budget:'受本档上限影响，已精简部分内容。',
+    legacy:'本聊天仍沿用旧版的字符限制。',
+    rotation:'这次放不下所有人的近况，部分人物会轮换带入。',
+    unknown:'无法确定剩余空间，已减少补充内容。',
+    unverified:'未能核实最终请求，按发送前整理的内容统计。',
+    partial:'有些提示未送达，实际用量可能不同。',
+  };
+  const why=[...new Set(Array.isArray(report.reasons)?report.reasons:[])].filter(k=>Object.hasOwn(reasons,k));
+  const labels={graph:'建图规则',scene:'场景回响',actors:'在场人物',world:'世界动态',shots:'分镜',reminder:'提醒',outline:'剧情大纲',other:'其他提示'};
+  const detail=Object.entries(labels).filter(([k])=>Number.isFinite(report.parts?.[k])&&report.parts[k]>0)
+    .map(([k,title])=>'<li><span>'+title+'</span><b>'+worldAmount(report.parts[k])+' token</b></li>').join('');
+  const floor=Number.isSafeInteger(report.floor)&&report.floor>=0?'第 '+report.floor+' 楼 · ':'';
+  const expanded=target[0]?.querySelector?.('details')?.open;
+  target.html('<div class="we-use-summary"><span>'+floor+tier+'档</span><strong>'+
+    (report.estimated?'预计补充 ':'补充 ')+amount+' token</strong></div>'+
+    '<div class="we-use-cap">插件本轮上限 '+worldAmount(report.limit??cap)+' token'+(report.estimated?' · 本地估算':'')+'</div>'+
+    why.map(k=>'<div class="we-use-why">'+reasons[k]+'</div>').join('')+
+    '<details'+(expanded?' open':'')+'><summary>用量明细与说明</summary>'+
+    (detail?'<ul>'+detail+'</ul>':'')+'<p>这里只统计伪世界为这次正文补充的提示。聊天记录、角色卡和其他插件另计。'+
+    (report.estimated?'已留出余量，估算结果可能与模型实际用量不同。':'')+'费用以服务商账单为准。</p></details>');
+}
+
 const TEMPLATE = `
   <div class="we-panes">
     <div class="we-pane" data-tab="overview">
@@ -5194,6 +5388,7 @@ const TEMPLATE = `
             </div>
           </div>
         </div>
+        <div id="we-life-bar"></div>
         <div id="we-browser-list" class="we-browser-list"><div class="we-empty">当前还没有图谱数据。</div></div>
       </div>
       <div class="we-card">
@@ -5216,6 +5411,24 @@ const TEMPLATE = `
               <input type="file" id="we-copy-result" hidden aria-label="选择需要核验的副本">
             </div>
             <div class="we-box" id="we-copy-status" role="status" aria-live="polite" style="white-space:pre-line"></div>
+            <section id="we-copy-review" aria-label="逐楼核对选稿" hidden>
+              <div class="we-cr-nav">
+                <button type="button" id="we-copy-prev" class="menu_button">上一处</button>
+                <strong id="we-copy-current" aria-live="polite"></strong>
+                <button type="button" id="we-copy-next" class="menu_button">下一处</button>
+              </div>
+              <div id="we-copy-kind"></div>
+              <div id="we-copy-evidence"></div>
+              <p id="we-copy-advice"></p>
+              <button type="button" id="we-copy-reveal" aria-expanded="false" aria-controls="we-copy-compare" class="menu_button" hidden>查看差异片段（可能剧透）</button>
+              <div id="we-copy-compare" hidden>
+                <div class="we-cr-pair">
+                  <div><b>存档正文</b><div id="we-copy-a" class="we-cr-line" dir="auto"></div></div>
+                  <div><b>选中的候选稿</b><div id="we-copy-b" class="we-cr-line" dir="auto"></div></div>
+                </div>
+                <div class="we-note">高亮从首处到末处差异，长段只显示开头。· 表示空格，↵ 表示换行，∅ 表示此处缺字。</div>
+              </div>
+            </section>
             <div class="we-row" style="flex-wrap:wrap">
               <button type="button" id="we-copy-save" class="menu_button we-btn-primary" disabled>下载续玩副本</button>
               <button type="button" id="we-copy-repair" class="menu_button we-btn-primary" hidden disabled>确认修复选稿编号并下载副本</button>
@@ -5536,6 +5749,24 @@ const TEMPLATE = `
         <h4>世界推进（独立任务 · 副 API）</h4>
         ${sw('we-sim', '启用后台推进', '按设定节奏推演视野之外其他角色的动态（自动与手动共用所选档位）')}
         ${sw('we-scene-echo', '遇人/入地自动回响（0 调用）', '发言前把外界风声、高潮暗线伏笔与在场动态注入提示词，驱动正文自然呼应')}
+        <section id="we-richness" aria-labelledby="we-richness-title">
+          <div class="we-rich-title"><strong id="we-richness-title">世界丰富度</strong><span>仅本聊天</span></div>
+          <p>选一档，控制伪世界每次给正文补充多少内容。数字是上限，按需使用。</p>
+          <div id="we-echo-density" class="we-rich-options" role="group" aria-label="每轮补充上限，单位 token">
+            ${Object.entries(WORLD_TIERS).map(([key,[label,cap]])=>'<button type="button" id="we-rich-'+key+'" aria-pressed="false"><strong>'+label+'</strong><span>'+worldAmount(cap)+' token</span></button>').join('')}
+          </div>
+          <div id="we-richness-state" role="status"><output id="we-l-budget" aria-label="本聊天预算提示"></output></div>
+          <div id="we-richness-confirm" hidden>
+            <p id="we-richness-question" role="status"></p>
+            <div><button type="button" id="we-richness-apply" aria-describedby="we-richness-question">确认切换</button>
+            <button type="button" id="we-richness-cancel">保持原设置</button></div>
+          </div>
+          <details><summary>人物近况怎样带入正文？</summary>
+            <p>开启场景回响后，在场人物的近况会随对话一起发给 AI。谁会开口、做什么，要看当时的剧情。</p>
+            <p>有合适的近况时，尽量每人带一句，再给重点人物补细节。空间不足会优先保留重点人物，其他人轮换。</p>
+            <p>这不会多发一次请求。附带的文字多了，输入费用可能增加。在「运行状态」里可以查看最近一次用量。</p>
+          </details>
+        </section>
         ${sw('we-feed', '把【世界动态】注入提示词', '将最新世界摘要附在当前轮用户输入前')}
         ${sw('we-feed-omni', '【世界动态】以旁白全知视角透出', '开启后跳过防全知遮罩，便于 AI 知道后台伏笔')}
         <div class="we-row">
@@ -5553,14 +5784,6 @@ const TEMPLATE = `
             <option value="4">4 轮最近完整正文（推荐：不腰斩长正文结尾）</option>
             <option value="6">6 轮最近完整正文（连续性强，适合长剧情）</option>
             <option value="8">8 轮最近完整正文（超深溯源，仅大额度推荐）</option>
-          </select>
-        </div>
-        <div class="we-row">
-          <label for="we-echo-density" class="we-label">后台回响注入篇幅</label>
-          <select id="we-echo-density" class="text_pole">
-            <option value="compact">紧凑（≤ 2,000 字，保底各渠道基本动向）</option>
-            <option value="standard">标准（≤ 6,000 字，推荐：各渠道独立配额＋演进人设）</option>
-            <option value="detailed">详尽（≤ 12,000 字，充分承接人物成长与宏观大局）</option>
           </select>
         </div>
         <div id="we-sim-deep-opts" class="we-box" style="display:none;margin-bottom:8px">
@@ -5606,7 +5829,6 @@ const TEMPLATE = `
           <label>剧情锁<select id="we-l-lock" class="text_pole"><option value="auto">自动</option><option value="on">锁定</option><option value="off">已离开副本</option></select></label>
           <label>信息渠道<select id="we-l-genre" class="text_pole"><option value="auto">按设定</option><option value="local">本地</option><option value="modern">现代</option><option value="fantasy">奇幻</option><option value="space">星际</option></select></label>
           <label>卡内事件<select id="we-l-parallel" class="text_pole"><option value="coop">协同</option><option value="native">原卡优先</option><option value="off">独立</option></select></label>
-          <label>正文总预算（字符，0 跟随密度）<input id="we-l-budget" class="text_pole" type="number" min="0"></label>
           <pre class="we-note" id="we-l-audit" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>
         <label class="we-field">本档计轮方式<select id="we-cadence-mode"><option value="standard">标准</option><option value="relaxed">宽松（兼容正文美化）</option></select></label>
         <div id="we-revision" class="we-note" hidden></div>
@@ -5754,7 +5976,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.11</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.12</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -5768,6 +5990,9 @@ const TEMPLATE = `
       <div class="we-card">
         <h4>运行状态</h4><div class="we-note" id="we-runtime-summary"></div>
         <div id="we-status" class="we-kv-list"><div class="we-empty">（加载中）</div></div>
+        <section id="we-world-usage" aria-label="最近一次正文补充用量"><strong>最近一次正文 · 伪世界用量</strong>
+          <div id="we-world-use"></div>
+        </section>
       </div>
       <div class="we-card">
         <h4>最近一次建图</h4>
@@ -5998,7 +6223,7 @@ function bindCorrections(root){
   return {refresh,clear};
 }
 async function buildPanel() {
-  const [c, graphUi, avatarUi, backfillUi, graphTools, recap, recapUi, storyPages] = await Promise.all([
+  const [c, graphUi, avatarUi, backfillUi, graphTools, recap, recapUi, storyPages, lifeEvidence] = await Promise.all([
     loadCore(),
     import(coreUrl('./src/ui/graph_canvas.mjs')),
     import(coreUrl('./src/ui/avatars.mjs')),
@@ -6007,16 +6232,60 @@ async function buildPanel() {
     import(coreUrl('./src/core/application/reflections.mjs')),
     import(coreUrl('./src/ui/reflections.mjs')),
     import(coreUrl('./src/ui/star-reader.mjs')),
+    import(coreUrl('./src/core/knowledge.mjs')),
   ]);
   const $ = jQuery;
   const $root = $(TEMPLATE);
   const s = settings();
 
   let preview;
-  const fields=['romance','protect','mutable','historyOnly','allow','protected','allowDeath','preserve','world','ratio','lock','genre','parallel','budget','warm'];
+  const fields=['romance','protect','mutable','historyOnly','allow','protected','allowDeath','preserve','world','ratio','lock','genre','parallel','warm'];
   const flag=k=>['romance','protect','mutable','historyOnly','allowDeath','warm'].includes(k);
   const field=k=>$root.find(k==='warm'?'#we-sim-allow-warmup':'#we-l-'+k);
+  // Keep confirmation bound to the same chat visit and original legacy setting.
+  let changingTier=null;
+  const renderTier=(note='')=>{
+    const p=peekChatStore()?.livingPrefs;
+    const tier=worldTierName(p,s.echoDensity);
+    const legacy=Number(p?.budget)>0;
+    const available=!!ctxInfo()?.chatId&&!!hostMetadata()&&!previewFixture;
+    if(changingTier&&!changingTier.live())changingTier=null;
+    for(const key of Object.keys(WORLD_TIERS)){
+      $root.find('#we-rich-'+key).attr('aria-pressed',String(tier===key))
+        .toggleClass('we-rich-next',changingTier?.key===key).prop('disabled',!available||tier===key);
+    }
+    const old=legacy?'旧设置仍生效，部分提示还受 '+worldAmount(Number(p.budget))+' 字符限制。':'';
+    $root.find('#we-l-budget').text(!available?'打开聊天后即可设置。':note+old);
+    $root.find('#we-richness-confirm').prop('hidden',!changingTier);
+    const target=changingTier&&WORLD_TIERS[changingTier.key];
+    $root.find('#we-richness-question').text(target?
+      '换到'+target[0]+'档后，'+(legacy?'本聊天原有的 '+worldAmount(Number(p.budget))+' 字符限制会解除。':'')+
+      '伪世界每轮最多补充 '+worldAmount(target[1])+' token，输入费用可能增加。':'');
+  };
+  for(const key of Object.keys(WORLD_TIERS))$root.find('#we-rich-'+key).on('click',()=>{
+    const ctx=ctxInfo(),store=peekChatStore(),p=store?.livingPrefs,epoch=simulationEpoch;
+    const tier=worldTierName(p,s.echoDensity),legacy=p?.budget;
+    if(!ctx?.chatId||!hostMetadata()||previewFixture||tier===key)return;
+    const visit=commands.captureVisit(ctx);
+    changingTier={key,live:()=>currentBoot()&&!previewFixture&&simulationEpoch===epoch&&visit(ctxInfo())&&
+      peekChatStore()===store&&store?.livingPrefs===p&&p?.budget===legacy&&worldTierName(p,s.echoDensity)===tier};
+    renderTier();
+  });
+  $root.find('#we-richness-cancel').on('click',()=>{ changingTier=null;renderTier(); });
+  $root.find('#we-richness-apply').on('click',()=>{
+    const proposal=changingTier;
+    changingTier=null;
+    if(!proposal?.live())return renderTier('聊天或设置有变化，请重新选择。');
+    const store=chatStore();
+    if(!store)return renderTier('当前聊天暂时无法保存，请稍后再试。');
+    const prefs={...c.preferences({...store}),richness:proposal.key,budget:0};
+    if(!publishChanges([[store,'livingPrefs',prefs]]))return renderTier('未能切换，已保留原设置。');
+    simulationEpoch++;
+    saveChatState(store.state,store.lastGraph,null,{store});
+    renderTier('已切换到'+WORLD_TIERS[proposal.key][0]+'档。');
+  });
   const renderPolicy=()=>{
+    renderTier();
     const store=peekChatStore()||{};
     const p=c.preferences({ ...store }),l=store.state?.living;
     for(const k of fields)if(flag(k))field(k).prop('checked',k==='allowDeath'?p[k]!==false:!!p[k]);else field(k).val(p[k]??'');
@@ -6047,26 +6316,55 @@ async function buildPanel() {
       ...(a.decisions||[]),'待传播 '+((l?.signals?.filter(x=>!x.delivered&&!Number.isSafeInteger(x.suggestedAt)).length||0)+(l?.mail?.length||0))+' ｜ 待核实 '+(l?.review?.length||0),
       ...(l?.review||[]).slice(-3).map(x=>'#'+x.floor+' '+x.reason+' '+x.detail),
       ...commands.clock.describe(store.state),...commands.travel.display(store),...(recoveryNote(store.state)?[recoveryNote(store.state)]:[]),
-      '最近注入 '+injected+' 字符（约 '+Math.ceil(injected*0.8)+' Token）',a.preview||''].join('\n'));
+      '场景回响与世界动态 '+injected+' 字符（全部提示用量见运行状态）',a.preview||''].join('\n'));
     try { expectEntry?.refreshPanel?.(); } catch { /* ignore */ }
   };
   for(const k of fields)field(k).on('change',e=>{
     const store=chatStore();if(!store)return;
     const p=c.preferences(store);
-    p[k]=flag(k)?e.target.checked:['ratio','budget'].includes(k)?Math.min(60000,Math.max(0,Number(e.target.value)||0)):String(e.target.value||'').trim().slice(0,300);
+    p[k]=flag(k)?e.target.checked:k==='ratio'?Math.min(60000,Math.max(0,Number(e.target.value)||0)):String(e.target.value||'').trim().slice(0,300);
     if(k==='protected'){
       const at=Math.max(0,(ctxInfo()?.chat?.length||0)-1);
       p.namedSince=Object.fromEntries(String(p[k]).split(/[、,，\n]/).map(n=>n.trim()).filter(Boolean)
         .map(n=>[n,Number.isSafeInteger(p.namedSince?.[n])?p.namedSince[n]:at]));
     }
-    if(k==='budget'&&p[k])p[k]=Math.max(400,Math.trunc(p[k]));
     simulationEpoch++;saveChatState(store.state,store.lastGraph);renderPolicy();
   });
-  $root.find('#we-qqj-preview').on('click',()=>{
+  function resetKnots() {
     preview=null;
+    $root.find('#we-qqj-out').text('');
+    $root.find('#we-qqj-import').prop('disabled',true);
+  }
+  // During CHAT_CHANGED the bridge can still be ready for the previous chat.
+  // Bind both reads (preview and commit) to the live host and to one identity.
+  function readKnots(text) {
+    let status,people,prompt;
+    const host=ctxInfo()?.chatId;
+    const local=peekOwn(peekOwn(hostMetadata(),'qianqianjie'),'chatId');
+    const matches=id=>(id?.hostChatId==null||(host!=null&&String(id.hostChatId)===String(host)))&&
+      (id?.qqjChatId==null||local==null||id.qqjChatId===local);
+    try {
+      const bridge=globalThis.qqj_v3_public_bridge_v1;
+      status=bridge?.getStatus?.();
+      if(status?.status!=='ready'||!matches(status.identity))return c.knotsPreview(null,text);
+      people=bridge.getPeopleSnapshot?.();
+      prompt=bridge.getPromptSnapshot?.();
+    } catch { return c.knotsPreview(null,text); }
+    for(const part of [people,prompt]){
+      if(part?.status!=='ready')continue;
+      if(!matches(part.identity)||['hostChatId','qqjChatId'].some(key=>
+        status.identity?.[key]!=null&&part.identity?.[key]!==status.identity[key]))return c.knotsPreview(null,text);
+    }
+    return c.knotsPreview({getStatus:()=>status,getPeopleSnapshot:()=>people,getPromptSnapshot:()=>prompt},text);
+  }
+  $root.find('#we-qqj-preview').on('click',()=>{
+    resetKnots();
     const text=$root.find('#we-qqj-text').val()||'';
     try{
-      const info=c.knotsPreview(globalThis.qqj_v3_public_bridge_v1,text);
+      const info=readKnots(text);
+      if(!info.people.length&&!info.places.length){
+        $root.find('#we-qqj-out').text('当前聊天暂无可导入的资料。可稍后重新预览，或手动填写地点。');return;
+      }
       preview={store:chatStore(),valid:bindAdvance(),info:cloneGraph(info),text};
       $root.find('#we-qqj-out').text('人物 '+info.people.map(x=>x.name).join('、')+' ｜ 地点 '+info.places.map(x=>x.name+'('+x.source+')').join('、'));
       $root.find('#we-qqj-import').prop('disabled',!(info.people.length+info.places.length));
@@ -6091,13 +6389,13 @@ async function buildPanel() {
     if(!snapshot?.valid()||snapshot.text!==text()){output.text('记录已变，请重新预览。');return;}
     preview=null;
     $root.find('#we-qqj-import').prop('disabled',true);
-    const read=()=>c.knotsPreview(globalThis.qqj_v3_public_bridge_v1,snapshot.text);
+    const read=()=>readKnots(snapshot.text);
     await importSource(output,{kind:'knots',read,options:{expected:JSON.stringify(snapshot.info)},
       watch:()=>[snapshot.valid(),text(),read()]},r=>'导入完成，新增 '+r.added+' 项。');
   });
   $root.find('#we-rescan').on('click',()=>{renderPolicy();paintBridge()});
   $root.find('#we-detach').on('click',()=>{
-    preview=null;invalidateBooks();$root.find('#we-qqj-out').text('');renderPolicy();paintBridge();
+    resetKnots();invalidateBooks();renderPolicy();paintBridge();
   });
   $root.find('#we-news-repo').val(s.newsRepo||'').on('change',e=>{s.newsRepo=e.target.value.trim();s.newsChecked=0;s.news=null;persistSettings()});
   if(!SCRIPT_MODE && WE_LINK_INSTALL) $root.find('#we-update-manager').prop('hidden',false).on('click',()=>{
@@ -6327,12 +6625,84 @@ async function buildPanel() {
   };
   syncOocUi();
 
-  const paintBrowser = (focusActorId) => {
+  const $lifeBar=$root.find('#we-life-bar');
+  let dossierMode=null,dossierVisit=null,dossierActions=[];
+  function resetDossiers(){
+    if(dossierMode)$root.find('#we-browser-search').val('');
+    dossierMode=null;dossierVisit=null;dossierActions=[];
+    $lifeBar.empty();
+    editingAvatarActorId=editingIdentityActorId=pendingDeleteActorId=null;
+    for(const id of ['we-avatar-editor','we-identity-box','we-del-actor-box'])$root.find('#'+id).hide();
+    $root.find('#we-id-dyn-profile').val('');
+    for(const id of ['we-id-chips','we-id-merge-src'])$root.find('#'+id).empty();
+    if(browserSub!=='canvas')$browserList.empty();
+  }
+  const sameRoster=(v,st)=>v&&v.state===st&&v.visit===expectVisit&&v.chat===ctxInfo()?.chatId&&v.sub===browserSub;
+  const rosterBook=st=>{try{return readPublicRecord({state:st})}catch{return {blocked:true}}};
+  $lifeBar.on('click','[data-life]',e=>{
+    const st=activeState();
+    const full=e.currentTarget.dataset.life==='all'&&sameRoster(dossierVisit,st);
+    resetDossiers();
+    $root.find('#we-browser-search').val('');
+    if(full)dossierMode={state:st,visit:expectVisit,chat:ctxInfo()?.chatId,sub:browserSub};
+    paintBrowser();
+  });
+  $browserList.on('click','[data-life]',e=>{
+    const action=dossierActions[Number(e.currentTarget.dataset.life)];
+    const state=activeState();
+    if(!action||!sameRoster(dossierVisit,state)||!currentBoot())return;
+    const book=rosterBook(state);
+    if(book.partition!==action.partition||action.proof&&!storyPages.revealDossier(book,action)){
+      paintBrowser();
+      $lifeBar[0]?.insertAdjacentHTML?.('beforeend','<small role="status">记录已更新，请重新选择篇章。</small>');
+      return;
+    }
+    paintBrowser(undefined,action);
+    $browserList[0]?.querySelector?.('.jr-actor[open] .life-nav')?.scrollIntoView?.({block:'nearest'});
+  });
+  const paintBrowser = (focusActorId,selection=null) => {
     const st = activeState();
+    if(dossierVisit&&!sameRoster(dossierVisit,st))resetDossiers();
     const q = String($root.find('#we-browser-search').val() || '').trim().toLowerCase();
     $browserList.toggleClass('we-browser-list-canvas', browserSub === 'canvas');
     $browserList[0]?.closest?.('.we-atlas-browser')?.classList?.toggle('we-sky-open',browserSub === 'canvas');
     const avResolver = st ? getAvatarResolver(st) : null;
+    $lifeBar.empty();
+    if(browserSub!=='canvas'&&st)paintIgnoredActors();
+    dossierActions=[];
+    if(browserSub!=='canvas'&&st){
+      if(uiPanel?.activeTab!=='graph'||!uiPanel?.isOpen?.()){
+        $browserList.empty();
+        return;
+      }
+      dossierVisit={state:st,visit:expectVisit,chat:ctxInfo()?.chatId,sub:browserSub};
+      const full=!!sameRoster(dossierMode,st);
+      $lifeBar.html(storyPages.dossierBar(full));
+      if(!full){
+        const book=rosterBook(st);
+        const byId=new Map((st.actors||[]).map(a=>[a.id,a]));
+        const ctx=ctxInfo(),floor=(ctx?.chat?.length||0)-1;
+        let evidence;
+        const view=storyPages.dossierView(st,book,{user:currentUserName(),journalId:selection?.journalId,
+          live:a=>{
+            evidence??={floor,world:c.environment([],ctx.chat,peekChatStore()?.livingPrefs||{}).world,knowledge:c.knowledgeView(st,floor)};
+            if(a.world&&a.world!==evidence.world)return {};
+            return {goal:lifeEvidence.effectiveActorGoal(a,st,evidence),
+              profile:lifeEvidence.effectiveDynamicProfile(a,st,evidence)};
+          }
+        });
+        const result=storyPages.renderDossiers(view,book,{
+          sub:browserSub,q,selection,
+          thumb:id=>{
+            const a=byId.get(id);
+            return renderThumbHtml(a.name,avResolver?.resolve?.(a)?.url);
+          }
+        });
+        dossierActions=result.actions;
+        $browserList.html(result.html);
+        return;
+      }
+    }
 
     if (browserSub === 'canvas') {
       warmPortraits();
@@ -6379,7 +6749,7 @@ async function buildPanel() {
         const idChip = idCount > 1 ? `<span class="we-chip we-chip-secret">🎭 ${idCount}面具</span>` : '';
         const aliasHtml = (a.aliases || []).length ? `<span class="we-chip">别名：${escHtml(a.aliases.join('、'))}</span>` : '';
         const goalHtml = a.goal ? `<span class="we-chip we-chip-accent">目标：${escHtml(a.goal)}</span>` : '';
-        const dynHtml = a.dynamicProfile ? `<span class="we-chip" title="${escHtml(a.dynamicProfile)}">📝 演进人设 ${a.dynamicProfile.length}字</span>` : '';
+        const dynHtml = a.dynamicProfile ? '<span class="life-profile">性格与近况 · '+escHtml(a.dynamicProfile)+'</span>' : '';
         const subMeta = [goalHtml, dynHtml, idChip, aliasHtml].filter(Boolean).join('');
         const vis = avResolver?.resolve?.(a) || { url: null };
         return `<details class="we-item jr-actor">
@@ -6524,15 +6894,12 @@ async function buildPanel() {
       if(matches.length!==1)return false;
       const a=journalActor(activeState(),person.title);
       if(!a)return false;
+      resetDossiers();
       $root.find('#we-browser-search').val(destination==='sky'?'':a.name);
       browserSub=destination==='sky'?'canvas':'actors';
       $root.find('#we-browser-tabs .we-subtab').each((_,el)=>jQuery(el).toggleClass('we-active',el.dataset.sub===browserSub));
       uiPanel?.setTab?.('graph');
-      paintBrowser(destination==='sky'?a.id:undefined);
-      if(browserSub==='actors'){
-        const record=Array.from($browserList[0].querySelectorAll('.we-jump-btn')).find(b=>b.dataset.actorId===a.id);
-        const box=record?.closest('.jr-actor');if(box)box.open=true;
-      }
+      paintBrowser(destination==='sky'?a.id:undefined,destination==='sky'?null:{id:a.id,journalId:a.id});
       return true;
     },
     reflections:recapUi.bindReflections($root,readPublicRecord,escHtml),
@@ -6550,6 +6917,8 @@ async function buildPanel() {
     paintSim: () => paintSim(),
     paintArcs: () => paintArcs(),
     paintMacro: () => paintMacro(),
+    resetDossiers,
+    resetKnotsForChat(){resetKnots();$root.find('#we-qqj-text').val('')},
     paintBrowser: () => paintBrowser(),
     refreshBooks: () => { fillBooks(); try { refreshFillEstimate(); } catch { /* ignore */ } try { paintWbDict(false); } catch { /* ignore */ } },
     refresh: () => { fillSpeakers(activeState()); paintGraphReport(); paintProvider(); paintBridge(); paintStatus(); paintSim(); paintArcs(); paintMacro(); paintBrowser(); try { syncDeepOptsUi(); } catch { /* ignore */ } },
@@ -6646,6 +7015,7 @@ async function buildPanel() {
   $root.find('#we-browser-tabs').on('click', '.we-subtab', e => {
     const sub = e.currentTarget?.dataset?.sub;
     if (!sub) return;
+    resetDossiers();
     browserSub = sub;
     $root.find('#we-browser-tabs .we-subtab').each((_, el) => {
       jQuery(el).toggleClass('we-active', el.dataset.sub === sub);
@@ -6841,6 +7211,7 @@ async function buildPanel() {
   $root.find('.we-metrics').on('click', '.we-metric', e => {
     const sub = e.currentTarget?.dataset?.jumpSub;
     if (!sub) return;
+    resetDossiers();
     browserSub = sub;
     $root.find('#we-browser-tabs .we-subtab').each((_, el) => {
       jQuery(el).toggleClass('we-active', el.dataset.sub === sub);
@@ -7087,6 +7458,7 @@ async function buildPanel() {
       ['图谱来源', loadChatState() ? `当前聊天（角色 ${st?.actors?.length || 0} / 地点 ${st?.places?.length || 0} / 事实 ${st?.facts?.length || 0}）` : (st ? '测试场景' : '空')],
       ['世界推进', `${s.simEnabled ? '开启' : '关闭'} · 今日 ${used}/${s.simDailyLimit} · 动态注入 ${s.worldFeedInject ? '开' : '关'}`],
     ];
+    renderWorldUsage($root,typeof getPromptUsage==='function'?getPromptUsage():null);
     $root.find('#we-status').html(rows.map(([k, v]) =>
       `<div class="we-kv-row"><span class="we-kv-k">${escHtml(k)}</span><span class="we-kv-v">${escHtml(v)}</span></div>`,
     ).join(''));
@@ -7705,7 +8077,6 @@ async function buildPanel() {
   $root.find('#we-scene-echo').prop('checked', s.sceneEchoInject);
   $root.find('#we-sim-depth').val(['lite', 'deep'].includes(s.simDepth) ? s.simDepth : 'standard');
   $root.find('#we-sim-recent-floors').val(['2', '4', '6', '8'].includes(String(s.simRecentFloors)) ? String(s.simRecentFloors) : '4');
-  $root.find('#we-echo-density').val(['compact', 'standard', 'detailed'].includes(s.echoDensity) ? s.echoDensity : 'standard');
   $root.find('#we-macro-enabled').prop('checked', s.macroEnabled !== false);
   $root.find('#we-macro-omen').prop('checked', s.macroFateOmenEnabled !== false);
   $root.find('#we-macro-every').val(Math.max(1, Math.min(6, Number(s.macroEverySimRuns) || 2)));
@@ -7964,11 +8335,6 @@ async function buildPanel() {
   $root.find('#we-sim-recent-floors').on('change', e => {
     const v = parseInt(e.target.value, 10);
     s.simRecentFloors = [2, 4, 6, 8].includes(v) ? v : 4;
-    persistSettings();
-  });
-  $root.find('#we-echo-density').on('change', e => {
-    const v = String(e.target.value || '');
-    s.echoDensity = ['compact', 'standard', 'detailed'].includes(v) ? v : 'standard';
     persistSettings();
   });
   $root.find('#we-macro-enabled').on('change', e => { s.macroEnabled = e.target.checked; persistSettings(); paintMacro(); });
@@ -8241,7 +8607,6 @@ async function buildPanel() {
     $root.find('#we-wb-auto-activate').prop('checked', s.wbAutoActivateMentioned !== false);
     $root.find('#we-sim-depth').val(['lite', 'deep'].includes(s.simDepth) ? s.simDepth : 'standard');
     $root.find('#we-sim-recent-floors').val(['2', '4', '6', '8'].includes(String(s.simRecentFloors)) ? String(s.simRecentFloors) : '4');
-    $root.find('#we-echo-density').val(['compact', 'standard', 'detailed'].includes(s.echoDensity) ? s.echoDensity : 'standard');
     $root.find('#we-custom-exclude-tags').val(s.customExcludeTags || '');
     $root.find('#we-use-promptonly-regex').prop('checked', s.usePromptOnlyRegex !== false);
     $root.find('#we-macro-enabled').prop('checked', s.macroEnabled !== false);
@@ -8372,8 +8737,13 @@ async function buildPanel() {
   $root.find('#we-bridge-sync-now').on('click',async()=>{
     const ctx=ctxInfo(),md=ctx?.chatMetadata;
     if(!md){$bridgeOut.text('请先打开聊天。');return;}
-    const watch=()=>[md[c.HARO_BACKUP_KEY],md.epistemic_graph_uid];
-    const read=()=>md[c.HARO_BACKUP_KEY]||c.readHaroIndexedDbSnapshot?.(ctx.chatId,{uid:md.epistemic_graph_uid||null});
+    const chatId=ctx.chatId;
+    if(md[c.HARO_BACKUP_KEY]&&!c.currentHaroBackup(chatId,md)){
+      $bridgeOut.text('哈罗备份与当前聊天或分支不符。请等哈罗完成同步后再试。');return;
+    }
+    const watch=()=>[md[c.HARO_BACKUP_KEY],md.epistemic_graph_uid,md.main_chat];
+    const read=()=>md[c.HARO_BACKUP_KEY]?c.currentHaroBackup(chatId,md):
+      c.readHaroIndexedDbSnapshot?.(chatId,{uid:md.epistemic_graph_uid,mainChatId:md.main_chat});
     await importSource($bridgeOut,{kind:'haro',watch,read},haroResult);
   });
 
@@ -8582,6 +8952,8 @@ function installHooks() {
   }
   if (et.CHAT_CHANGED) {
     es.on(et.CHAT_CHANGED, async () => {
+      refs?.resetKnotsForChat?.();
+      refs?.resetDossiers?.();
       uiPanel?.clearJournal?.();
       simulationEpoch++;
       const visit=++expectVisit;
@@ -8628,9 +9000,9 @@ function installHooks() {
           const { env, policy } = currentBridgeContext(c);
           if (policy.coopActive && ctx2?.chatMetadata && !loadChatState() && env.hasBackup &&
               ctx2.chatMetadata[CHAT_KEY]?.continuation?.version!==1) {
-            const read=()=>ctx2.chatMetadata[c.HARO_BACKUP_KEY];
+            const read=()=>c.currentHaroBackup(ctx2.chatId,ctx2.chatMetadata);
             const result=await commands.importData({kind:'haro',automatic:true,read,
-              watch:()=>[read(),settings().bridgeMode,currentBridgeContext(c).policy.coopActive]});
+              watch:()=>[read(),ctx2.chatMetadata.epistemic_graph_uid,ctx2.chatMetadata.main_chat,settings().bridgeMode,currentBridgeContext(c).policy.coopActive]});
             if(result.status==='accepted' && currentChat())display(()=>c.logger?.info('bridge','切换聊天时自动同步哈罗快照',result.info));
           }
         }
@@ -8873,8 +9245,8 @@ async function mountUi() {
     readJournal: () => refs?.journal?.(),
     followJournal: (p,where) => refs?.followJournal?.(p,where),
     onOpen: () => refs?.backfill?.open(),
-    onClose: () => { display(()=>{if(uiPanel?.shell?.querySelector('#we-diag-context[open]'))diagExportSuite?.app?.refreshOperations();refs?.reflections?.clear();refs?.advanceBook?.clear();refs?.copyTools?.clear()});refs?.backfill?.close();checkExpectEntry(); },
-    onTab: id => { try { if(id==='log')diagExportSuite?.app?.refreshOperations();if(id!=='overview')refs?.reflections?.clear();if(id!=='sim')refs?.advanceBook?.clear();updateChrome(); } catch { /* ignore */ } },
+    onClose: () => { display(()=>{refs?.resetDossiers?.();if(uiPanel?.shell?.querySelector('#we-diag-context[open]'))diagExportSuite?.app?.refreshOperations();refs?.reflections?.clear();refs?.advanceBook?.clear();refs?.copyTools?.clear()});refs?.backfill?.close();checkExpectEntry(); },
+    onTab: id => { try { if(id==='graph'){if(uiPanel?.isOpen?.()&&!uiPanel.shell?.querySelector('.we-sky-open'))refs?.paintBrowser?.()}else refs?.resetDossiers?.();if(id==='log')diagExportSuite?.app?.refreshOperations();if(id!=='overview')refs?.reflections?.clear();if(id!=='sim')refs?.advanceBook?.clear();updateChrome(); } catch { /* ignore */ } },
     onSettingsChange: persistSettings,
     onThemeChange: id => {
       try { uiBall?.setTheme?.(id); } catch { /* ignore */ }

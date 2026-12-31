@@ -163,6 +163,24 @@ export function summarizeHaroSnapshot(rawInput) {
   };
 }
 
+// Only host-bound reads use this check. Explicit file imports have no chat owner.
+// A known UID follows a rename. A branch must first be cloned and trimmed by Haro.
+function belongsToChat(row, chatId, uid, mainChatId, rowUid = null) {
+  if (!row || typeof row !== 'object') return false;
+  const ids = [rowUid, row.uid, row._syncMeta?.uid, row.graph?._syncMeta?.uid].filter(Boolean);
+  if (ids.some(id => id !== ids[0] || (uid && uid !== id))) return false;
+  if (row.ownerChatId && row.ownerChatId !== chatId)
+    return !mainChatId && !!uid && ids[0] === uid;
+  return true;
+}
+
+export function currentHaroBackup(chatId, md) {
+  const row = md?.[HARO_BACKUP_KEY];
+  // A copied envelope without an owner is also pending branch initialization.
+  if (md?.main_chat && row?.schema === 1 && !row.ownerChatId) return null;
+  return belongsToChat(row, chatId, md?.epistemic_graph_uid, md?.main_chat) ? row : null;
+}
+
 /** 探测原版哈罗记忆库安装/启用状态与当前聊天快照 */
 export function detectHaroEnvironment(env = {}) {
   const globalObj = env.globalObj || globalThis;
@@ -185,7 +203,7 @@ export function detectHaroEnvironment(env = {}) {
   const enabled = installed ? (haroSettings?.enabled !== false) : false;
   const hasLegacySettings = Boolean(!installed && haroSettings && typeof haroSettings === 'object');
 
-  const backup = chatMetadata?.[HARO_BACKUP_KEY] || null;
+  const backup = currentHaroBackup(env.chatId, chatMetadata);
   const hasBackup = Boolean(backup && typeof backup === 'object' && (backup.graph || backup.npcs || backup.events));
   const backupStats = summarizeHaroSnapshot(backup);
   const summaryApi = extractHaroSummaryApi(haroSettings);
@@ -813,7 +831,7 @@ export function exportStateToHaroJson(state, options = {}) {
 /**
  * 浏览器只读兜底读取哈罗 IndexedDB（不新建库，不修改数据）。
  */
-export async function readHaroIndexedDbSnapshot(chatId, { uid = null } = {}) {
+export async function readHaroIndexedDbSnapshot(chatId, { uid = null, mainChatId = null } = {}) {
   if (!chatId || typeof indexedDB === 'undefined') return null;
   try {
     if (typeof indexedDB.databases === 'function') {
@@ -837,29 +855,38 @@ export async function readHaroIndexedDbSnapshot(chatId, { uid = null } = {}) {
             resolve(null);
             return;
           }
-          const getKey = k => new Promise(res => {
-            const tx = db.transaction(HARO_DB_STORE, 'readonly');
-            const r = tx.objectStore(HARO_DB_STORE).get(k);
+          // Resolve the alias and its owner from one consistent read-only transaction.
+          const store = db.transaction(HARO_DB_STORE, 'readonly').objectStore(HARO_DB_STORE);
+          const getKey = k => new Promise((res, reject) => {
+            const r = store.get(k);
             r.onsuccess = () => res(r.result || null);
-            r.onerror = () => res(null);
+            r.onerror = () => reject(r.error);
           });
           (async () => {
             try {
               if (uid) {
                 const u = await getKey('uid:' + uid);
-                if (u?.graph) { db.close(); resolve(u.graph); return; }
+                if (u?.graph) {
+                  resolve(belongsToChat(u, chatId, uid, mainChatId, uid) ? u.graph : null);
+                  return;
+                }
+              } else {
+                const alias = await getKey('alias:' + chatId);
+                if (alias?.targetUid) {
+                  const u = await getKey('uid:' + alias.targetUid);
+                  if (u?.graph && belongsToChat(u, chatId, null, mainChatId, alias.targetUid)) {
+                    resolve(u.graph);
+                    return;
+                  }
+                }
               }
-              const alias = await getKey('alias:' + chatId);
-              if (alias?.targetUid) {
-                const u = await getKey('uid:' + alias.targetUid);
-                if (u?.graph) { db.close(); resolve(u.graph); return; }
-              }
+              // Legacy records can be bare graphs with no UID at all.
               const direct = await getKey(chatId);
-              db.close();
-              resolve(direct?.graph || direct || null);
+              resolve(belongsToChat(direct, chatId, uid, mainChatId) ? (direct.graph ?? direct) : null);
             } catch {
-              db.close();
               resolve(null);
+            } finally {
+              db.close();
             }
           })();
         } catch {

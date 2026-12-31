@@ -1961,6 +1961,22 @@
 .we-shell #we-revision[hidden]{display:none!important}
 .we-shell #we-copy-status{overflow-wrap:anywhere;max-height:34vh;overflow:auto}
 .we-shell #we-copy-details button{white-space:normal;max-width:100%;overflow-wrap:anywhere}
+.we-shell #we-copy-review{
+  border:1px solid var(--we-border);border-radius:12px;padding:12px;margin:8px 0;
+  line-height:1.55;overflow-wrap:anywhere;min-width:0;container-type:inline-size;
+}
+.we-shell .we-cr-nav{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:6px;text-align:center}
+.we-shell #we-copy-review button{min-height:40px;min-width:0;margin:0;padding:6px 10px}
+.we-shell #we-copy-current,.we-shell #we-copy-kind,.we-shell .we-cr-pair b{color:var(--we-gold)}
+.we-shell #we-copy-kind{font-weight:600;margin-top:10px}
+.we-shell #we-copy-evidence{font-size:.93em;white-space:pre-line}
+.we-shell #we-copy-advice{margin:6px 0 10px}
+.we-shell .we-cr-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0 4px}
+.we-shell .we-cr-pair>div{padding:8px;border:1px solid var(--we-border);border-radius:8px;min-width:0}
+.we-shell .we-cr-line{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;unicode-bidi:plaintext}
+.we-shell .we-cr-line mark{background:#ffe19f;color:#352300;border-radius:3px;font-weight:600}
+@container (max-width:380px){.we-shell .we-cr-pair{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:440px){.we-shell .we-cr-pair{grid-template-columns:minmax(0,1fr)}}
 
 /* On-demand branch review. All story text wraps, including its status. */
 #we-reflections-box[hidden] { display:none!important }
@@ -4217,3 +4233,63 @@
 #we-advance-book .ap-paper{max-width:740px;margin-inline:auto}
 #we-advance-book.we-advance-book{max-width:740px;margin-inline:auto;width:100%}
 @media(max-width:375px){#we-advance-book #we-advance-open[aria-expanded=true]::after{display:none}#we-advance-book #we-advance-open[aria-expanded=true]{text-align:left}}
+
+/* World richness is local to each chat. Keep touch controls readable in narrow panels. */
+.we-root :is(#we-richness,#we-world-usage) {
+  padding:14px; margin:12px 0; border-radius:12px; border:1px solid var(--we-accent-border);
+  background:linear-gradient(140deg,var(--we-accent-soft),transparent 55%),var(--we-surface-2);
+  color:var(--we-fg); min-width:0; font-size:14px; line-height:1.6; overflow-wrap:anywhere;
+}
+.we-root :is(#we-richness,#we-world-usage) p {margin:6px 0;color:var(--we-fg-soft);font:inherit}
+.we-root :is(#we-richness,#we-world-usage) summary {color:var(--we-gold);padding:9px 0 3px;cursor:pointer}
+.we-root :is(#we-richness,#we-world-usage) details {margin-top:9px;border-top:1px solid var(--we-border-strong)}
+.we-root #we-richness .we-rich-title,.we-root #we-world-use :is(.we-use-summary,li) {display:flex;flex-wrap:wrap;gap:4px 10px;justify-content:space-between;align-items:baseline}
+.we-root #we-richness .we-rich-title span,.we-root #we-world-use .we-use-cap {font-size:13px;color:var(--we-fg-soft)}
+.we-root #we-richness .we-rich-title strong,.we-root #we-world-usage>strong {font-size:16px;color:var(--we-gold)}
+.we-root #we-richness .we-rich-options {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,108px),1fr));gap:7px;margin:12px 0 6px}
+.we-root #we-richness button {font:inherit;cursor:pointer;min-width:0;min-height:44px;margin:0;background:var(--we-btn-bg);border-radius:9px;border:1px solid var(--we-border-strong);color:var(--we-fg);text-align:center;padding:8px 4px;white-space:normal;letter-spacing:0;box-sizing:border-box}
+.we-root #we-richness button strong,.we-root #we-richness button span {color:inherit;display:block;line-height:1.5}
+.we-root #we-richness button span {font-size:12px;font-variant-numeric:tabular-nums}
+.we-root #we-richness button:disabled {opacity:.6;cursor:default}
+.we-root #we-richness button[aria-pressed=true] {opacity:1;background:var(--we-accent-soft);border-color:var(--we-gold);color:var(--we-gold)}
+.we-root #we-richness button[aria-pressed=true] strong::before {content:'✓ ';font-size:13px}
+.we-root #we-richness button:is(.we-rich-next,:focus-visible) {outline:2px solid var(--we-gold);outline-offset:1px}
+.we-root #we-richness-state,.we-root #we-world-use .we-use-why {color:var(--we-warn);margin-top:5px}
+.we-root #we-richness-confirm[hidden] {display:none!important}
+.we-root #we-richness-confirm {padding:10px;border:1px solid var(--we-accent-border);margin:10px 0;border-radius:9px;background:var(--we-surface-2)}
+.we-root #we-richness-confirm>div {display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(min(100%,95px),1fr))}
+.we-root #we-richness #we-richness-apply {background:var(--we-accent);color:var(--we-accent-fg);font-weight:600}
+.we-root #we-world-use {margin-top:8px;font-variant-numeric:tabular-nums}
+.we-root #we-world-use ul {padding:0;margin:5px 0;list-style:none}
+.we-root #we-world-use li {padding:5px 0;border-bottom:1px solid var(--we-border)}
+
+/* 人物簿 · 人生档案 */
+.jr-shell #we-life-bar:empty{display:none}
+.jr-shell :is(.life-bar,.life-nav,.life-reveal,.life-links){display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.jr-shell .life-bar{justify-content:space-between;margin:7px 0 12px;color:var(--jr-haze);font-size:13px}
+.jr-shell .life-bar.life-all{color:var(--jr-gold)}
+.jr-shell .we-body #we-life-bar .life-action,.jr-shell .we-body .jr-actor :is(.life-action,.we-id-btn,.we-avatar-btn){
+ background:var(--jr-soft);border:1px solid var(--jr-line);border-radius:9px;min-height:36px;
+ padding:7px 10px;color:var(--jr-ink);font:500 13px/1.45 var(--ww-body);white-space:normal;word-break:normal;max-width:100%;min-width:0
+}
+.jr-shell .we-body .jr-actor .life-action.life-seal{background:var(--jr-gold);color:#162935}
+.jr-shell .we-body .life-sheet,.jr-shell .we-body .life-profile{min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.65}
+.jr-shell .we-body .life-sheet{margin:4px 0 13px;padding:14px;border:1px solid var(--jr-line);border-radius:10px;background:var(--jr-well)}
+.jr-shell .we-body .life-sheet h4{font:600 17px/1.45 var(--jr-serif);color:var(--jr-gold);margin:0 0 8px}
+.jr-shell .life-links,.jr-shell .life-sheet :is(small,.life-muted,.life-receipt){color:var(--jr-haze);font-size:13px}
+.jr-shell .life-links span{color:var(--jr-teal)}
+.jr-shell .we-body .life-lines{padding:0 0 0 12px;margin:9px 0;list-style:none;border-inline-start:1px solid var(--jr-line)}
+.jr-shell .we-body .life-lines li{list-style:none;position:relative;padding:0;margin:0 0 9px}
+.jr-shell .life-lines li::before{position:absolute;content:"";inset-inline-start:-16px;top:9px;width:7px;height:7px;background:var(--jr-gold);transform:rotate(45deg)}
+.jr-shell .we-body .life-lines p{margin:4px 0;line-height:1.65;font:16px/1.7 var(--jr-serif);color:var(--jr-ink)}
+.jr-shell .life-sheet summary{cursor:pointer;color:var(--jr-gold);font-size:14px}
+.jr-shell .life-pages{margin-top:12px;padding-top:12px;border-top:1px solid var(--jr-line)}
+.jr-shell .life-nav strong{margin-right:auto;color:var(--jr-gold);font-size:14px}
+.jr-shell .life-reveal{padding-top:10px}
+.jr-shell .life-reveal small{flex:1 1 140px}
+.jr-shell .we-body .jr-actor .jr-loc{max-width:12ch}
+@media(max-width:480px){.jr-shell .we-body .life-sheet{padding:10px}.jr-shell .we-body .jr-actor .jr-loc{max-width:8ch}}
+
+.jr-shell .we-body .life-claim{padding:8px 11px;margin:9px 0;background:var(--jr-soft);border-radius:8px}
+.jr-shell .we-body .life-claim p{margin:2px 0 0;color:var(--jr-ink)}
+.jr-shell .life-claim small,.jr-shell .life-heading{color:var(--jr-teal);font-size:13px}

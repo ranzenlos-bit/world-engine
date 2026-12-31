@@ -1,3 +1,4 @@
+export { dossierBar, dossierView, renderDossiers, revealDossier } from './dossier.mjs';
 const esc=t=>String(t??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
 const clip=(s,n)=>Array.from(s).length>n?Array.from(s).slice(0,n-1).join('')+'…':s;
 const visible=c=>c?.items.filter(x=>x.visible)||[];

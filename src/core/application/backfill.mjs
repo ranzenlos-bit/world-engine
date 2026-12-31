@@ -4,7 +4,13 @@ import {originHint} from './operations.mjs';
 // Only fixed labels reach the player. Never echo markup, old blocks or a
 // host exception in the explanation for a refused command.
 const repairHints=new Map([
-  ['planShape','计划区的标签有缺失、重复或层级不清，无法确定唯一译文。'],
+  ['missingTranslation','计划区缺少独立的译文标签（ta_zh）。请核对当前选稿。'],
+  ['multipleTranslations','发现多组译文标签（ta_zh），无法判断哪一段是正文。'],
+  ['multipleGraphs','发现多组建图标签（ep_delta），无法确认它们对应哪一稿。'],
+  ['missingGraph','没有找到独立、完整的建图块（ep_delta）。'],
+  ['repeatedSection','计划区有重复的附属标签，无法确认这些内容是否属于同一稿。'],
+  ['unknownSection','计划区有无法识别的标签，暂时无法单独取出译文。'],
+  ['planShape','计划区的标签未配对或层级不清，请核对当前选稿。'],
   ['planUnsafe','译文与示例、标记或其他内容混在一起，不能只取出剧情。'],
   ['planEmpty','没有找到可单独核对的译文，请查看当前回复的译文部分。'],
   ['repairBlocks','建图块或显示标签的边界不完整，无法排除旧内容。'],
@@ -21,7 +27,7 @@ const repairHints=new Map([
   ['empty','没有可单独核对的剧情正文。'],
 ]);
 function repairRefusal(problem){
-  const hint=repairHints.get(problem?.detail)||repairHints.get(problem?.reason);
+  const hint=repairHints.get(problem?.issue)||repairHints.get(problem?.detail)||repairHints.get(problem?.reason);
   return (hint||'无法核实本楼的选稿依据，请先确认当前稿。')+'本次不会发送。';
 }
 

@@ -180,21 +180,28 @@ function reviewTranslation(source,excludes) {
     /<(UpdateVariable|JSONPatch|nsfw_state_delta|ep_delta)\s*>\s*(\x60{3}|~~~)(?:json(?:c|5|patch)?)?[ \t]*\r?\n([^<>]*?)\r?\n[ \t]*\2\s*<\/\1\s*>/gi,
     (all,tag,_,data)=>/^\s*[\[{]/.test(data)&&!/\x60{3}|~~~/.test(data)?'<'+tag+'></'+tag+'>':all);
   if(/\x60{3}|~~~/.test(text))return unsafe;
-  const pending=new Set(['ta_source','ta_zh','ta_hub','ta_record','ta_choices','nsfw_state_delta','updatevariable','ep_delta']);
-  const stack=[];
-  let at=0,name='',translation='',started=false;
+  // A single translation and a single discarded graph must be complete siblings.
+  // Presets can move the graph or omit auxiliary sections. All present sections
+  // still have to balance; never fall back to the plan text or graph contents.
+  const optional=new Set(['ta_source','ta_hub','ta_record','ta_choices','nsfw_state_delta','updatevariable']);
+  const seen=new Set(),stack=[];
+  const stray=s=>/[^\s\u200b\u2060]/u.test(s);
+  let at=0,name='',translation='';
   for(const m of text.matchAll(/<(\/?)([\w:-]+)\s*(\/?)>/gi)){
     const gap=text.slice(at,m.index),tag=m[2].toLowerCase();
     if(gap.includes('<')||(name==='ta_zh'&&gap.includes('>')))return unsafe;
     if(name==='ta_zh')translation+=gap;
-    else if(!name&&started&&gap.replace(/[\s\u200b\u2060]/gu,''))return unsafe;
+    else if(!name&&seen.size&&stray(gap))return unsafe;
     at=m.index+m[0].length;
     if(!name&&m[3]&&!m[1]&&/^(?:global)?statusplaceholderimpl(?:_\d+)?$/.test(tag))continue;
     if(!name){
-      if(m[1]||m[3]||!pending.has(tag)||(tag==='ep_delta'&&pending.size!==1))return shape;
-      name=tag;
-      pending.delete(tag);
-      started=true;
+      if(m[1])return shape;
+      if(seen.has(tag))return {...shape,issue:tag==='ta_zh'?'multipleTranslations':
+        tag==='ep_delta'?'multipleGraphs':'repeatedSection'};
+      if(tag!=='ta_zh'&&tag!=='ep_delta'&&!optional.has(tag))return {...shape,issue:'unknownSection'};
+      if(m[3]&&!optional.has(tag))return shape;
+      seen.add(tag);
+      if(!m[3])name=tag;
     }else if(m[1]){
       if(m[3])return unsafe;
       if(stack.length){
@@ -217,9 +224,11 @@ function reviewTranslation(source,excludes) {
       }else return unsafe;
     }else return unsafe;
   }
-  if(name||stack.length||pending.size||text.slice(at).trim())return shape;
+  if(name||stack.length||stray(text.slice(at)))return shape;
+  if(!seen.has('ta_zh'))return {...shape,issue:'missingTranslation'};
+  if(!seen.has('ep_delta'))return {...shape,issue:'missingGraph'};
   const body=translation.trim();
-  if(!body)return empty;
+  if(!stray(body))return empty;
   if(/(?:^|\n)\s*[\[{]|ep_delta|graph_op|ta_graph_delta|&(?:lt|#0*60|#x0*3c);/i.test(body))return unsafe;
   return {body};
 }
@@ -264,7 +273,9 @@ function planSelectedFloors(list,state,options,maxBatches) {
   const historyBefore=Number.isSafeInteger(state?.historyBefore)?Math.min(state.historyBefore,list.length):
     ((state?.facts?.length||state?.grants?.length||state?.backfillMeta)?0:list.length);
   for(const floor of numbers){
-    const row=list[floor],skip=(reason,detail)=>skipped.push(Object.freeze({floor,reason,...(detail?{detail}:{})}));
+    const row=list[floor],skip=(reason,detail,issue)=>skipped.push(Object.freeze({
+      floor,reason,...(detail?{detail}:{}),...(issue?{issue}:{})
+    }));
     if(!row){skip('range');continue}
     if(row.is_user||row.role==='user'){skip('player');continue}
     if(row.is_system||row.role==='system'||auxiliary(row)){skip('other',row.backfillSkip);continue}
@@ -274,7 +285,7 @@ function planSelectedFloors(list,state,options,maxBatches) {
     const repair=options.repairFloor===floor;
     const text=String(row.mes??row.content??'');
     const plan=repair&&/<\/?ta_plan\b/i.test(text)?reviewTranslation(text,excludes):null;
-    if(plan?.detail){skip('empty',plan.detail);continue}
+    if(plan?.detail){skip('empty',plan.detail,plan.issue);continue}
     const selectedText=plan?plan.body:repair?withoutHeldBlocks(text):text;
     if(selectedText===null){skip('empty','repairBlocks');continue}
     const raw=withoutDraft(selectedText);

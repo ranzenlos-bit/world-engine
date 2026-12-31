@@ -1,12 +1,13 @@
 import {inspectArchive,reject} from '../domain/continuation.mjs';
+import {reviewDifference} from '../domain/legacy-selection.mjs';
 import {snapshot, compareBytes, copyBlob, verifyFile} from './archive-file.mjs';
 
-// Private inputs stay here. Callers only receive progress, counts and results.
+// Only an explicit review can expose a bounded text excerpt. No draft text in errors.
 export function createContinuation({capture,validate,identity,download}){
-  let selected=null,pending=null;
+  let selected=null,pending=null,review=null;
   function reset(){
     const old=pending;
-    pending=null;selected=null;
+    pending=null;selected=null;review=null;
     old?.abort();
   }
   async function use(action){
@@ -25,15 +26,29 @@ export function createContinuation({capture,validate,identity,download}){
   }
   function preview(file){
     return use(async(signal,check)=>{
-      selected=null;
+      selected=null;review=null;
       const source=capture(file),guard=bound(source,check);
       guard();
-      const plan=await snapshot(await source.read(signal),{validate,compare:source.compare},guard);
+      const plan=await snapshot(await source.read(signal),{
+        validate,compare:source.compare,
+        onConflicts:read=>{ guard();review={read,source} }
+      },guard);
       guard();
       source.confirm?.(plan);
       selected={source,plan,issued:null};
       return plan.preview;
     });
+  }
+  // No selected plan exists after a failed preview. Never retry a host export here.
+  async function inspect(index,reveal=false){
+    const job=review;
+    if(!job || pending || selected)reject('select');
+    const guard=bound(job.source,()=>{if(job!==review)reject('stale')});
+    guard();
+    const {floor,code,line,row}=await job.read(index,guard);
+    guard();
+    job.source.compare?.(row,floor,line);
+    return {floor,code,...reviewDifference(row,code,reveal===true)};
   }
   function confirm(repair=false){
     return use(async(signal,check)=>{
@@ -77,5 +92,5 @@ export function createContinuation({capture,validate,identity,download}){
       return 'verified';
     });
   }
-  return {preview,confirm,verify,reset};
+  return {preview,confirm,verify,reset,inspect};
 }

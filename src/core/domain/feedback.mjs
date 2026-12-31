@@ -1,4 +1,5 @@
 // Read-only projection. A proposed contact grants no knowledge or obligations.
+import {isExpiredOrStaleFact} from './growth-evidence.mjs';
 import {heardVersion} from './heard.mjs';
 import {supports} from './causes.mjs';
 import {activeFact,proof} from './journey.mjs';
@@ -121,5 +122,6 @@ export function feedback(state,{world,floor,ids,user,input,knowledge,place,block
     const heard=heardVersion(knowledge,ids,f,floor);
     return heard?.content===version.content&&clean(version.content);
   }
-  return {closing,ambient,clean,offer,active:f=>unique.get(f.id)===f,shared,consequence,personal,world};
+  const currentDetail=f=>unique.get(f.id)===f && !isExpiredOrStaleFact(f,state,world);
+  return {closing,ambient,clean,offer,active:f=>unique.get(f.id)===f,currentDetail,shared,consequence,personal,world};
 }

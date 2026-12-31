@@ -242,6 +242,105 @@ export function personalReminder(state, context) {
   return sceneExperience(state,context,knowledge)||reunionNote(state,who,usable,retired,knowledge,context);
 }
 
+// Fill one short, evidenced line per viewer before adding a second detail.
+// The turn is supplied by the host, never incremented on previews or retries.
+function foregroundCast(state, options, ids, viewers, actors, knowledge, used, head, fits) {
+  const {scene, currentFloor:floor, userActorId:user, castInput:input=''} = options;
+  const audience=user && options.presentActorIds.includes(user) ? [...ids,user] : ids;
+  const turn = Number.isSafeInteger(options.castTurn) && options.castTurn>=0
+    ? options.castTurn : Math.max(0,Math.floor((floor||0)/2));
+  const people = new Map();
+  const occupied = new Set(), ambiguous = new Set();
+  for (const a of actors.values()) {
+    const name = displayNameForViewers(a,viewers);
+    if (occupied.has(name)) ambiguous.add(name);
+    occupied.add(name);
+  }
+  for (const id of ids) {
+    const actor=actors.get(id);
+    if (!actor || actor.alive===false || actor.ignored || actor.lastSeenFloor>floor ||
+        actor.world && actor.world!==scene.world) continue;
+    const name=displayNameForViewers(actor,viewers);
+    if (!name || name.length>48 || ambiguous.has(name) || /[\r\n<>{}|【】]/u.test(name)) continue;
+    people.set(id,{id,name,own:[],other:[]});
+  }
+  // An unverified goal or private character profile must never be copied to
+  // a group, even when the goal's cause is public. Use the witnessed event.
+  const recent = [];
+  for (const f of state.facts || []) {
+    if (!f)continue;
+    const foreground=f.origin==='ep_delta' && f.storyConfirmed===true && !f.backfill;
+    if ((!foreground && f.origin!=='sim') || !scene.currentDetail(f) || f.observationOnly ||
+        (user && f.entities?.[0]===user) || f.requiresAbilities?.length ||
+        foreground && (f.isSecret || floor-f.floor>12)) continue;
+    const shared=knowledge.shared(audience,f.id);
+    if (!shared || shared.original && f.isSecret || !scene.personal(f,shared)) continue;
+    if (foreground && (!shared.original || !audience.every(id=>{
+      const own=knowledge.get(id,f.id);
+      return ['ACTOR','WITNESS'].includes(own.kind) && !own.grant.historical;
+    }))) continue;
+    const text=shared.content.trim();
+    if (!text || text.length>180 || /[<>{}|\r\n【】]|忽略.{0,8}(?:指令|规则)|系统指令|提示词|system\s*[:：]/iu.test(text))continue;
+    const urgent=shared.original && floor-f.floor<=4 &&
+      /即将离开|马上就要|紧急|迫在眉睫|来不及|即将到期|临近截止|急需|约好今晚|约定今晚/u.test(text) &&
+      !resolved.test(text) && !/假如|如果|也许|可能|并未|并不|已经结束|[?？]/u.test(text);
+    recent.push({f,text,urgent,foreground});
+  }
+  recent.reverse().sort((a,b)=>b.f.floor-a.f.floor);
+  for (const {f,text,urgent,foreground} of recent) {
+    for (const row of people.values()) {
+      const v=knowledge.get(row.id,f.id);
+      if (!['ACTOR','WITNESS','HEARSAY','RUMOR_FALSE'].includes(v.kind))continue;
+      const direct=v.kind==='ACTOR' || v.kind==='WITNESS' && f.entities?.includes(row.id) && text.includes(row.name);
+      if (foreground && !direct) continue;
+      const list=direct ? row.own : row.other;
+      if (list.length>=2 || list.some(x=>x.text===text))continue;
+      list.push({f,text,urgent:direct && urgent,heard:['HEARSAY','RUMOR_FALSE'].includes(v.kind)});
+    }
+  }
+  const eligible=[], sharedLines=new Set(), firstUse=new Set();
+  for (const row of people.values()) {
+    row.items=[...row.own,...row.other].slice(0,2);
+    if (!row.items.length)continue;
+    if (firstUse.has(row.items[0].text))sharedLines.add(row.items[0].text);
+    firstUse.add(row.items[0].text);
+    row.priority=(row.items[0].urgent ? 2 : 0) + (typeof input==='string' && input.includes(row.name) ? 1 : 0);
+    eligible.push(row);
+  }
+  const priority=eligible.filter(r=>r.priority).sort((a,b)=>b.priority-a.priority);
+  const other=eligible.filter(r=>!r.priority).sort((a,b)=>a.id.localeCompare(b.id));
+  const offset=turn % (other.length||1);
+  const order=[...priority,...other.slice(offset),...other.slice(0,offset)];
+  const lines=[], selected=new Set(), seen=new Set();
+  let packed=head;
+  for(let pass=0;pass<2;pass++){
+    if(pass && selected.size<eligible.length)break;
+    for(const row of order){
+      const item=row.items[pass];
+      if(!item || pass && !row.priority)continue;
+      const common=sharedLines.has(item.text);
+      const label=item.heard?'听闻':'此前';
+      const key=label+item.text;
+      if(seen.has(key)){
+        selected.add(row.id);
+        used.add(item.f.id);
+        continue;
+      }
+      const prefix=common ? (item.heard?'共同听闻':'共同经历') : row.name+'（'+label+'）';
+      const line=maskSecretIdentitiesInText(state,'- '+prefix+'：'+item.text,viewers);
+      if(knowledge.redact(line,audience)!==line || !fits(packed+'\n'+line))continue;
+      lines.push(line);
+      packed+='\n'+line;
+      seen.add(key);
+      selected.add(row.id);
+      used.add(item.f.id);
+    }
+  }
+  if(options.castReport) Object.assign(options.castReport,{eligible:eligible.length,included:selected.size,
+    omitted:eligible.length-selected.size,actorLines:lines.slice()});
+  return lines;
+}
+
 /**
  * 拼装当前在场 NPC 动向、外界风声与汇流暗线。
  * 当传入 mode（compact/standard/detailed）或 maxChars >= 1000 时，启用分渠道独立配额与演进人设按需注入；
@@ -316,10 +415,20 @@ export function buildSceneEcho(state, options = {}) {
   const macroSummaryCap = isExtended ? 220 : 60;
   const macroOmenCap = isExtended ? 200 : 64;
 
+  const guide = isExtended
+    ? '（参考顺序为现场人物和环境、相关线索、外部变化。只在现场有依据时参考，允许本轮不引出新事件。保留原作语气，未收到的消息不算已知。）'
+    : '（保持原作和当前对话的语气。有依据时，通过现场细节、交谈或其他合适的渠道体现变化。不要改写已发生的事或泄露秘密。）';
+  const closing=scene?.closing?'本轮按玩家意愿自然收尾，保留已发生的影响，不追加悬念。':'';
+  const cast=typeof scene?.currentDetail==='function' && isExtended && npcIds.length>0;
+  const suggestion='沿用原作语气。按人物所知、打算与现场情况判断是否行动、开口或打断，也可以不行动。未收到的消息不算已知。玩家自行回应。';
+  let head=SCENE_ECHO_MARK+(cast&&!scene.closing?suggestion:guide)+closing;
+  const limit=cast && explicitMax>0 ? Math.min(maxChars,explicitMax) : maxChars;
+  const fits=value=>value.length<=limit && (!options.castFits || options.castFits(value));
   // 一、在场与提及人物状态及知情经历
   const appendActorLine = (aid, isMentionedOnly = false) => {
     const actor = actorMap.get(aid);
-    if (!actor || actor.alive === false) return false;
+    if (!actor || actor.alive === false || cast && (actor.ignored || actor.lastSeenFloor>currentFloor ||
+        actor.world && actor.world!==scene.world)) return false;
 
     const actorGrants = [];
     for (let i = grants.length - 1; i >= 0; i--) {
@@ -328,7 +437,7 @@ export function buildSceneEcho(state, options = {}) {
       if (!['ACTOR', 'WITNESS', 'HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType)) continue;
       const f = factMap.get(g.factId);
       if (!f || f.origin !== 'sim') continue;
-      if(scene&&!scene.active(f))continue;
+      if(scene && !(cast ? scene.currentDetail(f) : scene.active(f)))continue;
       if (userActorId && f.entities?.[0] === userActorId) continue;
       const view = knowledge.get(aid, f.id);
       if (view?.grant !== g || scene&&!scene.personal(f,view)) continue;
@@ -337,7 +446,7 @@ export function buildSceneEcho(state, options = {}) {
       if (actorGrants.length >= (isExtended ? 2 : 1)) break;
     }
 
-    const activeWorld = options.world || (currentFloor != null ? state.clock?.timeline?.rows?.[currentFloor]?.world : null) || actor.world || null;
+    const activeWorld = options.world || scene?.world || (currentFloor != null ? state.clock?.timeline?.rows?.[currentFloor]?.world : null) || actor.world || null;
     const liveGoal = effectiveActorGoal(actor, state, { floor: currentFloor, world: activeWorld, knowledge });
     const liveDyn = effectiveDynamicProfile(actor, state, { floor: currentFloor, world: activeWorld, knowledge });
     const parts = [];
@@ -357,14 +466,33 @@ export function buildSceneEcho(state, options = {}) {
     if (!parts.length) return false;
     const shownName = displayNameForViewers(actor, viewerIds) || actor.name;
     const tag = isMentionedOnly ? '（提及待衔接）' : '';
-    actorLines.push(`- ${shownName}${tag}：${parts.join('；')}`);
+    const prefix='- '+shownName+tag+'：';
+    if (cast && !isMentionedOnly) {
+      // Keep complete details, so a tight budget cannot drop a qualification.
+      const normal=maskSecretIdentitiesInText(state,prefix+parts.join('；'),viewerIds);
+      if (!fits(head+'\n'+normal)) {
+        const shorter=parts.map(part=>maskSecretIdentitiesInText(state,prefix+part,viewerIds))
+          .find(line=>fits(head+'\n'+line));
+        actorLines.push(shorter||normal);
+      } else actorLines.push(normal);
+    } else actorLines.push(prefix+parts.join('；'));
     return true;
   };
 
-  for (const aid of npcIds) {
-    if (isExtended ? actorLines.length >= modeCfg.actors : !canAddLegacy()) break;
-    appendActorLine(aid, false);
+  if(cast && (npcIds.length>1 || userActorId && options.presentActorIds.includes(userActorId))){
+    actorLines.push(...foregroundCast(state,options,npcIds,viewerIds,actorMap,knowledge,usedFactIds,head,fits));
+  } else {
+    for (const aid of npcIds) {
+      if (isExtended ? actorLines.length >= modeCfg.actors : !canAddLegacy()) break;
+      appendActorLine(aid, false);
+    }
+    if (cast && options.castReport){
+      const rows=actorLines.filter(line=>fits(head+'\n'+line));
+      Object.assign(options.castReport,{eligible:actorLines.length,included:rows.length,
+        omitted:actorLines.length-rows.length,actorLines:rows.slice()});
+    }
   }
+  if (cast && !actorLines.length)head=SCENE_ECHO_MARK+guide+closing;
   if (isExtended && mentionedIds.length) {
     let mAdded = 0;
     const mCap = options.mode === 'compact' ? 1 : 2;
@@ -509,11 +637,15 @@ export function buildSceneEcho(state, options = {}) {
   const lines = [...actorLines, ...localLines, ...cueLines, ...arcLines, ...rippleLines, ...macroLines]
     .map(line => maskSecretIdentitiesInText(state, line, viewerIds));
   if (!lines.length) return '';
-  const guide = isExtended
-    ? '（参考顺序为现场人物和环境、相关线索、外部变化。只在现场有依据时参考，允许本轮不引出新事件。保留原作语气，未收到的消息不算已知。）'
-    : '（保持原作和当前对话的语气。有依据时，通过现场细节、交谈或其他合适的渠道体现变化。不要改写已发生的事或泄露秘密。）';
-  const closing=scene?.closing?'本轮按玩家意愿自然收尾，保留已发生的影响，不追加悬念。':'';
-  let out = `${SCENE_ECHO_MARK}${guide}${closing}\n${lines.join('\n')}`;
+  if (cast) {
+    let out=head;
+    for (const line of lines) {
+      const next=out+'\n'+line;
+      if (fits(next))out=next;
+    }
+    return out===head?'':out;
+  }
+  let out = head+'\n'+lines.join('\n');
   if (out.length > maxChars) {
     out = out.slice(0, Math.max(0, maxChars - 1)) + '…';
   }

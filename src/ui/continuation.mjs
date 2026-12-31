@@ -52,6 +52,92 @@ function describe(d){
     d.repairCount||d.displayCount?'其余记录中可识别的占位符差异 '+d.displayCount+' 处，可单独确认的编号 '+d.repairCount+' 处。':'',
     '请核对这些楼层的选稿和变量，或改选其他完整备份。不要删除楼层。'].filter(Boolean).join('\n');
 }
+const difference={
+  endings:'换行格式不同',spacing:'只发现空格、缩进或换行差异',
+  status:'末尾的状态栏占位符有差异',content:'两份文字有差异',
+  large:'文字过长，未展开比对'
+};
+const advice={
+  endings:'换行格式会影响原文比对。先保留这份备份，再对照同一进度的原生备份。',
+  spacing:'排版差异也可能影响插件标记。请用酒馆原生导出的完整备份核对，不要批量删空格。',
+  status:'这处差异不符合已知的安全例外。请核对当时的状态栏和选稿，不要删除占位符。',
+  content:'请在备份中核对最终保留的剧情和对应变量。拿不准时，改选同一进度的完整备份。',
+  large:'请在本地备份中核对这一楼的两份文字和变量。',
+  index:'选中的编号找不到对应稿件。请找候选稿还完整的备份，不要手改编号。',
+  shape:'候选稿或附带记录不完整。请改选酒馆原生导出的完整备份。',
+  slot:'当前选稿没有对应变量。请找保留了这份选稿和变量的备份，不要借用其他稿的变量。',
+  ambiguous:'无法确认这条记录可以原样保留。请用未经转换的酒馆原生备份核对。'
+};
+function evidence(item){
+  const notes=[];
+  if(item.selected)notes.push('选中第 '+item.selected+' 稿，共 '+item.count+' 稿。');
+  if(item.match)notes.push('正文与第 '+item.match+' 稿相同，无法据此改选。');
+  if(item.variable==='missing')notes.push('当前选稿还缺少对应变量。');
+  if(item.variable==='present')notes.push('有对应的变量记录，尚未核实内容。');
+  if(item.kind==='content'&&!item.available)notes.push('含标记或可能敏感的内容，已隐藏片段。');
+  return notes.join('\n');
+}
+function putExcerpt(target,part){
+  const line=target[0],doc=line.ownerDocument;
+  const visible=t=>t.replace(/\r/g,'␍').replace(/\n/g,'↵').replace(/[ \u3000]/g,'·').replace(/\t/g,'⇥');
+  const mark=doc.createElement('mark');
+  mark.textContent=visible(part.change)||'∅';
+  line.replaceChildren(visible(part.before),mark,visible(part.after));
+}
+
+// The navigator has no write action. A new floor always starts with text hidden.
+function mountConflictReview(el,app,stale){
+  let total=0,index=0,turn=0,open=false;
+  function conceal(){
+    open=false;
+    el('compare').prop('hidden',true);
+    el('a').text('');el('b').text('');
+    el('reveal').attr('aria-expanded','false').text('查看差异片段（可能剧透）');
+  }
+  function clear(){
+    total=0;turn++;conceal();
+    el('review').prop('hidden',true);
+    for(const key of ['kind','evidence','advice','current'])el(key).text('');
+  }
+  async function show(next,reveal=false){
+    if(next<0||next>=total)return;
+    const ticket=++turn;
+    index=next;conceal();
+    el('reveal').prop('hidden',true);
+    el('prev').prop('disabled',next===0);
+    el('next').prop('disabled',next===total-1);
+    el('current').text('读取中…');
+    for(const key of ['kind','evidence','advice'])el(key).text('');
+    try{
+      const item=await app.inspect(next,reveal);
+      if(ticket!==turn)return;
+      el('current').text('第 '+item.floor+' 楼 · '+(next+1)+'/'+total);
+      el('kind').text(difference[item.kind]||reason[item.code]);
+      el('evidence').text(evidence(item));
+      el('advice').text(advice[item.kind||item.code]);
+      el('reveal').prop('hidden',!item.available);
+      if(item.excerpts){
+        putExcerpt(el('a'),item.excerpts[0]);putExcerpt(el('b'),item.excerpts[1]);
+        open=true;
+        el('compare').prop('hidden',false);
+        el('reveal').attr('aria-expanded','true').text('收起片段');
+      }
+    }catch{
+      if(ticket===turn)stale();
+    }
+  }
+  el('prev').on('click',()=>void show(index-1));
+  el('next').on('click',()=>void show(index+1));
+  el('reveal').on('click',()=>open?conceal():void show(index,true));
+  el('details').on('toggle',()=>{
+    if(total&&!el('details').prop('open')){turn++;conceal();void show(index)}
+  });
+  return {
+    clear,active:()=>total>0,
+    start(count){total=count;el('review').prop('hidden',false);void show(0)}
+  };
+}
+
 function rows(index,total){
   return index.map(i=>'#'+i).join('、')+(total>index.length?' 等 '+total+' 条':'');
 }
@@ -60,10 +146,12 @@ export function mountContinuation(root,app,compare){
   const el=id=>root.find('#we-copy-'+id);
   const status=el('status');
   let ready=false,busy=false,issued=false,repair=false,seq=0,summary='';
+  const review=mountConflictReview(el,app,()=>{clear();paint(errors.get('stale'))});
   const report=el('progress');
   function clearReport(){ report.text('').prop('hidden',true); }
   el('check').on('click',async()=>{
     if(!compare||busy)return;
+    if(review.active())clear();
     const id=++seq;
     busy=true;
     el('check').prop('disabled',true);
@@ -85,11 +173,11 @@ export function mountContinuation(root,app,compare){
     el('save').prop('hidden',repair).prop('disabled',busy||!ready||issued||repair);
     el('repair').prop('hidden',!repair).prop('disabled',busy||!ready||issued||!repair);
     el('verify').prop('disabled',busy||!ready);
-    el('reset').prop('disabled',!ready&&!busy);
+    el('reset').prop('disabled',!ready&&!busy&&!review.active());
   }
   function clear(){
     seq++;
-    clearReport();summary='';app.reset();
+    clearReport();review.clear();summary='';app.reset();
     busy=ready=issued=repair=false;
     paint(help);
   }
@@ -97,7 +185,7 @@ export function mountContinuation(root,app,compare){
     if(busy)return;
     const id=++seq;
     clearReport();
-    if(action==='preview'){summary='';ready=issued=repair=false;}
+    if(action==='preview'){review.clear();summary='';ready=issued=repair=false;}
     busy=true;
     paint(action==='preview'?'检查存档和选稿…':action==='confirm'?'再次核对原档…':'正在逐项比对副本…');
     let line;
@@ -125,7 +213,9 @@ export function mountContinuation(root,app,compare){
       }
     }catch(e){
       if(id!==seq)return;
-      if(action!=='verify'||e?.message==='stale'){app.reset();ready=issued=repair=false}
+      if(action==='preview'&&e?.message==='swipe'&&e.diagnostics?.blocked&&app.inspect){
+        review.start(e.diagnostics.blocked);
+      }else if(action!=='verify'||e?.message==='stale'){app.reset();ready=issued=repair=false;review.clear()}
       line=action==='verify'&&e?.message!=='stale'?errors.get('mismatch'):
         e?.message==='swipe'&&e.diagnostics?describe(e.diagnostics):
         e?.code==='WE_ORIGIN_BUSY'?'这份聊天有任务正在运行，可能在其他页面。请等它结束后重新读取，未生成副本。':

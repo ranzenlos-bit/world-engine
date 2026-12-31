@@ -82,7 +82,7 @@ async function* lines(file,freeze,check) {
 }
 
 export async function snapshot(file,options,check) {
-  const freeze=[],patches=[];
+  const freeze=[],patches=[],conflicts=[];
   let reader,start;
   for await(const row of lines(file,freeze,check)){
     if(!reader){
@@ -90,13 +90,32 @@ export async function snapshot(file,options,check) {
       reader=beginArchive(row.text,options);
       start=row.stop-(row.text.endsWith('\r')?1:0);
     }else{
-      const edit=reader.add(row.text);
+      const edit=reader.add(row.text,options?.onConflicts ?
+        (floor,code)=>conflicts.push({floor,code,start:row.start,stop:row.stop}) : undefined);
       if(edit>=0)patches.push(row.start+bytes(row.text.slice(0,edit)));
     }
   }
   if(!reader)reject('empty');
   check();
-  return {...reader.finish(),raw:new Blob(freeze,mime),start,patches};
+  let plan;
+  try { plan=reader.finish() }
+  catch(e){
+    if(e.message==='swipe' && options?.onConflicts && conflicts.length===e.diagnostics?.blocked){
+      // The failed preview can only read one frozen row. Never give it a copy plan.
+      options.onConflicts(conflictReader(new Blob(freeze,mime),conflicts));
+    }
+    throw e;
+  }
+  return {...plan,raw:new Blob(freeze,mime),start,patches};
+}
+
+function conflictReader(raw,conflicts) {
+  return async (index,check)=>{
+    if(!Number.isSafeInteger(index)||index<0||index>=conflicts.length)reject('select');
+    const {floor,code,start,stop}=conflicts[index];
+    const line=decode(await block(raw,start,stop,check));
+    return {floor,code,line,row:JSON.parse(line)};
+  };
 }
 
 export async function compareBytes(expected,actual,check,code) {

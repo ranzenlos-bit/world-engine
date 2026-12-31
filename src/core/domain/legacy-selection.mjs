@@ -79,3 +79,51 @@ export function otherDisplayForm(m,store,floor) {
   if(selectionIssue(bare,store,floor)!=='display')return;
   return m.mes===bare.mes?{...m,mes:m.swipes[0]}:bare;
 }
+
+// Read-only hints. They must never influence selectionIssue or the backup bytes.
+const statusTail=/(?:<(?:Global)?StatusPlaceHolderImpl(?:_\d+)?\s*\/>\s*)$/i;
+const hiddenMarkup=/[<>{}\u0000-\u0008\u000b\u000c\u000e-\u001f\u202a-\u202e\u2066-\u2069]|&(?:lt|#0*60|#x0*3c);|(?:\x60{3}|~~~)|(?:api[-_ ]?key|authorization|bearer|password|secret|token|cookie|密钥|密码|令牌|sk-)[\s:=\w-]/i;
+
+function changeExcerpt(a,b) {
+  // Keep both common ends out of the highlight. Retain whole Unicode code points.
+  const x=Array.from(a),y=Array.from(b);
+  let left=0,right=0;
+  while(left<x.length && x[left]===y[left])left++;
+  const limit=Math.min(x.length,y.length)-left;
+  while(right<limit && x[x.length-1-right]===y[y.length-1-right])right++;
+  const part=chars=>{
+    const stop=chars.length-right;
+    const clip=(start,end)=>chars.slice(start,end).join('');
+    return {
+      before:(left>18?'…':'')+clip(Math.max(0,left-18),left),
+      change:clip(left,Math.min(stop,left+80))+(stop-left>80?'…':''),
+      after:clip(stop,stop+18)+(right>18?'…':'')
+    };
+  };
+  return [part(x),part(y)];
+}
+
+export function reviewDifference(row,code,reveal=false) {
+  const s=row.swipes,id=row.swipe_id;
+  const count=Array.isArray(s)?s.length:0;
+  const selected=Number.isSafeInteger(id)&&id>=0&&id<count?id+1:null;
+  const info={count,selected};
+  if(code!=='text'||!selected)return info;
+  const a=row.mes,b=s[id];
+  const matches=s.findIndex(t=>t===a);
+  if(matches!==-1)info.match=matches+1;
+  if(Array.isArray(row.variables)&&row.variables.some(x=>x!=null))
+    info.variable=row.variables[id]==null?'missing':'present';
+  // Do not normalize for acceptance. Even a whitespace edit may affect a macro.
+  if(a.length+b.length>131072)return {...info,kind:'large'};
+  const normalize=t=>t.replace(/\r\n?/g,'\n');
+  const plain=t=>t.replace(/[ \t\r\n\u3000]/g,'');
+  const tail=t=>t.replace(statusTail,'').trimEnd();
+  info.kind=normalize(a)===normalize(b)?'endings':
+    plain(a)===plain(b)?'spacing':
+    (statusTail.test(a)||statusTail.test(b))&&tail(a)===tail(b)?'status':'content';
+  info.available=info.kind!=='status'&&!hiddenMarkup.test(a)&&!hiddenMarkup.test(b);
+  if(reveal && info.available)info.excerpts=changeExcerpt(a,b);
+  return info;
+}
+

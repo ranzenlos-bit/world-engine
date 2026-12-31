@@ -65,13 +65,15 @@ export function isAuxiliary(messages, frame = null) {
 
 const guide = '\n使用含 game_content 字段的回复工具时，把完整建图块写在该字符串末尾，位于正文和附属标签之后。不要新增工具或单独的参数。';
 
+export const ruleText = body => body + guide;
+
 // Supply only blocks just issued by the engine. Never infer ownership from a label,
 // reconstruct a missing native prompt, or move any user, tool or multimedia message.
 export function place(messages, frame, issued, {native = false, skip = false, allowRule = true} = {}) {
   const remove = [], insert = [];
   for (const {name,body,rule} of issued) {
     if (!body) continue;
-    const content = rule ? body + guide : body;
+    const content = rule ? ruleText(body) : body;
     if (native) {
       const found = [];
       for (let i = frame.start + 1; i < frame.stop; ++i) {
