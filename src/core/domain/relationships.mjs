@@ -147,21 +147,50 @@ export function unsupportedSummary(obj){
 
 // Use existing personal records only, after a real trigger. The gap has no
 // synthetic events or independent clock. No global facts are sent here.
+// Keep a bounded sample of established changes, not one invented step per year.
+export function lifeAnchors(rows,name,from,to){
+  const seen=new Set(),keep=[];
+  const changes=[/开店|接手|学徒|开业|任职|经营|拜师|创立|创办|传授|继任|退休|转行/u,
+    /迁居|搬到|搬离|回乡|返乡|定居|离开故乡/u,/成婚|结婚|收养|收徒|履行|兑现|完成|毕业/u];
+  for(const f of rows){
+    if(f.floor<=from||f.floor>=to||!f.content.includes(name)||/[<>{}\n]|没有|未能|尚未|愿望|目标|准备|打算|希望|约定|可能|将要|听说|据说|传闻|猜测|梦见|如果|回忆|计划/u.test(f.content))continue;
+    const kind=changes.findIndex(re=>re.test(f.content));
+    if(kind===-1||seen.has(kind))continue;
+    seen.add(kind);keep.push(f);
+    if(keep.length===2)break;
+  }
+  return keep.reverse();
+}
+
 export function returnContext(state,actor,world,floor,knowledge) {
+  if(!actor?.name||actor.alive===false||actor.world&&actor.world!==world)return '';
   const t=state.living?.tasks?.find(v=>v.world===world&&v.id===actor.id);
   const since=t?.rest?.floor??t?.last;
-  if(!Number.isSafeInteger(since)||since>=floor)return '';
+  if(Number.isSafeInteger(since)&&since>=floor)return '';
   const available=activeRows(state,floor).filter(f=>{
     const v=knowledge.get(actor.id,f.id);
-    return (!f.world||f.world===world)&&!f.isSecret&&!f.requiresAbilities?.length&&
+    return (f.world===world||!f.world&&(!state.clock?.timeline?.rows?.[f.floor]?.world||state.clock.timeline.rows[f.floor].world===world))&&f.origin==='ep_delta'&&!f.observationOnly&&!f.isSecret&&!f.requiresAbilities?.length&&
       v?.original&&['ACTOR','WITNESS'].includes(v.kind)&&v.grant.knownAtFloor===f.floor&&
       f.entities?.includes(actor.id)&&!uncertain.test(f.content)&&f.content?.length<=120;
   }).sort((a,b)=>b.floor-a.floor);
-  const event=available.find(f=>f.floor>since&&/重逢|当面交谈|收到|求助|遇险|委托|期限已到/u.test(f.content)&&
+  const event=available.find(f=>(Number.isSafeInteger(since)?f.floor>since:f.floor===floor)&&/重逢|当面交谈|收到|求助|遇险|委托|期限已到/u.test(f.content)&&
     !/未能|没有|路过|并未|尚未|未收到/u.test(f.content));
   if(!event)return '';
-  const before=available.filter(f=>f.floor<=since&&/职业|任职|学徒|经营|约定|承诺|亲耳|当面|希望|学习|决定|训练/u.test(f.content)).slice(0,3);
+  const cutoff=Number.isSafeInteger(since)?since:event.floor-1;
+  const before=available.filter(f=>f.floor<=cutoff&&/职业|任职|学徒|经营|约定|承诺|亲耳|当面|希望|学习|决定|训练/u.test(f.content)).slice(0,3);
   if(!before.length)return '';
-  return '个人经历（只补当前行动需要的部分）。旧职业、地点和目标只代表当时，留白可保持不变。禁止追造相遇、旧怨、背约或未经证实的成长。依据按先后排列：'+
-    JSON.stringify([...before.reverse(),event].map(f=>[f.id,f.floor,f.content]));
+  const changes=lifeAnchors(available,actor.name,before[0].floor,event.floor);
+  // Only read actual selected jumps since the latest old observation.
+  // A lack of observations does not establish uninterrupted elapsed time.
+  let span=0;
+  const clock=state.clock?.timeline;
+  if(clock?.version===1&&clock.rows)for(const [key,r] of Object.entries(clock.rows)){
+    if(+key<=before[0].floor||+key>event.floor||!r||typeof r!=='object')continue;
+    if(r.world!==world||r.cut||r.issue||r.source==='held'){span=0;break}
+    if(Number.isFinite(r.years)&&r.years>0&&r.years<=99999)span=Math.max(span,r.years);
+  }
+  const gap=span?'其间剧情有一次跨过'+(span===0.5?'半年':span+'年')+'。这不代表本人一直在场或经历了同样的时间。':'';
+  return gap+'个人经历（只补当前行动需要的部分）。旧职业、地点和目标只代表当时，留白可保持不变。禁止追造相遇、旧怨、背约或未经证实的成长。'+
+    '跨年也只展开与眼前有关的一件事。既有经历必须相容，失联不代表拒绝，不能靠年月推定生死、突破或变心。依据按先后排列：'+
+    JSON.stringify([...before.reverse(),...changes,event].map(f=>[f.id,f.floor,f.content]));
 }

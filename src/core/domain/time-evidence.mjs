@@ -95,6 +95,22 @@ function sceneClock(body){
   return {head:active?heading:null,jump:jump&&!hypothetical.test(next)?jump[1]||jump[2]:null};
 }
 
+// A calendar year is not a fixed duration. Keep a narrative span even in
+// worlds where no conversion to minutes is justified.
+export function sceneYears(body){
+  if(typeof body!=='string'||!/年/u.test(body.slice(0,120))||
+    /或许|大概|若是|一旦|将来|预定|将要|我将|你将|未来|计划|想象|说不定|未必/u.test(body.trim().split(/[。！\n]/u,1)[0]))return null;
+  const jump=sceneClock(body).jump;
+  const token=jump&&/^(?:(?:我|你|主角)?(?:闭关|沉睡|休眠|修行)(?:了)?)?\s*(半|\d{1,5}|[一二两三四五六七八九十百千]{1,4})\s*年(?:之?后)?$/u.exec(jump)?.[1];
+  if(!token)return null;
+  if(token==='半')return 0.5;
+  if(/^\d+$/.test(token))return Number(token)||null;
+  const parts=/^(?:([一二两三四五六七八九]?)([千百十]))?([一二两三四五六七八九])?$/u.exec(token);
+  if(!parts||parts[3]&&parts[2]&&parts[2]!=='十')return null;
+  const n=c=>'零一二三四五六七八九'.indexOf(c.replace('两','二'));
+  return (parts[2]?(parts[1]?n(parts[1]):1)*({十:10,百:100,千:1000})[parts[2]]:0)+(parts[3]?n(parts[3]):0);
+}
+
 const problems={
   dayFields:'剧情日序有不同说法，请核对正文与角色卡',
   fields:'角色卡里有多份日期、钟点或世界记录，无法对应',
@@ -112,7 +128,7 @@ export function timeProblem(reason){
   return Object.hasOwn(problems,reason)?problems[reason]:'';
 }
 
-export function elapsedEvidence({markup,body,previous,current},durationMs){
+export function elapsedEvidence({markup,body,previous,current,yearDays},durationMs){
   const list=[];
   let legacy=0, invalid=false;
   // Recognise complete foreground blocks only. Never search inside a character
@@ -137,6 +153,10 @@ export function elapsedEvidence({markup,body,previous,current},durationMs){
     const ms=passage(jump,durationMs);
     if(ms!==null)list.push(['body',ms]);
   }
+  const years=jump&&sceneYears(body);
+  const span=years*yearDays*DAY;
+  if(years&&Number.isSafeInteger(yearDays)&&yearDays>0&&Number.isSafeInteger(span))
+    list.push(['body',span]);
   const diff=between(previous,current);
   if(diff!==null)list.push(['variable',diff]);
   const hold=reason=>({issue:'conflict',reason,ms:0,legacy});
@@ -146,6 +166,14 @@ export function elapsedEvidence({markup,body,previous,current},durationMs){
     return hold(sources.size===1?(sources.has('tag')?'tags':'reverse'):
       sources.size===3?'multiple':sources.has('tag')?(sources.has('body')?'tagBody':'tagCard'):'bodyCard');
   }
+  if(years&&!yearDays&&diff!=null){
+    const a=instant(previous),b=instant(current);
+    if(!a?.date||!b?.date||!Number.isInteger(years)||
+       Number(current.trim().slice(0,4))-Number(previous.trim().slice(0,4))!==years||
+       current.trim().slice(4)!==previous.trim().slice(4))
+      return hold('bodyCard');
+  }
+  if(years&&!yearDays&&diff==null&&list.length)return hold('tagBody');
   if(!list.length)return {source:invalid?'unclear':'none',ms:0,legacy};
   // An absolute heading only checks a duration. It cannot add one on its own.
   const start=stampOf(previous),end=stampOf(current);

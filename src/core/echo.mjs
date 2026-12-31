@@ -137,13 +137,13 @@ function sceneExperience(state,{ids,input,sent,chat,room,selected,story},view=kn
 
 // Reconstruct only what a returning person actually experienced. No synthetic
 // encounter, catch-up request or new copy of the archive is needed.
-function reunionNote(state,person,usable,retired,view,{chat,input,sent,room,selected,story}){
+function reunionNote(state,person,usable,retired,view,{chat,input,sent,room,selected,story,lifeAnchors,sceneYears}){
   if(typeof story!=='function'||/如果|假如|梦见|想起|路过|没进去|擦肩|并未|未见|听说/u.test(input))return '';
   const id=person.id, name=person.name, ids=[id];
   if(state.actors.some(a=>a!==person&&a.aliases?.includes(name)))return '';
   const direct=f=>{
     if(!Number.isSafeInteger(f.floor)||f.floor<0||f.floor>=chat.length-1||retired.has(f.id)||
-       f.origin!=='ep_delta'||f.isSecret||f.requiresAbilities?.length||!f.entities?.includes(id)||
+       f.origin!=='ep_delta'||f.observationOnly||f.isSecret||f.requiresAbilities?.length||!f.entities?.includes(id)||
        !f.content?.includes(name)||f.content.length>104||
        /[<>{}|\n？?]|可能|假如|据说|梦见|计划|传闻|如果|听说|猜测|准备|打算/u.test(f.content))return false;
     const v=view.get(id,f.id),source=chat[f.floor];
@@ -158,8 +158,9 @@ function reunionNote(state,person,usable,retired,view,{chat,input,sent,room,sele
   const paired=t=>['玩家','访客','你',user].some(n=>n&&n!==name&&t.includes(n));
   const current=usable.find(f=>f.floor===chat.length-2&&paired(f.content||'')&&/重逢|再次见到|当面认出|再度相见/u.test(f.content)&&
     !/没有|未曾|未能|并未|未见|错过|擦肩|不曾|没能|路过/u.test(f.content)&&direct(f));
-  if(!current)return '';
+  if(!current||current.world&&person.world&&current.world!==person.world)return '';
   const calendar=t=>{
+    if(/历|曆|纪元|紀元/u.test(t))return;
     const m=t.match(/(?:^|[^\d])(\d{1,5})年(\d{1,2})月(\d{1,2})日/u);
     if(!m)return;
     const [y,month,d]=m.slice(1).map(Number);
@@ -167,12 +168,13 @@ function reunionNote(state,person,usable,retired,view,{chat,input,sent,room,sele
     return {y,md:month*100+d};
   };
   const now=calendar(current.content);
+  const years=sceneYears?.(story(chat[current.floor].mes));
   for(const f of usable){
     if(f.floor>=current.floor||f.world!==current.world||!paired(f.content||'')||!direct(f))continue;
     const words=f.content.trim();
     if(/匿名|不知.{0,8}(?:身份|是谁)|不认识|不知道是谁|没有认出|隐瞒身份/u.test(words+current.content))continue;
-    if(!/亲耳听到|亲眼看见|当面告诉|亲手|曾经答应|记得|习惯|怕苦|不喝|喜欢|讨厌|偏爱/u.test(words)||
-       !/告诉|亲耳|亲眼|亲手|记得|当面/u.test(words)||sent.includes(words)||input.includes(words))continue;
+    if(!/亲耳听到|亲眼看见|当面告诉|亲手|曾经答应|记得|习惯|怕苦|不喝|喜欢|讨厌|偏爱|学徒|任职|经营|拜师|开店|收徒|传授/u.test(words)||
+       !/告诉|亲耳|亲眼|亲手|记得|当面|同行|一同/u.test(words)||sent.includes(words)||input.includes(words))continue;
     if(!(/重逢|认出|还记得|老朋友|好久不见/u.test(input)||(f.keywords||[]).some(k=>k?.length>=2&&k!==name&&words.includes(k)&&input.includes(k))))continue;
     const then=calendar(words);
     if(now&&then&&(now.y<then.y||now.y===then.y&&now.md<then.md))continue;
@@ -184,8 +186,18 @@ function reunionNote(state,person,usable,retired,view,{chat,input,sent,room,sele
       if(years>=0&&Number(m[1])+years<=120)
         age='若一直按普通年历成长，现年'+(Number(m[1])+years)+'岁。';
     }
+    const later=lifeAnchors?.(usable.filter(g=>g.floor>f.floor&&g.floor<current.floor&&g.world===current.world&&
+      !sent.includes(g.content)&&!input.includes(g.content)&&direct(g)),name,f.floor,current.floor)??[];
+    if(usable.some(g=>g.floor>f.floor&&g.floor<current.floor&&g.world===current.world&&g.entities?.includes(id)&&
+      /沉睡|冻结|停滞|重生|长生|逆转|读档|穿越/u.test(g.content)))age='';
+    const gap=years&&!now?'本次场景跨过'+(years===0.5?'半年':years+'年')+'。':'';
+    const continuity=later.map(g=>g.content.replace(/[。！]$/u,'')+'。').join('');
     const line='重逢时可用的旧经历（仅限'+name+'）：'+words.replace(/[。！]$/u,'')+'。'+age+'只说明当时的情况，不推断对方现在的想法或近况。';
-    if(line.length<=room&&view.redact(line,ids)===line&&maskSecretIdentitiesInText(state,line,ids)===line)return line;
+    const detail=gap||continuity?gap+(continuity?'另有亲历记录，按先后为'+continuity:'')+
+      '只让眼前细节呼应过去，不补造生死、突破或变心。':'';
+    for(const note of [line+detail,line]){
+      if(note.length<=room&&view.redact(note,ids)===note&&maskSecretIdentitiesInText(state,note,ids)===note)return note;
+    }
   }
   return '';
 }

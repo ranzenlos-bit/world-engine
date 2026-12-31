@@ -139,9 +139,18 @@ export function observeSky(state,options={},knowledgeView){
  }
  const roster=new Map();
  for(const [id,a] of people)if(!past||present.has(id))roster.set(id,{id,name:text(a.name)||'未命名'});
+ // The overview precedes the reader. Do not preview an unknown original
+ // in a star label, recent list or text match before opening the audit tools.
+ if(options.viewer!==undefined&&!options.ledger){
+   const players=Array.from(people.values()).filter(a=>a.name===options.viewer);
+   for(const e of events.values()){
+     const seen=players.length===1?e.views.get(players[0].id):null;
+     e.veiled=e.secret||e.skill||!seen?.original||!dated(seen.grant.knownAtFloor)||e.floor===null||seen.grant.knownAtFloor<e.floor;
+   }
+ }
  const term=text(query).toLowerCase();
  const match=id=>roster.get(id)?.name.toLowerCase().includes(term);
- const ordered=Array.from(events.values()).filter(e=>!term||e.content.toLowerCase().includes(term)
+ const ordered=Array.from(events.values()).filter(e=>!term||!e.veiled&&e.content.toLowerCase().includes(term)
    ||[...e.members].some(match)||[...e.views.keys()].some(match))
    .sort((a,b)=>b.last-a.last||(b.floor??-1)-(a.floor??-1)||cmp(a.id,b.id));
  const selected=ordered.find(e=>e.id===focus);

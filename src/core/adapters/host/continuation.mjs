@@ -1,5 +1,6 @@
-import {chatKey,withOrigin} from './backfill-origin.mjs';
+import {chatKey,withOrigin,progressScope,readTrail,inspectProgress} from './backfill-origin.mjs';
 
+export {inspectProgress};
 const KEY='world_engine_v1';
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const object=x=>!!x&&typeof x==='object'&&!Array.isArray(x);
@@ -46,12 +47,14 @@ export function captureSource({context,current,readSaved},file){
   idle(ctx);
   const source={avatar:ctx.characters?.[ctx.characterId]?.avatar,chatId:ctx.chatId,headers:ctx.getRequestHeaders};
   const initialMeta=JSON.stringify(md);
-  const head=md[KEY]?.backfillHead;
+  const head=md[KEY]?.backfillHead,branch=progressScope(ctx);
+  const trail=readTrail(md[KEY],branch,head);
   const stillHere=()=>{
     const now=context();
     return valid()&&now?.chat===chat&&now?.chatMetadata===md&&now?.chatId===source.chatId&&
       now?.characterId===ctx.characterId&&now.groupId==null&&now.characters?.[now.characterId]?.avatar===source.avatar&&
-      now.chatMetadata[KEY]?.backfillHead===head;
+      now.chatMetadata[KEY]?.backfillHead===head&&progressScope(now)===branch&&
+      JSON.stringify(readTrail(md[KEY],branch,head))===JSON.stringify(trail);
   };
   const check=()=>{if(!stillHere())throw Error('stale');idle(context())};
   return {
@@ -67,6 +70,6 @@ export function captureSource({context,current,readSaved},file){
       if(JSON.stringify(md)!==initialMeta)throw Error('stale');
       compareMetadata(plan.header.chat_metadata,md);
     },
-    locked:fn=>withOrigin(scope,head,(_publish,alive)=>fn(()=>alive()&&stillHere()))
+    locked:fn=>withOrigin(scope,head,(_publish,alive)=>fn(()=>alive()&&stillHere()),{scope:branch,trail})
   };
 }

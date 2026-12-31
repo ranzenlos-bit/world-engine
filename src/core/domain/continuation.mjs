@@ -136,6 +136,7 @@ export function copyHeader(plan,integrity,repair=false){
   if(repairs.length && repair!==true)reject('repair');
   const next={...md[KEY]};
   delete next.backfillHead;
+  delete next.backfillTrail;
   if(next.cadence)next.cadence={...next.cadence,through:count-1};
   next.continuation={version:1,mode,through:count-1};
   if(repairs.length)next.continuation.swipeRepairs=repairs.map(floor=>({floor,from:1,to:0}));

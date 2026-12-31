@@ -5,7 +5,9 @@
 //   2. 「知情星轨」模式：地点-角色-事实三环知识溯源图，排查谁知道/不知道哪些秘密事实。
 import { knowledgeView } from '../core/knowledge.mjs';
 import { nameMark, closeView, playChart } from './star_chart.mjs';
+import { renderBook, bookCommand, paintBook } from './star-reader.mjs';
 import { observatory, observeCommand } from './observatory.mjs';
+import { mountCalendar } from './calendar-editor.mjs';
 export { nameMark };
 
 const VIEW_W = 720;
@@ -1281,11 +1283,16 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
   let journal=null;
   if(vs.mode==='chronicle'){
     const actors=new Map(rawActors.map(a=>[a.id,a]));
-    journal=observatory(state,vs,options.query||'',knowledgeView,id=>resolveActorVisual(actors.get(id),options.avatarResolver).url,
-      !!current?.querySelector('.ob-night .ob-horizon'),options.readMemoryTimes);
+    if(vs.reader&&options.readBook){
+      journal=renderBook(vs,options.readBook,id=>resolveActorVisual(actors.get(id),options.avatarResolver).url,options.query);
+      journal.filters='<button type="button" data-rd="leave">返回原星图筛选</button>';
+    }else journal=observatory(state,vs,options.query||'',knowledgeView,id=>resolveActorVisual(actors.get(id),options.avatarResolver).url,
+      !!current?.querySelector('.ob-night .ob-horizon'),options.readMemoryTimes,options.readBook?options.personaName??'':undefined);
+    if(!vs.reader&&options.readBook&&!vs.obs?.ledger)
+      journal.html='<button type="button" class="we-start-book" data-rd="enter"><b>✦　群星会记住你的故事</b><span>'+(vs.obs?.focus?'从这件事读起':vs.obs?.actor?'翻开人物列传':'世界纪事 · 人物列传')+'　›</span></button>'+journal.html;
     layoutResult={nodes:[],edges:[],stats:{shownFacts:journal.count}};
     barFiltersHtml=journal.filters;
-    countText=journal.count+(vs.obs?.ledger?' 条记录':' 件记录');
+    countText=journal.count+(vs.reader?' 篇故事':vs.obs?.ledger?' 条记录':' 件记录');
   } else if (vs.mode === 'relations') {
     const query=normalizeQuery(options.query);
     const searchChanged=query&&query!==vs.lastQuery;
@@ -1597,6 +1604,14 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
     patchChart(current,template.content.firstElementChild);
     shiftCenter(containerEl,current,was);
   }else containerEl.innerHTML=markup;
+  if(journal?.links)paintBook(containerEl,journal.links);
+  if(journal?.calendar){
+    mountCalendar(containerEl.querySelector?.('[data-cal-host]'),journal.calendar,message=>{
+      renderGraphCanvas(containerEl,state,{...options,fromJournal:false,mode:vs.mode});
+      const note=containerEl.querySelector?.('[data-cal-note]');
+      if(note)note.textContent=message+' '+note.textContent;
+    });
+  }
   if(current&&refocus&&!refocus.isConnected){
     const id=refocus.dataset;
     const target=Array.from(containerEl.querySelectorAll('button,select')).find(b=>
@@ -1719,6 +1734,11 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       const ctx = containerEl.__weCanvasRenderArgs;
       const cur = viewStates.get(containerEl);
       if (!ctx || !cur) return;
+      const rd=e.target?.closest?.('[data-rd]');
+      if(rd&&cur.mode==='chronicle'){
+        bookCommand(cur,rd,ctx.options.readBook);
+        rerender(true);return;
+      }
       const observer=e.target?.closest?.('[data-ob],[data-ob-person],[data-ob-fact],[data-ob-related]');
       if(observer&&cur.mode==='chronicle'){
         observeCommand(cur,observer);rerender();return;
@@ -1802,7 +1822,7 @@ export function renderGraphCanvas(containerEl, state, options = {}) {
       if (actBtn) {
         const act = actBtn.dataset?.act;
         if (act?.startsWith('mode-') || act?.startsWith('toggle-')) cur.leaf = 0;
-        if (act === 'mode-chronicle') { cur.mode='chronicle';cur.wide=false;cur.selectedId=null;if(cur.obs)cur.obs.ledger=cur.obs.steps=null; }
+        if (act === 'mode-chronicle') { delete cur.reader;cur.mode='chronicle';cur.wide=false;cur.selectedId=null;if(cur.obs)cur.obs.ledger=cur.obs.steps=null; }
         else if (act === 'mode-relations') { cur.mode = 'relations'; cur.selectedId = null; }
         else if (act === 'mode-epistemic') { cur.mode = 'epistemic'; cur.selectedId = null; }
         else if (act === 'toggle-unlinked') cur.showUnlinked = !cur.showUnlinked;

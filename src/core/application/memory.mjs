@@ -1,3 +1,5 @@
+import {lifeAnchors} from '../domain/relationships.mjs';
+import {sceneYears} from '../domain/time-evidence.mjs';
 import {requestedView,shotMaterial,VIEW_MARK} from '../domain/scene-views.mjs';
 export {requestedView};
 export {review,decide,correctionView,withCurrentFacts} from '../domain/corrections.mjs';
@@ -202,7 +204,7 @@ export function reminder(core,store,settings,ids,messages,chat,input,alreadyUsed
   const prefs=core.preferences({livingPrefs:store.livingPrefs});
   const limit=Number(prefs.budget)||core.ECHO_MODES[settings.echoDensity]?.maxChars||core.ECHO_MODES.standard.maxChars;
   const room=limit-alreadyUsed-core.SCENE_ECHO_MARK.length-1;
-  let line=core.personalReminder(state,{ids,input,sent,chat,room,selected,story});
+  let line=core.personalReminder(state,{ids,input,sent,chat,room,selected,story,lifeAnchors,sceneYears});
   if(line&&scene&&!scene.clean(line))line='';
   if(!line&&offer&&offer.length<=room&&!sent.includes(offer))line=offer;
   const boundary=state.living?.boundary;

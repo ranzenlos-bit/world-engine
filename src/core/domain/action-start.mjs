@@ -1,6 +1,6 @@
 // A start is the earliest permitted instant for one action, not a deadline.
 // Only a selected story fact known by the actor can release that action.
-import {calendarTarget,compareMoment,ordinal} from './story-calendar.mjs';
+import {calendarTarget,compareMoment,ordinal,localPrefix} from './story-calendar.mjs';
 import {activeFacts} from './intersections.mjs';
 
 const clean=s=>typeof s==='string'?s.trim().replace(/[。！.!]+$/u,'').trim():'';
@@ -17,7 +17,7 @@ export function startClause(text,name,next){
   if(!name||action.length<2||!line.startsWith(name)||!line.endsWith(action)||line.length>400||negative.test(line))return null;
   const head=line.slice(name.length,-action.length).trim();
   const marker=head.replace(qualifier,'').replace(/(?:开始|起|之后|以后|后|才可以|才能|才可|才|方可|可以|，|,|\s)+$/u,'');
-  if(!literal.test(marker)||/[。！？；;]|[前止]$/u.test(marker))return null;
+  if(!literal.test(marker)&&!localPrefix.test(marker)||/[。！？；;]|[前止]$/u.test(marker))return null;
   // Unrecognized precision must not silently turn a timed appointment into midnight.
   if(/^第/u.test(marker)){
     const day=ordinal(marker);

@@ -28,7 +28,7 @@ const destinations=[
  ['overview','世界期望','we-expect-open','告诉后台你偏爱什么，想避免什么','mark'],
  ['overview','按大纲走','we-outline','直接粘贴或跟随世界书条目，先在本地预览','guide'],
  ['sim','场景回响','we-scene-echo','遇到相关人物或地点时，给正文合适的线索','wind'],
- ['graph','剧情时间轴','timeline','按楼回看事件与人物各自的获知版本','orbit'],
+ ['graph','剧情时间轴','timeline','查日期、改时间，看看谁在什么时候听说了这件事','orbit'],
  ['overview','世界余响','we-reflections-open','场外回顾人物和世界变化，可能有剧透','wind'],
  ['log','社区与兼容诊断','we-diagnose','重新检测、更新公告','trace'],
  ['graph','关系星图与知情星轨','canvas','查看角色、传话与知情依据','constellation'],
@@ -37,12 +37,13 @@ const destinations=[
  ['care','图谱维护','we-clear','统计、清理与屏蔽名单','reset'],
  ['bridge','一键安全推荐','we-quick-safe','套用安全配置或撤销上次更改','shield'],
  ['log','运行状态','we-status','日志、连接和最近建图','trace'],
- ['care','旧档安全副本','we-copy-details','新建或核对副本','guide'],
+ ['care','旧档安全副本','we-copy-details','核对存档进度或创建副本','guide'],
  ['care','按楼号补图','we-backfill-details','漏记剧情 · 旧档增量回填','guide'],
  ['care','单楼建图','we-graph-floor','撤销、恢复与稿件确认','reset'],
  ['care','剧情纠正','we-fix-count','核对本档待确认的修正','mark'],
  ['sim','推进节奏和深度','we-sim','更换档位、设置间隔','advance'],
  ['sim','本档进度','we-sim-run','手动推进、停止推进与结果','advance'],
+ ['sim','推进故事','we-advance-open','读后台行动、往期和后续 · 免费','advance'],
  ['api','连接配置','we-prov-url','选择副 API 存档和提供方','trace'],
  ['know','知情与场外模式','we-ooc-mode','视角、标签与拦截','globe'],
  ['know','离线视角预览','we-preview-out','试读指定视角','find'],
@@ -95,7 +96,7 @@ const journeys={
  ]],
  resume:['接入旧档','从上次停下的地方继续','先看这份存档里有什么。没有公开见闻，不代表整份图谱丢了。',[
    ['we-copy-details','先留一份副本','核对当前聊天，再决定是否创建副本。','旧档副本'],
-   ['timeline','看看哪些人还记得','选一个人，点某次获知记录，回到当时的星图。只读，不改存档。','剧情时间轴'],
+   ['timeline','回看故事走到哪一天','点「查以前的时间」按楼查找。发现日期不对，可以点「修改时间」。','剧情时间轴'],
    ['we-backfill-details','补上漏记的几楼','先选「按楼号补图」，指定漏记楼层。核对预览后再决定是否发送。','按楼号补图'],
    ['we-graph-floor','换稿后记录不对？','先查那一楼的选稿和建图依据，避免把旧稿当成当前剧情。','单楼核对']
  ]],
@@ -116,6 +117,7 @@ const lookupWords={
  'we-quick-safe':safeKeywords,'we-wa-panel':'初次扫描 首次扫描 读取世界书 世界书分析 扫描世界书 世界书初次扫描 建立框架',
  'we-fill-details':'字典补漏 智能补漏 世界书补漏 漏网人物 补全人物','we-outline':'剧情大纲 粘贴大纲 按剧本走 续写 世界书条目',
  'we-reflections-open':'角色后来怎样了 剧透 幕后发生了什么 人物近况 场外回顾','we-expect-open':'想玩什么 许愿 偏好 不想 底线 目标',
+ 'we-copy-details':'存档进度不同 跨设备 无法推进 进度冲突 手机 电脑 旧档安全副本',
  timeline:'时间线 个人记忆 什么时候 第几天 等多久 谁知道了什么 时间锁 传闻',
  'we-ooc-mode':'全知 读心 串戏 讨论模式 看不到记忆 上帝视角','we-preview-out':'角色知道什么 遮罩',
  'we-scene-echo':'正文没反应 带入正文 不影响正文 世界回响 自动回响','we-backfill-details':'失忆 漏记 漏了几楼 旧档补图',
@@ -127,7 +129,7 @@ const lookupWords={
 const chapters=[
  ['reading','回看故事','回顾','guide',[
    ['overview','世界手记','最近发生了什么'],['graph','人物簿','查人、地点和事件'],
-   ['timeline','剧情时间轴','谁在何时获知'],['we-reflections-open','世界余响','看幕后近况 · 剧透']]],
+   ['timeline','剧情时间轴','查日期、改时间'],['we-reflections-open','世界余响','看幕后近况 · 剧透']]],
  ['world','安排剧情','安排','mark',[
    ['we-expect-open','世界期望','写下偏好和底线'],['we-outline','按大纲走','安排具体情节'],
    ['sim','世界推进','管理后台行动'],['we-scene-echo','场景回响','让线索进入正文']]],
@@ -628,7 +630,7 @@ export function attachAtlas({shell,body,tabs,setTab,current,ball,close,readJourn
    }
    const mode=q('#we-ooc-quick');
    if(sections.journal&&actions&&mode){
-     const clock=add(actions,'way-clock',b('dest:timeline',badge('time')+'<span><b>剧情时间轴</b><small>查谁何时获知</small></span>','way-clock-btn'));
+     const clock=add(actions,'way-clock',b('dest:timeline',badge('time')+'<span><b>剧情时间轴</b><small>查日期、改时间</small></span>','way-clock-btn'));
      actions.prepend(clock);
      const echo=add(actions,'leaf-echo',b('echo',badge('echo')+'<span><b>场景回响</b><small>给正文提供线索</small></span>','leaf-bell'));
      echo.querySelector('button').title='查看场景回响设置，只有合适的线索才会进入正文提示词';

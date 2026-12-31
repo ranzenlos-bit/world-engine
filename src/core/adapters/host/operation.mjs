@@ -1,4 +1,4 @@
-import { chatKey, withOrigin } from './backfill-origin.mjs';
+import { chatKey, withOrigin, progressScope, readTrail, advanceTrail } from './backfill-origin.mjs';
 import { graphText, supported, profileInputs } from './backfill.mjs';
 export { graphText, profileInputs, chatKey };
 export { captureVisit, capturePromptOpening } from './visit.mjs';
@@ -17,7 +17,9 @@ export function captureOperation({ context, read, bind, revision, previewing, po
   if (!supported(owner.state) || (owner.backfillHead!=null && !/^[a-f0-9]{32}$/.test(owner.backfillHead))) {
     throw Error('存档版本不受支持，未写入');
   }
-  const keys=['state','backfillHead',...fields];
+  const branch=progressScope(context());
+  if(!branch)throw Error('存档版本不受支持，未写入');
+  const keys=['state','backfillHead','backfillTrail',...fields];
   if (!keys.every(key=>writable(owner,key))) throw Error('存档只读，未执行');
   // A host may copy the preceding user row while it finishes MESSAGE_RECEIVED.
   // This exception ends before any provider or paid work can run.
@@ -36,9 +38,11 @@ export function captureOperation({ context, read, bind, revision, previewing, po
       context().chat.map(m=>m?.extra?.world_engine_non_story===true),cfg,profileInputs(context(),cfg.route),watch?.()]);
   };
   const rev=revision(owner), base=owner.state, text=graphText(base), head=owner.backfillHead, deps=inputs();
+  const trail=readTrail(owner,branch,head);
   const valid=()=>{
     try {
       return same() && revision(owner)===rev && owner.backfillHead===head && owner.state===base &&
+        progressScope(context())===branch && JSON.stringify(readTrail(owner,branch,head))===JSON.stringify(trail) &&
         graphText(base)===text && inputs()===deps && same();
     } catch { return false; }
   };
@@ -56,8 +60,8 @@ export function captureOperation({ context, read, bind, revision, previewing, po
     const next=JSON.parse(JSON.stringify(draft));
     if(!supported(next)||!valid())return {accepted:false};
     if(base && Object.hasOwn(base,'customAvatars'))next.customAvatars=base.customAvatars;
-    if(!save(owner,next,nextHead,patch))return {accepted:false};
+    if(!save(owner,next,nextHead,{...patch,backfillTrail:advanceTrail(branch,head,trail,nextHead)}))return {accepted:false};
     return {accepted:true, revision:rev+1, storage:'memory'};
   };
-  return {owner, draft, admit, same, valid, publish, run:fn=>withOrigin(scope,head,fn)};
+  return {owner, draft, admit, same, valid, publish, run:fn=>withOrigin(scope,head,fn,{scope:branch,trail})};
 }

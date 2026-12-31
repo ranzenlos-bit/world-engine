@@ -1,4 +1,4 @@
-import {elapsedEvidence,timeProblem,instant} from '../domain/time-evidence.mjs';
+import {elapsedEvidence,timeProblem,instant,sceneYears} from '../domain/time-evidence.mjs';
 import {stamp} from '../domain/edition.mjs';
 
 const HOUR=3600000;
@@ -42,7 +42,7 @@ export function createStoryClock(core,compat,pages,publish){
     return stamp(JSON.stringify([visible,blocked,start,end]));
   }
   function compact(row){
-    if(row.world==='当前世界'&&!row.pinned&&!row.rateSource&&!row.rate&&!row.signal&&
+    if(!row.years&&row.world==='当前世界'&&!row.pinned&&!row.rateSource&&!row.rate&&!row.signal&&
        (row.source==='none'||row.source==='tag'&&row.ms>0))return row.ms;
     return row;
   }
@@ -84,7 +84,17 @@ export function createStoryClock(core,compat,pages,publish){
       return {...data,world:jump.world,ms:jump.elapsed,source:'travel',cut:true,
         ...(jump.kind==='visit'&&jump.from!=null?{departure:jump.from}:{})};
     }
-    const evidence=elapsedEvidence({markup:raw,body,previous:same?a.time:null,current:direct.time},core.durationMs);
+    // Only a unique explicit calendar rule from the original world may
+    // convert years. Never re-price an old save on load or on a later edit.
+    const rules=(env.permissions||'').split(/[。！？；\n]/u).map(s=>s.trim()).filter(s=>/每年|一年有|闰年/u.test(s));
+    const days=rules.length===1&&/^(?:本世界)?每年\s*([1-9]\d{0,3})\s*天$/u.exec(rules[0]);
+    const yearDays=prior?prior.yearDays:world===env.world&&days?Number(days[1]):undefined;
+    const evidence=elapsedEvidence({markup:raw,body,previous:same?a.time:null,current:direct.time,yearDays},core.durationMs);
+    const years=sceneYears(body);
+    if(years&&!evidence.issue){
+      data.years=years;
+      if(yearDays&&evidence.source?.includes('body'))data.yearDays=yearDays;
+    }
     const start=same&&instant(a.time),end=instant(direct.time);
     if(start?.date&&end?.date&&end.ms<start.ms)evidence.departure=start.ms;
     return {...data,...evidence};
@@ -206,6 +216,9 @@ export function createStoryClock(core,compat,pages,publish){
         line+=' · 第 '+w.issueAt+' 楼'+(issues[w.clockIssue]||'时间待核对')+(reason?'。'+reason+'，这段暂不计时。':'');
       }
       else if(source)line+=' · 最近依据为'+source;
+      const latest=core.clockEntry(log?.rows?.[w.floor]);
+      if(latest?.years&&!latest.issue&&latest.world===w.name&&!latest.ms&&Number.isFinite(latest.years))
+        line+=' · 第 '+w.floor+' 楼写明过了'+(latest.years===0.5?'半年':latest.years+'年')+'，缺少换算依据，未加到等待时长。';
       lines.push(line);
     }
     return lines;

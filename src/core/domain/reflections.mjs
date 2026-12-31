@@ -12,7 +12,7 @@ const unique=rows=>{
 };
 const recent=(a,b)=>b.floor-a.floor;
 const row=(title,floor,text,kind)=>({title,floor,text,kind});
-export function reflections({state,user,world,locked,validFloor,visible,confirmed,invalid=new Set(),staleThrough=-1}){
+export function reflections({state,user,reader,world,locked,validFloor,visible,confirmed,invalid=new Set(),staleThrough=-1}){
   const actors=unique(state.actors||[]),places=unique(state.places||[]);
   const result={people:[],causes:[],world:[],others:[],uncertain:[]};
   const scope=x=>{
@@ -22,7 +22,7 @@ export function reflections({state,user,world,locked,validFloor,visible,confirme
     if(area&&area!==world||x.world&&x.world!==world)return false;
     return !!(area||x.world)||!locked&&world==='当前世界';
   };
-  const safe=(t,limit=500)=>words(t)&&t.length<=limit&&!withheld.test(t)&&visible(t);
+  const safe=(t,limit=500,own)=>words(t)&&t.length<=limit&&!withheld.test(t)&&visible(t,own);
   const trusted=x=>scope(x)&&!x.isSecret&&x.isPublic!==false&&!x.requiresAbilities?.length&&
     !x.isFalse&&!x.retracted&&!x.pendingHistory;
   const seen=new Map();
@@ -35,18 +35,28 @@ export function reflections({state,user,world,locked,validFloor,visible,confirme
     retired.add(f.supersedesFactId);
   const allowed=[];
   for(const f of rows.values()){
-    if(!f||retired.has(f.id)||!trusted(f)||!words(f.content)||possible.test(f.content))continue;
+    if(!f||retired.has(f.id)||!trusted(f)||reader&&!reader.accept(f)||!words(f.content)||possible.test(f.content))continue;
     if(f.origin==='ep_delta'){
       if(!confirmed(f))continue;
     }else if(f.origin==='sim'){
-      if(f.isSecret!==false||!(f.isPublic===true||publicAct.test(f.content)))continue;
+      if(f.isSecret!==false||!(f.isPublic===true||publicAct.test(f.content)||reader?.witnessed(f,scope)))continue;
     }else continue;
-    if(safe(f.content))allowed.push(f);
+    if(safe(f.content,500,reader?f:null))allowed.push(f);
   }
   // Require one whole visible support group. Unknown dependencies and cycles
   // never become chains just because their prose happens to look related.
   const keep=new Set(causeScope(allowed.filter(f=>supports(f).some(g=>g.every(id=>rows.get(id)?.floor<=f.floor)))).keep);
   const records=allowed.filter(f=>keep.has(f.id)).sort(recent);
+  if(reader){
+    const notices=[];
+    for(const e of state.macroWorld?.chronicle||[])if(trusted(e)&&e.floor>staleThrough&&e.status==='resolved'&&
+      e.isPublic===true&&!e.ruling&&safe(e.outcome)&&!possible.test(e.outcome))
+      notices.push({...row('世界事件',e.floor,e.outcome,'公开变化'),id:e.id});
+    for(const r of state.publicRipples||[])if(trusted(r)&&r.floor>staleThrough&&safe(r.text)&&
+      /据说|听说|传闻|据传|尚未证实/u.test(r.text))
+      notices.push({...row('传闻',r.floor,r.text,'听说'),id:r.id});
+    return reader.collect({records,actors,scope,safe,world,notices});
+  }
   const people=new Map();
   for(const f of records){
     const ids=new Set(f.entities||[]);

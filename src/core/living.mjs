@@ -48,6 +48,30 @@ function selectedEnvironment(m){
  if(m.swipe_id==null&&(swipes?.length>1||Array.isArray(source)&&source.length>1))return null;
  return source[slot];
 }
+
+// Separate reader for the timeline. Never feed custom months or labels to
+// clockInputs or fingerprints for elapsed time. Verified dates can constrain scheduling.
+export function displayCalendarFields(m,combine=false){
+ const current=selectedEnvironment(m),source=current?.stat_data??current;
+ if(!source||typeof source!=='object')return [];
+ const rootKeys=['世界','世界状态','全局','当前场景','场景','环境','global','world'];
+ const fields=[];
+ for(const root of [source,...rootKeys.map(k=>source[k])]){
+  if(!root||typeof root!=='object'||Array.isArray(root))continue;
+  const dateFields=[],timeFields=[];
+  for(const key of ['当前日期','世界日期','日期','date','currentDate','worldDate',
+                   '当前时间','世界时间','时间','time','currentTime','worldTime']){
+   const raw=Object.getOwnPropertyDescriptor(root,key)?.value;
+   if(typeof raw!=='string'||!raw.trim()||raw.length>128)continue;
+   fields.push(raw.trim());
+   if(combine)(/日期|date/iu.test(key)?dateFields:timeFields).push(raw.trim());
+  }
+  if(combine&&dateFields.length===1&&timeFields.length===1&&clockOnly.test(timeFields[0]))
+   fields.push(dateFields[0]+' '+timeFields[0]);
+ }
+ return [...new Set(fields)];
+}
+
 // Only selected, explicitly world-scoped timestamps are clock evidence.
 // The general scene description may consult other fields, including places.
 // A date and a clock can be paired only within one selected world object.
@@ -742,7 +766,12 @@ export function wrapPolicy(provider,state,ctx,floor,merge){
  const reserve=provider.reserve?.bind(provider);
  const corrected=t=>ctx.correct?ctx.correct(t):t;
  const format=opts=>{
-   const timing=storyTimeNote(state,ctx.env?.world,floor);
+   const moment=ctx.storyMoment;
+   const current=moment?.issue==='conflict'?'日期有冲突，暂不按日期结算。':
+     [moment?.day?'剧情第'+moment.day+'天':'',moment?.local?.label,
+        moment?.years?'这段剧情跨过'+(moment.years===0.5?'半年':moment.years+'年')+'，仅按已知经历续写有关人物，不逐年补算，不凭时长判定生死':''].filter(Boolean).join(' · ');
+   const timing=storyTimeNote(state,ctx.env?.world,floor)+(current?
+     '\n排期参考 '+JSON.stringify(current)+'。只用于核对行动条件，不计入等待时长，不证明人物已经知情或行动。':'');
    if(ctx.publicOnly)return corrected(knowledgeView(state,floor).redact(timing+'\n'+opts.prompt,[]));
    const actor=opts.purpose?.startsWith('world-deep-actor:');
    const solo=actor?opts.purpose.slice(17):'';
@@ -782,14 +811,14 @@ export function wrapPolicy(provider,state,ctx,floor,merge){
    reports?.length?'本人听到的说法，未经证实，不得据此认定事实。'+history(reports,800):'',
    prompts.length?'本轮可核对的已知记录，允许等待或自行解决。'+history(prompts,1600):'',
    '【当前存档硬边界】以玩家已经做过的事为准，原作后续只是可能性。不要泄露秘密、替玩家做决定、提前结算、改写变量或替原卡决定重大胜负。复杂战斗规则不完整时只描述准备和当前状态。',
-   '当前环境 '+JSON.stringify({...env,rules:actor||ctx.scoped?'':env.rules}),timing,
+   '当前环境 '+JSON.stringify({...env,...(current?{time:''}:{}),rules:actor||ctx.scoped?'':env.rules}),timing,
    '恋爱自主='+p.romance+'，允许改变原作关系='+p.mutable+'。既有恋情默认维持，单方面好感不算情侣。玩家关系只能由正文确认。尊重已有承诺，不得替玩家确认关系或改变保护规则。',
    '只使用当前视角有证据的信息，区分转述、亲历、推断与误传。禁止迎合背包和位置编造新闻。只有已送达的消息才算收到，不从待办推断谁已经知道。'+(actor?(ctx.indirect.includes(solo)?'本次只允许间接影响。':''):'间接影响限定 '+ctx.indirect.join('、')),
    '可在 JSON 根增加 decisions:[{who,action,reason,next,waitHours}]，主动等待填 action=wait 并说明原因，时间未知填0。可选 relations:[{who,target,status,evidence,breaksCanon}]，evidence 必须填双方已知且明确支持变化的事实编号。尊重承诺。失联、礼物、契约或好感不能推出恋爱或变心。只记录有依据的经历，允许平静生活，不补造旧怨、感情试探或相遇。',
    ctx.background?.(opts.purpose,env),
    ctx.actions?.hint,
    '允许平静生活和自然收尾。没有独立依据时不增加危机或意外转折。需要求助时先考虑本人和他人能否解决。仅在原有事实明确说明为何找玩家时，才可在 signals 的单项里附 request（事实中原有的事项短语）和 basisFactId，text 包含同一短语。只表达意愿，不代替玩家答复。',
-   actor&&audience.length===1?ctx.actions?.returnContext?.(state,state.actors.find(a=>a.id===audience[0]),env.world,floor,knowledge):'',
+   (actor||['world-advance','world-actor-sim'].includes(opts.purpose))&&audience.length===1?ctx.actions?.returnContext?.(state,state.actors.find(a=>a.id===audience[0]),env.world,floor,knowledge):'',
    actor?'需要立即私下联系时，messageTo 也须附同一渠道和依据，不得传递未核实的秘密。':'',
    '仅有可见后果时补 signals:[{source,where,channel,text,evidence,routeFactId}]，where 填实际到达地点，延迟以通信依据中的剧情时长为准。渠道限定为环境、当面、口信、公告、信件、传闻，其他渠道只有在原作设定支持时才能使用。summary 仅写可见后果，机密不写入摘要。',
    'decisions 仅用已知事实编号，前提或最早行动约定填 needsFactId，next 只写行动原词。已解决填 resolvedByFactId，共同公开日常填 routineFactId。仅截止填 deadlineFactId 和剧情小时 deadlineHour。seeking 填所寻原名。无据省略。',

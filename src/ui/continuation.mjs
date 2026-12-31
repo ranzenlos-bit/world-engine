@@ -1,4 +1,15 @@
-const help='先读取当前已保存的单人聊天，或选择一份完整的酒馆 JSONL 备份。长档或手机内存紧张时，建议优先选择本地备份。';
+const help='支持单人聊天的完整 JSONL 备份。制作副本不会覆盖原档。';
+const compareAdvice='请先在两台设备上分别导出备份，对照聊天内容和推进结果。不要覆盖原档。';
+const progressMessages={
+  same:'当前聊天和本机记录的进度一致。',
+  forward:'这份聊天接着本机上次的进度往下走了。回到原来的操作就可以继续。',
+  older:'本机见过更新的进度，这份可能是旧档。'+compareAdvice,
+  unknown:'两份进度不同，无法确认哪份更新。'+compareAdvice,
+  empty:'这个浏览器还没有可对照的进度。请先确认打开的是想继续玩的那份聊天。',
+  busy:'这份聊天还有任务在运行。请等任务结束后再核对。',
+  unavailable:'请先打开要核对的聊天。',
+  stale:'聊天已变化，请重新核对。',
+};
 const errors=new Map(Object.entries({
   read:'读取失败。可以改选一份完整的本地备份。',
   unsupported:'当前聊天不支持直接读取。请使用单人聊天的原生 JSONL 备份。',
@@ -16,7 +27,7 @@ const errors=new Map(Object.entries({
   unsaved:'当前内容与已保存版本不一致。等酒馆正常保存后再试，或选择已有备份。',
   stale:'聊天或来源已变化，请重新读取。',
   busy:'聊天正在处理其他任务，请稍后再试。',
-  origin:'其他页面正在操作，或当前版本已过期。请核对后重新读取。',
+  origin:'暂时无法确认这份聊天的进度。请点「核对存档进度」查看，或从已导出的备份创建副本。',
   already:'这已是续玩副本，无需重复接入。要核对它，请先选原档，再点“核验副本”。',
   mismatch:'文件与本次原档不符，先不要导入。请核对是否选错或下载不完整。',
   issued:'本次已请求下载。请核验下载的文件。',
@@ -45,11 +56,29 @@ function rows(index,total){
   return index.map(i=>'#'+i).join('、')+(total>index.length?' 等 '+total+' 条':'');
 }
 
-export function mountContinuation(root,app){
+export function mountContinuation(root,app,compare){
   const el=id=>root.find('#we-copy-'+id);
   const status=el('status');
   let ready=false,busy=false,issued=false,repair=false,seq=0,summary='';
+  const report=el('progress');
+  function clearReport(){ report.text('').prop('hidden',true); }
+  el('check').on('click',async()=>{
+    if(!compare||busy)return;
+    const id=++seq;
+    busy=true;
+    el('check').prop('disabled',true);
+    report.text('正在核对这份聊天…').prop('hidden',false);
+    try{
+      const result=await compare();
+      if(id===seq)report.text(progressMessages[result]||progressMessages.unknown);
+    }catch{
+      if(id===seq)report.text('浏览器无法读取进度记录。请保留备份，检查本站的存储权限和可用空间。');
+    }finally{
+      if(id===seq){busy=false;el('check').prop('disabled',false)}
+    }
+  });
   function paint(line){
+    el('check').prop('disabled',busy);
     status.text(line);
     el('live').prop('disabled',busy);
     el('pick').prop('disabled',busy);
@@ -60,13 +89,14 @@ export function mountContinuation(root,app){
   }
   function clear(){
     seq++;
-    summary='';app.reset();
+    clearReport();summary='';app.reset();
     busy=ready=issued=repair=false;
     paint(help);
   }
   async function run(action,file){
     if(busy)return;
     const id=++seq;
+    clearReport();
     if(action==='preview'){summary='';ready=issued=repair=false;}
     busy=true;
     paint(action==='preview'?'检查存档和选稿…':action==='confirm'?'再次核对原档…':'正在逐项比对副本…');
@@ -98,6 +128,7 @@ export function mountContinuation(root,app){
       if(action!=='verify'||e?.message==='stale'){app.reset();ready=issued=repair=false}
       line=action==='verify'&&e?.message!=='stale'?errors.get('mismatch'):
         e?.message==='swipe'&&e.diagnostics?describe(e.diagnostics):
+        e?.code==='WE_ORIGIN_BUSY'?'这份聊天有任务正在运行，可能在其他页面。请等它结束后重新读取，未生成副本。':
         errors.get(e?.message)||'操作未完成，未确认副本。请重新选择完整的备份。';
       if(action==='verify'&&ready&&!issued)line+='\n'+summary;
     }finally{

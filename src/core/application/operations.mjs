@@ -1,9 +1,10 @@
 // The application owns the task and its draft. The host owns admission and publication.
 // Never forward exception messages, database identifiers or opaque versions.
 const hints = new Map([
-  ['WE_ORIGIN_BUSY','本档写入权限正被占用，上一个任务尚未释放。请等任务结束，并核对其他页面。'],
-  ['WE_ORIGIN_HEAD','本页与本机记录的存档进度不同。请先备份，核对最近保存的聊天，勿覆盖原档。'],
-  ['WE_ORIGIN_EXPIRED','本次写入资格已失效。请先核对当前聊天与已发请求。'],
+  ['WE_ORIGIN_BUSY','另一个任务正占用这份聊天，请等它结束后再试。也可以看看其他页面是否还在运行。'],
+  ['WE_ORIGIN_HEAD','聊天和本机记录的进度不同，暂时分不出哪份更新。请先分别备份，不要覆盖原档。到「图谱管理 → 旧档安全副本」核对进度。'],
+  ['WE_ORIGIN_OLDER','本机见过更新的进度，这份聊天可能是旧档。请先备份，不要覆盖原档。到「图谱管理 → 旧档安全副本」核对进度。'],
+  ['WE_ORIGIN_EXPIRED','操作中断，未能确认保存。请求可能已经发出，请先核对聊天和用量。'],
   ['WE_ORIGIN_BLOCKED','浏览器正在等待其他页面释放本地数据库。请核对并关闭多余页面。'],
   ['WE_ORIGIN_STORAGE','无法读写本地存档保护记录。请检查浏览器站点存储权限和可用空间。'],
   ['WE_ORIGIN_QUOTA','本地存储空间不足。请先备份，再检查设备可用空间。'],

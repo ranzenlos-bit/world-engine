@@ -16,7 +16,8 @@ const paths={
   ['让场外角色继续行动','第一次用，先核对副 API 和额度。选好节奏后再开自动推进。只想试一轮，可以手动推进。',['api/prov-url','检查连接','副 API'],['api/api-summary','核对预算','次数和费用'],['sim/sim-depth','选推演档位','查看开销'],['sim/sim','设置自动推进','可选']],
   ['世界在变，哪些事还没结束？','宏观事件看世界局势，暗线记还没收尾的事。这里可能提前揭露情节。',['sim/macro-card','看宏观事件'],['sim/arcs-card','找未完暗线']],
   ['哪些事交给后台决定？','先看当前存档的原卡规则与保护范围。找不到某人为何入选时，再查本档依据。',['sim/l-protect','人物保护'],['sim/l-audit','查推进依据']],
-  ['多久检查一次？','达到间隔时会检查依据与额度，不保证每次都发请求。改间隔或切换自动推进会重新计轮。',['sim/sim-every','间隔与上限'],['sim/scene-echo','正文怎样接上'],['api/api-summary','预算']]
+  ['多久检查一次？','达到间隔时会检查依据与额度，不保证每次都发请求。改间隔或切换自动推进会重新计轮。',['sim/sim-every','间隔与上限'],['sim/scene-echo','正文怎样接上'],['api/api-summary','预算']],
+  ['你不在场时，他们做了什么？','先读一轮，再追一件事。这里只读已留下的推进行动，免费，不会让角色知情。']
  ],
  care:[
   ['正文没有记下来？','先看最近建图，再查这次发送的记录。缺失的楼层可以单独预览。',['log/status','最近建图'],['log/diag-ops-box','按轮排查'],['care/backfill-details','补旧楼']],
@@ -108,6 +109,8 @@ export function dividePages(body,icon){
  sim.append(plan);
  pulse.querySelector('.we-goto-sim')?.remove();
  sim.prepend(now,pulse);
+ const storyBook=get('advance-book');
+ if(storyBook)sim.append(storyBook);
  // Guide markers sit beside existing controls; no command is called to navigate.
  const markBefore=(node,key,label,copy,warn=false)=>{
    if(!node?.before)return;
@@ -170,7 +173,7 @@ export function dividePages(body,icon){
   api:[['预算','api-summary'],['连接','prov-url']],
   book:[['人物字典','wb-dict-refresh'],['推进框架','wa-panel'],['名册导入','book-legacy-details'],['人物补漏','fill-details']],
   know:[['视角设置','ooc-mode'],['拦截记录','report'],['试读','preview-out']],
-  sim:[['本档进度','sim-run','overview-pulse-card'],['事件暗线','macro-card','arcs-card'],['保护','policy'],['推进设置','sim','prompt-details']],
+  sim:[['本档进度','sim-run','overview-pulse-card'],['事件暗线','macro-card','arcs-card'],['保护','policy'],['推进设置','sim','prompt-details'],['推进故事','advance-open']],
   bridge:[['安全推荐','quick-safe'],['记忆协作','bridge-mode','bridge-refresh'],['导入与维护']],
   log:[['按轮与日志','diag-copy'],['运行状态','status','graph'],['兼容与更新','diagnose']]
  };
@@ -226,10 +229,13 @@ export function dividePages(body,icon){
      page.dataset.segment=String(idx);
      if(source)source.hidden=idx!==2&&idx!==3;
      for(const n of page.querySelectorAll(':scope > .we-banner-hint')){
-       n.classList.toggle('jr-off',tab==='book'&&idx!==3||tab==='sim'&&(idx===1||idx===2));
+       n.classList.toggle('jr-off',tab==='book'&&idx!==3||tab==='sim'&&(idx===1||idx===2||idx===4));
      }
    };
-   groups.forEach(([title],i)=>{
+   // Preserve saved shelf IDs (暗线 1, 保护 2, 设置 3) independently of presentation order.
+   const order=tab==='sim'?[0,4,1,2,3]:groups.map((_,i)=>i);
+   order.forEach(i=>{
+     const [title]=groups[i];
      if(!effective.includes(i))return;
      const control=make('button','',title);control.type='button';control.dataset.shelf=String(i);
      control.addEventListener('click',()=>{open(i,true);body.scrollTop=0});nav.append(control);

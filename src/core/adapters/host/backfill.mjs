@@ -1,4 +1,4 @@
-import { chatKey, withOrigin } from './backfill-origin.mjs';
+import { chatKey, withOrigin, progressScope, readTrail, advanceTrail } from './backfill-origin.mjs';
 
 const clone = data => JSON.parse(JSON.stringify(data));
 export const graphText = state => {
@@ -113,13 +113,17 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
       }
       return true;
     };
-    const initialHead = store.backfillHead;
+    const initialHead = store.backfillHead,branch=progressScope(ctx);
+    if(!branch)return {error:'unsupported'};
+    const initialTrail=readTrail(store,branch,initialHead);
+    let trail=initialTrail;
     let expected = store.state, head = initialHead, rev = revision(store), content = graphText(expected);
     const valid = () => {
       try {
         return fixed() && !previewing() && marks.every((flag,i)=>flag===mode(ctx.chat[i])) && (reset ||
           source === JSON.stringify(externalHistory(options.preferBaiBaiDigest))) &&
           dependencies === policy() && read() === store && chatKey(context()) === scope &&
+          progressScope(context())===branch && JSON.stringify(readTrail(store,branch,head))===JSON.stringify(trail) &&
           store.backfillHead === head && revision(store) === rev && store.state === expected &&
           content === graphText(expected) && stillSelected() && fixed();
       } catch { return false; }
@@ -150,7 +154,9 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
         }
         fields={storyEditions:{...store.storyEditions,[i]:accepted}};
       }
-      if (!save(store, next, nextHead, fields)) return false;
+      const nextTrail=advanceTrail(branch,head,trail,nextHead);
+      if (!save(store, next, nextHead, {...fields,backfillTrail:nextTrail})) return false;
+      trail=nextTrail;
       // No post-write re-binding to whatever the host happens to expose next.
       expected = next;
       head = nextHead;
@@ -159,7 +165,7 @@ export function backfillHost({ context, read, config, bind, revision, writable, 
       return rev;
     };
     return { store, state, hasState:!!expected, valid, publish, plan:planned, review,
-      withWriter:fn => withOrigin(scope, initialHead, fn) };
+      withWriter:fn => withOrigin(scope, initialHead, fn,{scope:branch,trail:initialTrail}) };
   }
   return { read, capture, forecast, provider };
 }

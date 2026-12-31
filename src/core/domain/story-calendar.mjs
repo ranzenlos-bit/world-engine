@@ -2,11 +2,22 @@
 // never the day of the month. No host clock, task counters or calendar writes.
 import {stampOf,looksDated} from './time-evidence.mjs';
 
+import {parseDate,compareDate} from './calendar-date.mjs';
+
+// Recognise only a leading date. Never scan the event for a deadline.
+export const localPrefix=/^(?:[【\[])?(?:[\p{Script=Han}A-Za-z\d]{0,24}年\s*)?[\p{Script=Han}A-Za-z\d]{1,12}月\s*(?:初|第)?[一二三四五六七八九十百零两\d]+[日号號]/u;
 const DAY=86400000;
 const skip=/^(?:时间跳转|次日|翌日|隔天|第二天后|[一二三四五六七八九十百两半\d]+(?:个)?(?:小时|天|日|周|星期|月|年)后|(?:过了|经过|时间流逝))/u;
 
 export function calendarTarget(s){
   const t=stampOf(s,true);
+  if(!t&&typeof s==='string'&&localPrefix.test(s)){
+    const match=/^(.{1,70}?[日号號](?:[ \t]*(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜)?\d{1,2}[:：]\d\d)?[】\]]?)(?=$|[，,。！、\s])/u.exec(s);
+    const local=match&&parseDate(match[1]);
+    const rest=local?s.slice(match[0].length).replace(/^[，,。！、\s]+/u,''):'';
+    if(!local||/^(?:\d+[:：]|凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|深夜|以前|之前|之后|或|至|到期)/u.test(rest))return {invalid:true};
+    return {local,rest};
+  }
   if(!t)return null;
   if(t.invalid)return {invalid:true};
   return t;
@@ -67,7 +78,15 @@ export function calendarStep(latest,row,observation,explicit,allowHeader=true){
 export const unknownCalendar=()=>empty(null);
 
 export function compareMoment(moment,target){
-  if(!target||target.invalid||moment?.date==null)return null;
+  if(!target||target.invalid||!moment)return null;
+  if(target.local){
+    const a=moment.local,b=target.local;
+    if(!a)return null;
+    const diff=compareDate(a,b,moment.table);
+    if(diff==null||!diff&&b.minute!=null&&a.minute==null)return null;
+    return Math.sign(diff);
+  }
+  if(moment.date==null)return null;
   if(target.date!==moment.date)return Math.sign(moment.date-target.date);
   if(target.ms==null)return 0;
   return moment.ms==null?null:Math.sign(moment.ms-target.ms);

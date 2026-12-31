@@ -43,11 +43,20 @@ export function createAdvances({ operations, providerFor, simulate, macro, scene
         }
         const scene=sceneFor(state);
         const curPlaceName=state.places?.find(p=>p.id===scene)?.name||'';
+        // Record only the grouping of accepted actions. The operation owns this
+        // draft, so a skip, failure or rejected publication cannot add a round.
+        const before=new Set((state.facts||[]).map(f=>f.id));
+        let ordinal=0;
+        for(const f of state.facts||[])if(f.floor===floor&&f.origin==='sim'&&
+          Number.isSafeInteger(f.advanceRound)&&f.advanceRound>ordinal)ordinal=f.advanceRound;
         let r;
         try {r=await simulate({state,chat,floor,provider,track,remaining,curPlaceName})}
         finally {await channel.close?.()}
         if(r.skipped)screening=r.screening;
         if(r.skipped||!r.ok)return r;
+        if(Number.isSafeInteger(ordinal+1))for(const f of state.facts||[]){
+          if(f.origin==='sim'&&f.floor===floor&&f.id&&!before.has(f.id))f.advanceRound=ordinal+1;
+        }
         const lastSimReport=report(r,depth,meter.calls,reason,cycle,clock());
         lastSimReport.floor=floor;
         lastSimReport.diagnosis=channel.trace?.describe()||'';

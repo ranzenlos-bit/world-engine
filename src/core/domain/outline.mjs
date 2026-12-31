@@ -108,7 +108,9 @@ export function timeline(snap,chat,story){
     const info=snap.calendarInput?.(i,r.text)||{world};
     const first=r.text.split(/[。！\n]/u,1)[0];
     const direct=sceneDay(first);
-    return calendarStep(info.cut?unknownCalendar():prior,r,info,direct,!uncertain.test(first)&&!notPresent.test(first));
+    const allowed=!uncertain.test(first)&&!notPresent.test(first);
+    const legacy=calendarStep(info.cut?unknownCalendar():prior,r,info,direct,allowed);
+    return snap.calendarMoment?.(i,legacy,info.cut?null:prior,allowed,info)??legacy;
   }
   for(let i=Math.max(0,until-64);i<=until;i++){
     const r=at(i);

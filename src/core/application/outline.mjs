@@ -1,3 +1,4 @@
+import {compareMoment} from '../domain/story-calendar.mjs';
 import {elapsedEvidence,timeProblem} from '../domain/time-evidence.mjs';
 import {splitOutline,readOutline,progress,timeline,startPosition,sources,reviewAnswer,direction,backgroundGuard,isBookRef,materialize,outlinedEntries,sourceStamp} from '../domain/outline.mjs';
 
@@ -268,13 +269,13 @@ export function buildTimeline(snap,chat,story){
 export function observeCalendar(sample,markup,body,durationMs){
   const {current,previous}=sample;
   const same=(!current.zone&&!previous.zone)||current.zone&&current.zone===previous.zone;
-  const evidence=elapsedEvidence({markup,body,current:current.time,previous:same?previous.time:null},durationMs);
+  const evidence=elapsedEvidence({markup,body,current:current.time,previous:same?previous.time:null,yearDays:sample.yearDays},durationMs);
   return {...sample,issue:sample.issue||evidence.issue,reason:evidence.reason||(evidence.issue==='tags'?'tags':null),elapsed:evidence.source&&evidence.source!=='none'&&evidence.source!=='unclear'?evidence.ms:null};
 }
 
 export function calendarLabel(view){
   const t=view.calendar;
-  if(t?.day==null&&t?.date==null)return '';
+  if(t?.day==null&&t?.date==null&&!t?.local)return '';
   const parts=[];
   if(t.day!=null)parts.push('剧情第 '+t.day+' 天');
   if(t.date!=null){
@@ -282,7 +283,8 @@ export function calendarLabel(view){
     const civil=(t.ms??t.date*86400000)-62135596800000;
     parts.push(new Date(civil).toISOString().slice(0,t.ms==null?10:16).replace('T',' '));
   }
-  const source={body:'正文',both:'正文和角色卡',card:'角色卡'}[t.source];
+  if(t.local&&t.date==null)parts.push(t.local.label);
+  const source={timeline:'剧情时间轴',manual:'手动修正',body:'正文',both:'正文和角色卡',card:'角色卡'}[t.source];
   const note=t.issue==='hour'?timeProblem('hour')+'，只确认到日期。':'';
   return parts.join(' · ')+'。'+(source?'依据第 '+t.dayFloor+' 楼的'+source+'。':'')+note;
 }
@@ -296,7 +298,7 @@ function calendarHint(next,view){
   }
   if(t?.issue==='hour'&&next.target?.ms!=null&&next.target.date===t.date)
     return '第 '+t.dayFloor+' 楼'+timeProblem('hour')+'。核对前暂不按钟点推进。';
-  if(next.target&&(view.calendar?.date==null||next.target.ms!=null&&view.calendar.ms==null))
+  if(next.target&&compareMoment(t,next.target)==null)
     return '尚未确认剧情日期或时刻。请核对角色卡时间或在正文开头写明完整日期和时间。';
   if(next.due&&view.day==null)return '尚未确认剧情日期。可在正文开头写明第几天，暂不提前推进。';
   return '';

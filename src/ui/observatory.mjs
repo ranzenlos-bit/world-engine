@@ -14,7 +14,7 @@ const arc=(name,id)=>`<button type="button" data-ob-person="${escape(id)}">${esc
 function catalogue(m,o){
  const pages=Math.ceil(m.ordered.length/32),part=Math.min(o.part||0,Math.max(0,pages-1));
  const list=m.ordered.slice(part*32,(part+1)*32);
- const label=e=>m.actor||o.missing?'事件记录':e.secret?'秘密记录':short(e.content,35);
+ const label=e=>m.actor||o.missing?'事件记录':e.veiled?'未展开记录':e.secret?'秘密记录':short(e.content,35);
  return `<select data-ob-list="story" aria-label="查阅事件"><option value="">全部记录 · ${m.ordered.length} 件</option>${list.map(e=>`<option value="${escape(e.id)}">${floorName(e.floor)}　${escape(label(e))}</option>`).join('')}</select>${pages>1?`<span>${btn('earlier','‹',part?'':'disabled')} ${part+1}/${pages} ${btn('later','›',part+1<pages?'':'disabled')}</span>`:''}`;
 }
 // Curve around other people and the line of type below their portraits.
@@ -65,7 +65,7 @@ function draw(m,plot,avatar,previous,play){
    const fact=n.type==='event',event=m.set[n.group],actor=m.roster.get(n.id);
    const selected=fact?m.focus===n.id&&!m.actor:m.actor===n.id;
    const full=fact?event.content:actor.name;
-   const name=fact?(event.secret?'秘密':event.falsehood?'传闻':short(full.split(/[，。！？、：；]/,1)[0].trim()||full,4)):short(full,4);
+   const name=fact?(event.veiled?'记录':event.secret?'秘密':event.falsehood?'传闻':short(full.split(/[，。！？、：；]/,1)[0].trim()||full,4)):short(full,4);
    const active=m.set.find(e=>e.id===m.focus);
    const dim=active&&(fact?active.id!==n.id:!active.views.has(n.id));
    const url=fact?'':avatar(n.id);
@@ -124,7 +124,7 @@ function sheet(m,o,read){
  if(o.missing)return `<div class="ob-row"><h3>暂无对应记录</h3>${home}</div><p>在这个位置还无法核对所选人物或事件。</p>${options}`;
  if(!m.ordered.length)return `<h3>${m.floor!==null?'这时还没有匹配记录':'暂无匹配事件'}</h3><p>${m.floor!==null?'可向后查看或回到当前。':'可以调整搜索词，或到人物关系查看角色。'}</p>${options}`;
  if(!e&&!person){
-   return `<div class="ob-row"><h3>${m.floor===null?'近期见闻':'截至 '+m.floor+' 楼'}</h3><small>${m.ordered.length} 件记录</small></div>${m.set.map((r,i)=>`<button type="button" class="ob-story" data-ob-fact="${escape(r.id)}"><span class="ob-code">${floorName(r.floor)}　${r.secret?'秘密':r.falsehood?'传闻':r.views.size+' 人有记录'}</span><span>${escape(r.secret?'查看这条秘密的传播':short(r.content,46))}</span></button>`).join('')}${options}`;
+   return `<div class="ob-row"><h3>${m.floor===null?'近期见闻':'截至 '+m.floor+' 楼'}</h3><small>${m.ordered.length} 件记录</small></div>${m.set.map((r,i)=>`<button type="button" class="ob-story" data-ob-fact="${escape(r.id)}"><span class="ob-code">${floorName(r.floor)}　${r.secret?'秘密':r.falsehood?'传闻':r.views.size+' 人有记录'}</span><span>${escape(r.veiled?'查看原始记录（可能剧透）':r.secret?'查看这条秘密的传播':short(r.content,46))}</span></button>`).join('')}${options}`;
  }
  if(person){
    const view=e?.views.get(person.id),path=sourcePath(e,person.id);
@@ -159,13 +159,14 @@ function lineEntry(r,i){
  const title=r.unverified?'记录待核对':r.actor?(r.delivery?'收到消息':witnessLabel(r)):
    archive?r.kind==='RUMOR_FALSE'?archive+' · 传闻':archive:
    r.origin==='sim'?'后台记录':r.kind==='RUMOR_FALSE'?'传闻记录':r.date?'事件发生':'事件记录';
- const date=r.date||(archive?(r.actor?'获知日期未定':'事发日期未定'):(r.actor?'获知日期待核对':'日期待核对'));
+ const date=r.date||(r.calendarLabel?(r.actor?'获知日未核实':'事发日未核实'):archive?(r.actor?'获知日期未定':'事发日期未定'):(r.actor?'获知日期待核对':'日期待核对'));
  const position=r.start!=null?'第 '+r.start+' 至 '+r.floor+' 楼':
    archive&&r.archive!=='floor'?'记于 '+floorName(r.floor):floorName(r.floor);
  const sub=r.unverified?'这条记录的来源或日期无法核实。':r.text?short(r.text,64):'秘密记录 · 点开核对';
  const who=r.name?escape(short(r.name,18))+' · ':'';
  return '<li class="'+(r.actor?'ob-heard':'ob-occurred')+'">'+btn('read-step',
    '<span class="ob-step-meta">'+escape(date)+'<span>'+escape(position)+'</span></span>'+
+   (r.calendarLabel?'<small class="ob-custom-date">楼内日期 · '+escape(r.calendarLabel)+'</small>':'')+
    '<strong>'+who+title+'</strong><span class="ob-step-text">'+escape(sub)+'</span>'+
    (r.actor&&archive?'<small>'+archive+'</small>':'')+
    (r.world&&r.world!=='当前世界'?'<small>'+escape(short(r.world,24))+'</small>':''),
@@ -190,35 +191,46 @@ function ledger(m,o,query,read){
  l.page=data?.page||0;
  o.steps=(data?.items||[]).map(({id,floor,actor,unverified})=>unverified?null:{id,floor,actor});
  const heading=person?(selected?.name||'未见记录')+' · 个人记忆':
-    m.floor!==null?'回看到第 '+m.floor+' 楼':h?.label||'剧情日期待核对';
+    m.floor!==null?'回看到第 '+m.floor+' 楼':data?.calendar?.heading||(!data?.calendar?.pending&&h?.label)||'剧情日期待核对';
  const note=person?'只列此人当时获得的版本。':m.floor!==null?'只看这一楼及之前的记录。':
-    !h?.label?'手记里的图谱标记不能单独确定剧情日期。请核对正文或角色卡中的时间。':'按记录楼排列，最新在前。';
+    data?.empty?'修改时间只影响这里的显示，不会改聊天原文或角色卡。':data?.calendar?.heading?'事情发生时，人物可能还没听说。两处日期可以不同。':!h?.label?'暂时没找到故事里的日期。可以查看以前的记录。':'按记录楼排列，最新在前。';
  const travel=data?.travel?.length?'<details class="ob-waits"'+(person?'':' open')+'><summary>'+
     (person?'跨时间保留的个人经历':'时间线变化')+'</summary>'+data.travel.slice(-12).map(t=>'<div>'+escape(t)+'</div>').join('')+
     '<small>按剧情先后记录。个人经历不代表本线已经发生。</small></details>':'';
  const lead='<div class="ob-line-lead">'+dial+'<div class="ob-line-top"><b>剧情时间轴</b>'+btn('atlas','返回星图　›')+'</div>'+
     '<div class="ob-line-date">'+escape(heading)+'</div>'+lineClock(h)+travel+
-    '<div class="ob-line-help">'+note+'点记录回看当时的星图，存档不会改变。</div></div>';
+    (data?.calendar?'<div class="ob-calendar" data-cal-host></div>':'')+
+    '<div class="ob-line-help">'+note+(total?'点记录回看当时的星图。':'')+'</div></div>';
+ if(data?.empty&&data.calendar){
+   const rows=data.calendar.latest||[];
+   const previous=rows.map(v=>'<li><span class="ob-step-meta">'+floorName(v.floor)+'</span>'+
+     '<strong>'+escape(v.label)+'</strong><span class="ob-step-text">'+escape(v.hint)+'</span></li>').join('');
+   const sheet='<div class="ob-paper"><div class="ob-line-count">最近的时间记录</div>'+
+     (previous?'<ol class="ob-steps ob-scene-days">'+previous+'</ol>':'')+
+     '<div class="ob-no-step">暂时没有人物和事件记录。'+(rows.length?'':'可点「查以前的时间」查找更早的时间记录。')+'</div></div>';
+   return {html:'<section class="we-observe ob-reader" aria-label="剧情时间轴"><div class="ob-line-side">'+lead+'</div>'+sheet+'</section>',
+     calendar:data.calendar,filters:'<span>可在时间轴按楼查以前的时间。</span>',count:0};
+ }
  const missing=person&&!selected?'<option selected disabled>此时还没有这个人</option>':'';
  const choose='<select aria-label="时间轴视角" data-ob-list="line-person"><option value="">全部事件与获知</option>'+missing+
     [...m.roster].map(([id,a])=>'<option value="'+escape(id)+'"'+(id===person?' selected':'')+'>'+escape(a.name)+'</option>').join('')+'</select>';
  const filters='<div class="ob-line-views">'+choose+(l.event?btn('all-steps','取消单件筛选'):'')+'</div>';
  const pager=pages>1?'<div class="ob-pager">'+btn('newer','‹ 较新',l.page?'':'disabled')+'<span>'+(l.page+1)+' / '+pages+'</span>'+btn('older','较早 ›',l.page+1<pages?'':'disabled')+'</div>':'';
  const body=total?'<ol class="ob-steps">'+data.items.map(lineEntry).join('')+'</ol>':
-   '<div class="ob-no-step">'+(!data?'当前无法读取时间记录。':person?'这个人还没有能核对的获知记录。':query?'没有找到相关记录。':'还没有可回看的记录。')+'</div>';
+   '<div class="ob-no-step">'+(!data?'当前无法读取时间记录。':data.empty?'暂时没有人物和事件记录。上方可单独回看剧情日期。':person?'这个人还没有能核对的获知记录。':query?'没有找到相关记录。':'还没有可回看的记录。')+'</div>';
  const html='<section class="we-observe ob-reader" aria-label="剧情时间轴"><div class="ob-line-side">'+lead+timeline(m)+'</div>'+
     '<div class="ob-paper">'+filters+'<div class="ob-line-count" aria-live="polite">'+(l.event?'这件事 · ':'')+total+' 条记录　·　楼号是记录位置，补记日期以剧情为准</div>'+body+pager+'</div></section>';
- return {html,filters:'<span>使用上方搜索框查找时间轴记录。</span>',count:total};
+ return {html,calendar:data?.calendar,filters:'<span>使用上方搜索框查找时间轴记录。</span>',count:total};
 }
 
-export function observatory(state,vs,query,knowledgeView,avatar,keepHorizon=false,read){
+export function observatory(state,vs,query,knowledgeView,avatar,keepHorizon=false,read,viewer){
  const o=vs.obs??={};
  if(o.ledger){
    const visible=observeSky(state,{floor:o.floor,ledger:true},knowledgeView);
    o.dates=visible.dates;
    return ledger(visible,o,query,read);
  }
- const m=observeSky(state,{...o,query:o.resume?'':query},knowledgeView);
+ const m=observeSky(state,{...o,viewer,query:o.resume?'':query},knowledgeView);
  o.missing=!!((o.focus&&!m.focus)||(o.actor&&!m.actor));
  const plot=constellation(m,o.seats);
  o.seats=plot.seats;o.dates=m.dates;
