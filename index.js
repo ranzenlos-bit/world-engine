@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.12';
+const PLUGIN_VERSION = 'v0.12.13';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -1885,12 +1885,26 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   const individual=s.simDepth==='deep';
   const capacity=individual?Math.max(2,Math.min(6,Math.trunc(s.simDeepActors)||3)):Infinity;
   const {starts,storyMoment}=scheduledActions(c,state,env,floor,chat,track);
-  const rank=options=>commands.planning.rankTasks({...options,capacity,starts});
+  const mw=c.ensureMacroWorld(state);
+  const eligible=mw.events.some(e=>e.status==='active'&&(e.world?e.world===env.world:!env.locked));
+  const crisis=!env.locked&&state.facts.slice(-8).some(x=>!x.isSecret&&!x.isFalse&&!x.retracted&&!x.pendingHistory&&!(x.floor>floor)&&
+    (!x.world||x.world===env.world)&&!x.requiresAbilities?.length&&/战争|政变|封城|危机|灾害/.test(x.content));
+  // A due world update already has a job for this cycle. Never add a
+  // second call for leisure, or replace a regular operation short of funds.
+  const ticking=s.macroEnabled!==false&&(eligible||crisis);
+  if(ticking)mw.simRunsSinceMacro++;
+  const macroDue=()=>c.shouldRunMacroWorld(state,{macroEverySimRuns:s.macroEverySimRuns||2});
+  const lastAdvance=chatStore().simLastTurn;
+  const allowDaily=remaining>=1&&!(ticking&&macroDue())&&!(lastAdvance>=floor)&&
+    !storyMoment?.issue&&prefs.parallel!=='native';
+  const rank=options=>commands.planning.rankTasks({...options,capacity,starts,allowDaily,lastAdvance});
   const selection=c.choose(state,prefs,pool,eligibleChat,currentUserName(),env,floor,rank,commands.actions,since,selectionText);
   // Keep the branch-local index out of prompts and saves. Only count entries.
   l.audit.seedCount=selection.seeds?.length||0;
   const {candidates:group,held,isolated}=selection.batch;
-  const needed=individual?2+Math.min(capacity,group.length)
+  const daily=selection.daily&&group.length>0;
+  if(daily)for(const row of group)if(!l.tasks.includes(row.task))l.tasks.push(row.task);
+  const needed=daily?1:individual?2+Math.min(capacity,group.length)
     :s.simDepth==='lite'?1:2;
   const constrained=group.length>0&&remaining<needed;
   let publicOnly=constrained&&selection.routine.length>0;
@@ -1899,8 +1913,9 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   ctx.starts=starts;
   ctx.storyMoment=storyMoment;
   ctx.outlineGuard=expectSuite?.outline?.guard();
-  ctx.publicOnly=publicOnly;ctx.correct=correct;ctx.background=snapshot.background;
+  ctx.publicOnly=publicOnly;ctx.daily=daily;ctx.correct=correct;ctx.background=snapshot.background;
   ctx.triggers=selection.evidence;
+  if(daily)ctx.dailyEvidence=new Set(selection.material(candidates).state.facts.map(f=>f.id));
   ctx.reports=selection.reports;
   ctx.isolated=isolated&&!publicOnly;
   const mwPrivate=state.macroWorld?.events?.some(e=>e.isPublic===false||e.world&&e.world!==env.world);
@@ -1915,13 +1930,9 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
   if(constrained)for(const row of selection.ready)if(!candidates.includes(row))
     deferred.push({who:row.actor.name,reason:'当前额度不足以完成原任务'});
   const screening=commands.planning.screenResult(selection,candidates,deferred,provider.diagnose,floor,excluded);
-  const mw=c.ensureMacroWorld(state);
-  const eligible=mw.events.some(e=>e.status==='active'&&(e.world?e.world===env.world:!env.locked));
-  const crisis=!env.locked&&state.facts.slice(-8).some(x=>!x.isSecret&&!x.isFalse&&!x.retracted&&!x.pendingHistory&&!(x.floor>floor)&&
-    (!x.world||x.world===env.world)&&!x.requiresAbilities?.length&&/战争|政变|封城|危机|灾害/.test(x.content));
   if(prefs.parallel==='native')return {ok:true,skipped:'原卡优先，保留知情边界',callsUsed:0};
-  if(s.macroEnabled!==false&&(eligible||crisis||candidates.length))mw.simRunsSinceMacro++;
-  const wantsMacro=s.macroEnabled!==false && c.shouldRunMacroWorld(state,{macroEverySimRuns:s.macroEverySimRuns||2}) &&
+  if(s.macroEnabled!==false&&!ticking&&candidates.length)mw.simRunsSinceMacro++;
+  const wantsMacro=!daily&&s.macroEnabled!==false && macroDue() &&
     (eligible||!env.locked&&candidates.some(x=>x.task.goal&&/势力|局势|战争|公会|商路|危机/.test(x.task.goal))||crisis);
   const merge=!publicOnly&&!isolated&&s.simDepth==='lite'&&wantsMacro&&!!candidates.length&&
     mw.events.every(e=>e.isPublic===true&&(!e.world||e.world===env.world)&&!e.interventions?.length);
@@ -1962,12 +1973,16 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
 
   const batch=provider.meter.run;
   batch.estimate=Math.min(remaining,(publicOnly?1:needed)+(wantsMacro&&!merge?1:0));
-  batch.selected=publicOnly||s.simDepth==='lite'?candidates.length:0;
+  batch.selected=daily||publicOnly||s.simDepth==='lite'?candidates.length:0;
   let res;
   try {
     if(!candidates.length){
       batch.estimate=1;
       res={ok:true,events:[],summary:chatSummary(),callsUsed:0};
+    } else if(daily){
+      onProgress?.('正在推演人物日常（共用 1 次副 API）…');
+      res=await c.runSimulation(common);
+      res.depth='daily';
     } else if (publicOnly||s.simDepth === 'lite') {
       onProgress?.(publicOnly?'正在处理有公开依据的独立日常…':'精简推演中（1 次副 API）…');
       res = await c.runSimulation(common);
@@ -1989,7 +2004,7 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
     // Only a local preflight denial with zero sends can select another
     // already eligible job. A transport failure never enters this branch.
     if(error?.code!=='BUDGET_CAPACITY'||batch.calls||batch.reserved||batch.stopped||
-       publicOnly||s.simDepth==='lite'||!selection.routine.length||!provider.valid())throw error;
+       daily||publicOnly||s.simDepth==='lite'||!selection.routine.length||!provider.valid())throw error;
     publicOnly=ctx.publicOnly=true;
     ctx.isolated=false;
     deferred.splice(selection.deferred.length);
@@ -2027,7 +2042,7 @@ async function executeWorldAdvance({ c, provider, track, state, chat, correct, o
         x.task.miss=0;x.task.last=floor;
         commands.planning.restAfter(x,res,floor);
       }
-      else if(x.trigger&&res.checked?.includes(x.actor.name)&&!res.partial){
+      else if((daily||x.trigger)&&res.checked?.includes(x.actor.name)&&!res.partial){
         // Record only that this cue was checked. Empty output is not a decision to wait.
         x.task.checkedAt=floor;
       }else x.task.miss=Math.min(999,(Number(x.task.miss)||0)+1);
@@ -2882,12 +2897,12 @@ function frontPerspective(c,s,state){
   const base=c.resolvePerspective(state,{
     manualSpeaker:s.manualSpeaker, charName:currentSpeakerName(), userName:currentUserName(), throughFloor:ctx?.chat?.length-1,
     mode:s.perspectiveMode, includeUserInPresent:s.includeUserInPresent===true,
-    turn:live ? msgText(m) : '',
+    turn:live ? c.storyUserText(msgText(m)) : '',
   });
   if(!live||!s.interceptorEnabled||s.perspectiveMode==='strict'||ctx?.groupId!=null||
      commands.pages.unsettled?.(ctx?.chatMetadata?.[CHAT_KEY],ctx?.chat)||
      commands.compat.temporary(m)||matchesOffstage(m)||s.oocMode!=='off')return base;
-  return commands.memory.requestedView(state,base,msgText(m),currentUserName(),ctx.chat.length-1);
+  return commands.memory.requestedView(state,base,c.storyUserText(msgText(m)),currentUserName(),ctx.chat.length-1);
 }
 
 // Host variants can hand us the live array or a shallow copy.
@@ -2979,7 +2994,7 @@ async function weGenerateInterceptor(chat, contextSize, abort, type) {
           onlySystem: s.onlySystem === true,
           tagPatterns,
           maskTaggedOnly: s.maskTaggedOnly === true,
-          correct: correctionsFor(curState,perspective.actorIds)?.revise, memorySources: currentMemorySources(c), liveInput: lastUserTextFromList(ctxInfo()?.chat),
+          correct: correctionsFor(curState,perspective.actorIds)?.revise, ...currentMemorySources(c), liveInput: lastUserTextFromList(ctxInfo()?.chat),
           maskAbsentFloors: s.maskAbsentFloors === true && !policy.yieldFloorMask,
           skipHaroPrompts: policy.skipHaroPrompts,
           speakerName: perspective.label,
@@ -3079,19 +3094,38 @@ const memoryStopNotice={
 };
 
 function currentMemorySources(c) {
-  const values=c.knotSources(globalThis.qqj_v3_public_bridge_v1,ctxInfo()?.chatId);
+  const ctx=ctxInfo();
+  const values=c.knotSources(globalThis.qqj_v3_public_bridge_v1,ctx?.chatId);
+  const omegaLocks=new Set();
   // Acquire again at the last hook. Unknown providers and writing rules
   // are not assumed to be memory. No source text is stored in settings.
   try{
-    const prompts=ctxInfo()?.extensionPrompts;
+    const prompts=ctx?.extensionPrompts;
     for (const [key,entry] of prompts instanceof Map ? prompts : Object.entries(prompts||{})) {
-      if (!/^(?:memory|summary|recall|chat_memory|history_summary|private_memory)$/i.test(key)) continue;
       if(entry?.enabled===false || entry?.disabled)continue;
       const value=entry?.value;
+      // The host may merge chat injections and discard their IDs. Bind the
+      // text to both the current chat and its live SYSTEM slot, never a title.
+      if(key==='script_inject_omega_v12_director_lock'||key==='script_inject_omega_v12_persist_state'){
+        const saved=ctx.chatMetadata?.script_injects?.[key.slice('script_inject_'.length)];
+        if(typeof value!=='string'||value.trim().length<4||value!==saved?.value||
+          saved.position!==1||entry.position!==1||saved.role!==0||entry.role!==0||
+          saved.depth!==entry.depth||![0,1,2].includes(entry.depth)||saved.filter||entry.filter)continue;
+        omegaLocks.add(value);
+        // Only resolve the host's ordinary name placeholders. Never run a
+        // macro, a script, or a slash command from the supplied text.
+        if(/\{\{(?:char|user)\}\}/i.test(value)){
+          const rendered=value.replace(/\{\{(char|user)\}\}/gi,(match,k)=>
+            (k.toLowerCase()==='user'?ctx.name1:ctx.name2)||match);
+          if(rendered.trim().length>=4)omegaLocks.add(rendered);
+        }
+        continue;
+      }
+      if (!/^(?:memory|summary|recall|chat_memory|history_summary|private_memory)$/i.test(key)) continue;
       if(typeof value==='string' && value.trim()) values.push(value);
     }
   } catch { /* optional host interface */ }
-  return values;
+  return {memorySources:values,omegaLocks};
 }
 
 function requestMemoryStop(ctx){
@@ -3158,7 +3192,7 @@ function checkAdditional(data,run,ctx,encoding=false) {
   }
   if(!changed.length&&(!delegated||pending.checked))return;
   const context={throughFloor:pending.length-1,shots:current.shots,liveInput:lastUserTextFromList(ctx.chat),
-    memorySources:currentMemorySources(c),tableSources:pending.tables?.(),
+    ...currentMemorySources(c),tableSources:pending.tables?.(),
     history:s.maskAbsentFloors===false?null:(ctx.chatMetadata?.[CHAT_KEY]?.storyTrips?.length?selectedHistory(ctx.chat):ctx.chat).map(m=>m&&!m.extra?.is_hidden&&commands.compat.selected(m)?m:null),
     correct:correctionsFor(pending.state,pending.ids)?.revise,
   };
@@ -3202,12 +3236,72 @@ function checkAdditional(data,run,ctx,encoding=false) {
   });
 }
 
+
+// ST 1.19 filters the assembled array before SETTINGS_READY. A shallow copy
+// retains the actual user messages; a text-only match is not sufficient.
+function acuUserRows(list) {
+  return list.filter(m=>m?.role==='user'&&m.injected!==true);
+}
+
+// The settings event can gain ACU recall rows after PROMPT_READY. Only
+// project a detached message list for the matching request at serialization.
+function armAcuStory(run,data,ctx){
+  const story=run?.acu;
+  if(!story||!currentBoot()||previewFixture||nativeDisabled(ctx)||run.type!=='quiet'||
+     run.epoch!==simulationEpoch||!run.matches(ctx)||!story.valid(ctx)||!story.matches(data,true)||
+     !Array.isArray(data.messages)||!story.messages||ctx.chat===data.messages||
+     story.request||!core||!settings().interceptorEnabled||settings().apply!==true)return;
+  const store=ctx.chatMetadata?.[CHAT_KEY],state=store?.state;
+  if(!state||commands.pages.local(store).fault||commands.pages.unsettled?.(store,ctx.chat))return;
+  const listAtBind=data.messages, users=acuUserRows(listAtBind);
+  const sameUsers=rows=>rows.length===users.length&&rows.every((m,i)=>m===users[i]);
+  if(story.users ? !sameUsers(story.users) : listAtBind!==story.messages)return;
+  const user=users.at(-1);
+  if(!user||typeof user.content!=='string'||user.content.includes('ACU_ZERO_LAYER_'))return;
+  const ids=frontPerspective(core,settings(),state).actorIds?.slice();
+  if(!ids?.length)return;
+  // ACU can bind its attempt later in this same event. Check it again
+  // on the exact object the host encodes. Never wrap a shared array.
+  const projectedInput=user.content;
+  story.request=data;
+  commands.memory.onEncode(data,list=>{
+    const now=ctxInfo(),s=settings();
+    if(promptRun!==run||run.acu!==story||!currentBoot()||previewFixture||nativeDisabled(now)||run.epoch!==simulationEpoch||
+       list!==listAtBind||now?.chat===list||!run.matches(now)||!story.valid(now)||!story.matches(data)||
+       now.chatMetadata?.[CHAT_KEY]!==store||store.state!==state||!s.interceptorEnabled||s.apply!==true||
+       commands.pages.local(store).fault||commands.pages.unsettled?.(store,now.chat))return list;
+    const audience=frontPerspective(core,s,state).actorIds;
+    if(!audience||audience.length!==ids.length||!audience.every(id=>ids.includes(id)))return list;
+    if(!sameUsers(acuUserRows(list))||user.content!==projectedInput||!user.content.trim()||
+       story.offstage(core,now,s.oocMode,user.content))return list;
+    const indices=[];
+    for(const [i,m] of list.entries()){
+      if(!m||m.tool_calls||m.tool_call_id||m.is_user)continue;
+      if(m.role==='system'||m.role==='developer'||m.role==='assistant'||
+         (m.role==='user'&&m.injected===true))indices.push(i);
+    }
+    const outgoing=list.slice();
+    const policy=currentBridgeContext(core).policy;
+    // A logical turn number is not a physical floor or a grant of knowledge.
+    const plan=commands.memory.screenAdditional(core,state,ids,outgoing,indices,s,policy,{
+      throughFloor:now.chat.length-1,liveInput:user.content,history:null,
+      ...currentMemorySources(core),tableSources:run.tables?.(),
+      correct:correctionsFor(state,ids)?.revise,
+    });
+    if(plan.unresolvedPrivate)throw new Error('世界引擎：零层正文仍含无法安全分开的受限记忆，已阻止本次组包。');
+    return outgoing;
+  },true);
+}
+
 // In ST 1.19 the stream has its own controller, created after PROMPT_READY.
 // A service request or another chat must never consume this cancellation.
 function stopBeforeSend(data){
   const run=promptRun,ctx=ctxInfo();
   if (!data?.dryRun) observeRuleDelivery(data?.messages,'settings',data?.type,data);
-  try{checkAdditional(data,run,ctx)}catch{
+  try{
+    if(run?.acu)armAcuStory(run,data,ctx);
+    else checkAdditional(data,run,ctx);
+  }catch{
     if(run?.delivery)display(()=>core?.logger?.warn('interceptor','未完成追加记忆检查，请核对本轮发送情况'));
   }
   if(data?.type==='normal'&&!data.dryRun&&!data.quiet&&!data.isQuiet)notePromptUsage(run,data.messages,true);
@@ -3254,7 +3348,7 @@ function finalMemory(c,s,state,perspective,messages,policy,run) {
   const history=current && s.maskAbsentFloors!==false && !policy.yieldFloorMask && Array.isArray(ctx?.chat)
     ? (ctx.chatMetadata?.[CHAT_KEY]?.storyTrips?.length?selectedHistory(ctx.chat):ctx.chat).map(m=>m && !m.extra?.is_hidden && commands.compat.selected(m)?m:null) : undefined;
   const plan=commands.memory.screen(c,state,perspective.actorIds,messages,s,policy,{
-    liveInput,history,tableSources,throughFloor:ctx?.chat?.length-1,memorySources:currentMemorySources(c),correct:current?correctionsFor(state,perspective.actorIds)?.revise:null
+    liveInput,history,tableSources,throughFloor:ctx?.chat?.length-1,...currentMemorySources(c),correct:current?correctionsFor(state,perspective.actorIds)?.revise:null
   });
   const store=ctx?.chatMetadata?.[CHAT_KEY];
   if(current) {
@@ -3814,6 +3908,11 @@ async function onChatCompletionPromptReady(eventData) {
   if (eventData?.dryRun === true) return;
   const messages = eventData?.chat;
   if (!isolatePrompt(messages)) return;
+  if(promptRun?.acu){
+    const story=promptRun.acu;
+    if(story.messages&&story.messages!==messages)delete promptRun.acu;
+    else story.messages=messages;
+  }
   // A re-used outbound list must start without our previous additions, even
   // when the new pass exits early (chat, tools, disabled, or stale owner).
   const previous=takePromptRows(messages);
@@ -4271,7 +4370,7 @@ async function onStoryReceived(messageId, type, {studioFinal=false,noDispatch=fa
         if(measured&&!version.page.muted&&!jump){
           c.receiveMail(state,idx,commands.actions);
           const earlier=chat[idx-1],input=earlier?.is_user&&!earlier.is_system&&!earlier.extra?.is_hidden&&
-            !c.isNonStoryUserInput(msgText(earlier),earlier.extra)?msgText(earlier):'';
+            !c.isNonStoryUserInput(msgText(earlier),earlier.extra)?c.storyUserText(msgText(earlier)):'';
           commands.actions.observe(state,idx,digest,input,currentUserName());
         }
         if(!jump&&timed&&state?.living&&!version.page.muted)confirmFeedback(feedbackReceipt,state,chat,idx,digest||loose&&c.relaxedStory(text,cfg)||'',commands.actions);
@@ -5777,6 +5876,7 @@ const TEMPLATE = `
             <option value="deep">深度剧场（总导演 + N 人独立知情视角 + 合流汇总，2+N 次副 API）</option>
           </select>
         </div>
+        <div class="we-note">三档都优先处理待办。没有待办时，如果剧情时间已推进，熟人也可能各自生活或主动来往。整组日常只用 1 次副 API，计入原有额度。缺少依据就跳过。</div>
         <div class="we-row">
           <label for="we-sim-recent-floors" class="we-label">读取近期正文楼层</label>
           <select id="we-sim-recent-floors" class="text_pole">
@@ -5976,7 +6076,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.12</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.13</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>
@@ -8287,7 +8387,7 @@ async function buildPanel() {
       $simOut.html(`${quotaBarHtml}<div class="we-report-head" style="margin-top:8px">${quotaChip}${r.callsUsed ? `<span class="we-chip">耗次 ${r.callsUsed}</span>` : ''}</div><div class="we-warn">上次推演失败：${escHtml(r.error || '未知')}</div>${skipHtml}${rawStory("")}`);
       return;
     }
-    const depthBadge = r.publicBatch?'独立日常 '+r.callsUsed+' 次':r.depth === 'deep'
+    const depthBadge = r.depth==='daily'?'人物日常 '+r.callsUsed+' 次':r.publicBatch?'独立日常 '+r.callsUsed+' 次':r.depth === 'deep'
       ? `深度剧场 ${r.callsUsed ?? 3} 次`
       : (r.depth === 'lite' ? `精简 ${r.callsUsed ?? 1} 次` : `标准 ${r.callsUsed ?? 2} 次`);
     const chips = [
@@ -8875,7 +8975,12 @@ function installHooks() {
         return;
       }
       if(!dryRun){pendingGenReport=null;bookTurn=null;offstageTurn=null;expectGenerating=true;expectEntry?.invalidate('generating');}
-      if (!dryRun) beginPromptRun(type,ctx);
+      if (!dryRun) {
+        beginPromptRun(type,ctx);
+        if(type==='quiet'&&commands&&settings().interceptorEnabled&&!previewFixture){
+          try{promptRun.acu=commands.memory.captureAcuStory(ctx,_options,commands.compat)}catch{ /* unrecognized host */ }
+        }
+      }
     });
     es.makeFirst?.(et.WORLDINFO_ENTRIES_LOADED||'worldinfo_entries_loaded',data=>{
       const run=promptRun,ctx=ctxInfo();
@@ -8900,7 +9005,14 @@ function installHooks() {
       run.observe=null;
     });
     es.on(et.GENERATE_AFTER_DATA||'generate_after_data',(data,dryRun)=>{
-      if (!dryRun && !data?.dryRun) observeRuleDelivery(data?.prompt,'assembled');
+      if (!dryRun && !data?.dryRun) {
+        const story=promptRun?.acu;
+        if(story){
+          if(!Array.isArray(data?.prompt)||data.prompt!==story.messages)delete promptRun.acu;
+          else story.users=acuUserRows(data.prompt);
+        }
+        observeRuleDelivery(data?.prompt,'assembled');
+      }
     });
     es.on(et.CHAT_COMPLETION_SETTINGS_READY||'chat_completion_settings_ready',stopBeforeSend);
     const clear=()=>{promptRun=null;pendingGenReport=null;offstageTurn=null;catgodScopes=new WeakMap();};

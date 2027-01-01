@@ -7,7 +7,7 @@
 import { describeCandidate } from './heat.mjs';
 import { knowledgeView, narrativeText, relay, appendGrant, witnessScope, effectiveDynamicProfile, effectiveActorGoal } from './knowledge.mjs';
 import { ensureArcs, activeArcs, applyDirectorUpdates, needsCompaction, applyCompaction } from './arcs.mjs';
-import { extractStoryDigest, isNonStoryReply, isNonStoryUserInput } from './mode_guard.mjs';
+import { extractStoryDigest, isNonStoryReply, isNonStoryUserInput, storyUserText } from './mode_guard.mjs';
 import { lookupActorProfile, expandExcludeAliases, pickWarmupActorsFromDict, isInvalidWorldbookPlaceName } from './worldbook_dict.mjs';
 import { formatMacroWorldBrief, extractWorldLoreSummary } from './macro_world.mjs';
 // Legacy prompt rendering reads only the persisted deadline. Keep both
@@ -319,10 +319,11 @@ export function recentTurns(chat, turns = RECENT_TURNS, options = {}) {
 
     let text;
     if (m.is_user) {
-      const inpMatch = raw.match(/<本轮用户输入>([\s\S]*?)<\/本轮用户输入>/);
+      const storyInput=storyUserText(raw);
+      const inpMatch = storyInput.match(/<本轮用户输入>([\s\S]*?)<\/本轮用户输入>/);
       text = inpMatch
         ? inpMatch[1].trim()
-        : raw.replace(/<recall>[\s\S]*?<\/recall>/gi, '').replace(/<ep_delta>[\s\S]*?<\/ep_delta>/g, '').trim();
+        : storyInput.replace(/<recall>[\s\S]*?<\/recall>/gi, '').replace(/<ep_delta>[\s\S]*?<\/ep_delta>/g, '').trim();
     } else {
       text = extractStoryDigest(raw, {
         customStoryTags,

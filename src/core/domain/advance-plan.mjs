@@ -6,6 +6,8 @@ import {intersections} from './intersections.mjs';
 import {batchFor,privateTask,materialFor,references} from './mixed.mjs';
 import {traceSeeds} from './causes.mjs';
 import {isPassiveHobbyGoal} from './growth-evidence.mjs';
+import {elapsedSince} from './journey.mjs';
+import {lifeAnchors} from './relationships.mjs';
 // No personal checkpoint yet: use credited story turns, never infer a
 // period from every N raw chat lines. A legacy chat has no implicit backlog.
 export function previousCheck(store,floor){
@@ -40,7 +42,85 @@ function wake(row,now,floor,deadline) {
   if(deadline!==null&&deadline===now&&rest.deadline!==task.deadlineFactId)return true;
   return !!row.trigger;
 }
-export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capacity,starts}){
+// Work from first-hand scenes, not a Cartesian product of the character book.
+// A common source is a reason to consider people together, never proof of contact.
+function ordinaryDay({state,free,facts,world,floor,knowledge,capacity,lastAdvance}){
+  const timeline=state.clock?.timeline;
+  if(!timeline||!Number.isSafeInteger(timeline.through)||!Number.isSafeInteger(lastAdvance)||
+     !(elapsedSince(timeline,world,Math.max(0,timeline.through,lastAdvance),floor)>0))return [];
+  // Find the last credit once. A separate elapsedSince scan for every
+  // historical scene would make a long save quadratic. Only personal
+  // checkpoints need the longer (one day) repeat guard.
+  let tick=-1,cut=-1;
+  for(const [key,value] of Object.entries(timeline.rows)){
+    const at=Number(key);
+    if(at>floor)continue;
+    const row=typeof value==='number'?{world:'当前世界',ms:value}:value;
+    if(row?.cut)cut=Math.max(cut,at);
+    if(row?.world!==world)continue;
+    if(row.issue||!Number.isSafeInteger(row.ms)||row.ms<0)cut=Math.max(cut,at);
+    else if(row.ms>0&&row.source!=='held')tick=Math.max(tick,at);
+  }
+  if(tick<=Math.max(cut,lastAdvance))return [];
+  const people=new Map(),elapsed=new Map();
+  for(const row of free){
+    const {actor,task}=row;
+    if(actor.alive===false||privateTask(row,facts))continue;
+    const last=Math.max(task.last??-1,task.checkedAt??-1,actor.lastSimFloor??-1);
+    if(!Number.isSafeInteger(last)||last>=tick)continue;
+    const since=Math.max(last,timeline.through);
+    if(last>=0&&!elapsed.has(since))elapsed.set(since,elapsedSince(timeline,world,since,floor));
+    people.set(actor.id,{row,last,canRevisit:last>=0&&elapsed.get(since)>=86400000});
+  }
+  const places=new Set((state.places||[]).filter(p=>!p.world||p.world===world).map(p=>p.id));
+  const latest=new Map(),scenes=[];
+  for(const f of facts.values()){
+    if(f.origin!=='ep_delta'||f.isSecret||f.isPublic===false||f.observationOnly||f.requiresAbilities?.length||
+       !Number.isSafeInteger(f.floor)||f.floor<=cut||f.floor>=tick||!Array.isArray(f.entities)||
+       typeof f.content!=='string'||/[<>]|听说|提到|据说|传闻|如果|假如|猜测|可能|梦见|回忆|将要|打算|尚未|未到|取消|没有|错过|错开|先后|失联|未能|[?？]/u.test(f.content))continue;
+    const moment=timeline?.rows?.[f.floor];
+    if(moment?.issue||moment?.cut||moment?.source==='held'||moment?.world&&moment.world!==world)continue;
+    const rows=[];
+    for(const id of new Set(f.entities)){
+      const person=people.get(id);
+      if(!person)continue;
+      const {row,last,canRevisit}=person,{actor}=row;
+      if(last>=f.floor&&!canRevisit||!f.content.includes(actor.name))continue;
+      const v=knowledge.get(id,f.id);
+      if(!v?.original||v.grant.historical||v.grant.knownAtFloor!==f.floor||
+         !['ACTOR','WITNESS'].includes(v.kind))continue;
+      const local=f.placeId&&places.has(f.placeId)&&actor.place===f.placeId;
+      if(!local&&(v.kind!=='ACTOR'||f.placeId))continue;
+      if(!latest.has(id)||latest.get(id).floor<f.floor)latest.set(id,f);
+      rows.push(person);
+    }
+    if(rows.length)scenes.push({f,rows});
+  }
+  // A little reproducible variation for close scores. Retries on the
+  // same floor must not reshuffle the cast between preview and dispatch.
+  const variety=id=>{
+    let seed=floor|0;
+    for(const ch of String(id))seed=Math.imul(seed^ch.codePointAt(0),16777619);
+    return (Math.imul(seed^(seed>>>16),0x9e3779b1)>>>0)/4294967296;
+  };
+  let best=[],top=-Infinity;
+  for(const {f,rows} of scenes){
+    // A later personal scene cannot erase an earlier shared experience.
+    // For a solo choice use only the newest eligible record.
+    const options=rows.filter(({row})=>rows.length>1||latest.get(row.actor.id)===f).map(({row,last})=>{
+      const idle=Math.max(0,floor-(last>=0?last:latest.get(row.actor.id).floor));
+      const priority=(row.score||0)+Math.log2(1+idle)+variety(row.actor.id);
+      return {...row,priority,source:f.id};
+    }).sort((a,b)=>b.priority-a.priority).slice(0,Math.min(6,capacity??6));
+    if(!options.length)continue;
+    const weight=options[0].priority+(options.length>1?3:0);
+    if(weight>top||weight===top&&f.floor>facts.get(best[0].source).floor){best=options;top=weight}
+  }
+  if(!best.length||!knowledge.shared(best.map(x=>x.actor.id),best[0].source)?.original)return [];
+  return best.map(x=>({...x,company:best.length>1}));
+}
+
+export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capacity,starts,free=[],allowDaily=false,lastAdvance=-1}){
   const life=state.living;
   const now=life.worlds.find(w=>w.name===world)?.hours;
   const {facts,triggers}=lookup||intersections({state,pool,world,floor,knowledge});
@@ -132,14 +212,35 @@ export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capa
       routine=candidates;break;
     }
   }
-  const chosen=ready.slice(0,limit);
+  const chosen=!ready.length&&allowDaily&&free.length?
+    ordinaryDay({state,free,facts,world,floor,knowledge,lastAdvance,capacity:Math.min(limit,capacity??limit)}):ready.slice(0,limit);
+  const daily=!ready.length&&chosen.length>0;
   const batch=batchFor(chosen,{facts,knowledge,floor,capacity});
-  const evidence=batch.candidates.flatMap(x=>references(x).map(id=>[x.actor.id,id]));
+  const evidence=batch.candidates.flatMap(x=>(daily?[x.source]:references(x)).map(id=>[x.actor.id,id]));
   // Reservation and dispatch reuse the same view. Never cache across operations.
   const views=new Map();
   function material(rows){
     const key=JSON.stringify(rows.map(x=>x.actor.id));
-    if(!views.has(key))views.set(key,materialFor(state,{facts,knowledge},rows,floor));
+    if(!views.has(key)){
+      const view=materialFor(state,{facts,knowledge},rows,floor);
+      if(daily){
+        // Keep a few shared turning points even if a long absence pushed
+        // them out of the usual recent-facts window. No invented gap years.
+        const known=view.state.facts.filter(f=>!f.isSecret&&!f.observationOnly&&!f.requiresAbilities?.length&&
+          f.isPublic!==false&&(f.origin==='ep_delta'||f.origin==='sim')&&typeof f.content==='string'&&
+          rows.every(x=>['ACTOR','WITNESS'].includes(knowledge.get(x.actor.id,f.id)?.kind)));
+        const history=known.filter(f=>rows.some(x=>f.entities?.includes(x.actor.id)&&f.content.includes(x.actor.name)))
+          .sort((a,b)=>b.floor-a.floor);
+        const ids=new Set(evidence.map(([,id])=>id));
+        for(const f of [...history.slice(0,3),...rows.flatMap(x=>lifeAnchors(history,x.actor.name,-1,floor+1))]){
+          if(ids.size<10)ids.add(f.id);
+        }
+        view.state.facts=known.filter(f=>ids.has(f.id)).sort((a,b)=>a.floor-b.floor);
+        const places=new Set(view.state.facts.map(f=>f.placeId));
+        view.state.places=view.state.places.filter(p=>places.has(p.id));
+      }
+      views.set(key,view);
+    }
     return views.get(key);
   }
   function reports(ids){
@@ -168,7 +269,7 @@ export function rankTasks({state,pool,world,floor,knowledge,limit=12,lookup,capa
       }
     }
   }
-  return {ready:chosen,routine,deferred,seeds:traceSeeds(facts.values()),batch,evidence,material,reports,settleCues};
+  return {ready:chosen,daily,routine,deferred,seeds:traceSeeds(facts.values()),batch,evidence,material,reports,settleCues};
 }
 
 

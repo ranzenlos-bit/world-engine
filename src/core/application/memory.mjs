@@ -63,7 +63,7 @@ export function screen(core, state, ids, messages, settings, policy, context) {
     maskTaggedOnly:settings.maskTaggedOnly===true,
     skipHaroPrompts:policy.skipHaroPrompts, maskWorldFeed:!settings.worldFeedOmniscient,
     maskHistory:settings.maskAbsentFloors!==false && !policy.yieldFloorMask,
-    correct:context.correct,history:context.history,tableSources:tableSources||[],memorySources,liveInput,
+    correct:context.correct,history:context.history,tableSources:tableSources||[],memorySources,liveInput,omegaLocks:context.omegaLocks,
     detailFor:tableSources?.length?pairedSummaries(core,tableSources):null,
   });
   if(tableSources===null)result.blocks.push({index:-1,reason:'memory:stale',originalLength:0,changed:false,uncertain:true});
@@ -114,7 +114,7 @@ export function watchPrompt(messages) {
 // this one bound request, including hosts that serialize just its message list.
 // No fetch, emitter, prototype, provider or persisted message is patched.
 const guarded=new WeakSet();
-export function onEncode(data,check){
+export function onEncode(data,check,requestOnly=false){
   if(!Array.isArray(data?.messages)||!Object.isExtensible(data)||'toJSON' in data||guarded.has(data))return;
   const original=data.messages;
   let busy=false;
@@ -130,7 +130,7 @@ export function onEncode(data,check){
     return {...this,messages:copy===this.messages?copy.slice():copy};
   }});
   guarded.add(data);
-  if(Object.isExtensible(original)&&!('toJSON' in original)){
+  if(!requestOnly&&Object.isExtensible(original)&&!('toJSON' in original)){
     Object.defineProperty(original,'toJSON',{configurable:true,enumerable:false,value:function(){
       return this===original&&data.messages===this?project(this):this;
     }});
@@ -211,3 +211,68 @@ export function reminder(core,store,settings,ids,messages,chat,input,alreadyUsed
   if(!line || (boundary?.env && core.restriction(line,{...boundary,p:prefs})))return '';
   return core.SCENE_ECHO_MARK+line;
 }
+
+
+// ACU uses the host's quiet channel for both serial story requests and
+// concurrent captures (including previews). Only the serial path has a
+// prepared turn in the active branch. Never identify it by prose or API presence.
+export function captureAcuStory(ctx,options,compat) {
+  const marker=typeof options?.quiet_prompt==='string' &&
+    /^ACU_ZERO_LAYER_([0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})_BEGIN\n/.exec(options.quiet_prompt);
+  if(!marker||options.quietToLoud!==false||options.signal?.aborted!==false)return;
+  const end='ACU_ZERO_LAYER_'+marker[1]+'_END';
+  if(!options.quiet_prompt.endsWith('\n'+end)||
+     options.quiet_prompt.indexOf('ACU_ZERO_LAYER_',1)!==options.quiet_prompt.length-end.length)return;
+  const {chat}=ctx,signal=options.signal;
+  if(!Array.isArray(chat)||ctx.groupId!=null&&ctx.groupId!=='')return;
+  const carrier=chat.find(m=>m&&m.is_user!==true&&m.is_system!==true);
+  const book=carrier?._acu_zero_layer_v1;
+  if(!book||book.schemaVersion!==1||book.enabled!==true||book.exitManifest||
+     !book.sessionId||!book.activeBranchId||!book.carrierId||!Number.isSafeInteger(book.revision)||
+     !Array.isArray(book.branches)||!Array.isArray(book.turns))return;
+  const id=String(ctx.getCurrentChatId?.()??ctx.chatId??'').trim();
+  const avatar=String(ctx.characters?.[ctx.characterId]?.avatar??'').trim();
+  const {sessionId,activeBranchId,carrierId,revision,carrierSwipeId}=book;
+  const [branch,duplicate]=book.branches.filter(b=>b?.branchId===activeBranchId);
+  const [turn,other]=book.turns.filter(t=>t?.phase==='prepared'&&t.branchId===activeBranchId);
+  if(!id||id==='null'||!avatar||!branch||duplicate||!turn||other||!turn.turnId||
+     !turn.plotCandidate||!turn.tableInput||turn.body!==null||typeof turn.input!=='string'||!turn.input.trim()||
+     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(turn.attemptId)||
+     turn.attemptId.replaceAll('-','')!==marker[1]||turn.parentTurnId!==branch.headTurnId)return;
+  const {turnId,attemptId,input,parentTurnId,plotCandidate,tableInput}=turn;
+  const rows=chat.map(m=>({m,text:m?.mes,swipe:m?.swipe_id}));
+  const valid=now=>signal.aborted===false&&now?.chat===chat&&
+    String(now.getCurrentChatId?.()??now.chatId??'').trim()===id&&
+    String(now.characters?.[now.characterId]?.avatar??'').trim()===avatar&&
+    rows.length===chat.length&&rows.every(({m,text,swipe},i)=>m===chat[i]&&m?.mes===text&&
+      m?.swipe_id===swipe&&(m===carrier||!m?._acu_zero_layer_v1))&&
+    !carrier.is_user&&!carrier.is_system&&compat.selected(carrier)&&!compat.temporary(carrier)&&
+    carrier._acu_zero_layer_v1===book&&book.schemaVersion===1&&book.enabled===true&&
+    !book.disabledByUser&&!book.exitManifest&&book.seedBody===carrier.mes&&book.activationMessageCount===chat.length&&
+    book.scope?.chatId===id&&book.scope?.characterKey==='char:'+avatar&&
+    book.carrierId===carrierId&&book.carrierSwipeId===carrierSwipeId&&(carrier.swipe_id??0)===carrierSwipeId&&
+    book.sessionId===sessionId&&book.revision===revision&&book.activeBranchId===activeBranchId&&
+    book.branches.includes(branch)&&branch.branchId===activeBranchId&&branch.headTurnId===parentTurnId&&
+    book.branches.filter(b=>b?.branchId===activeBranchId).length===1&&
+    book.turns.filter(t=>t?.phase==='prepared'&&t.branchId===activeBranchId).length===1&&
+    turn.tableInput===tableInput&&
+    book.turns.includes(turn)&&turn.phase==='prepared'&&turn.plotCandidate===plotCandidate&&
+    turn.turnId===turnId&&turn.branchId===activeBranchId&&turn.parentTurnId===parentTurnId&&
+    turn.attemptId===attemptId&&turn.body===null&&turn.input===input;
+  if(!valid(ctx))return;
+  return {
+    valid(now){try{return valid(now)}catch{return false}},
+    // Physical history can end at the opening line. Check both the saved
+    // logical input and ACU's projection (including input transforms).
+    offstage(core,now,manualOoc,projected){
+      const ctx={chatCompletionSettings:now.chatCompletionSettings};
+      return [input,projected].some(userInput=>core.detectNonStoryMode({ctx,userInput,manualOoc}).isNonStory);
+    },
+    matches(data,allowPending=false){
+      if(!data||data.dryRun||(data.type&&data.type!=='quiet'))return false;
+      const field=Object.getOwnPropertyDescriptor(data,'_acu_zero_layer_attempt_id');
+      return field ? field.value===attemptId : allowPending;
+    },
+  };
+}
+

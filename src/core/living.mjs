@@ -542,7 +542,7 @@ export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,
  const ambiguous=new Set();
  for(const a of state.actors)for(const alias of a.aliases||[])if(alias!==a.name&&seenNames.has(alias))ambiguous.add(alias);
  const screening=[];
- const decisions=[],selected=[];
+ const decisions=[],selected=[],free=[];
  for(const x of pool){
   const a=x.actor;
   const liveGoal=effectiveActorGoal(a,state,{floor,world:env.world,knowledge});
@@ -575,6 +575,14 @@ export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,
   else if(!trigger&&!goal&&!permit&&!indirect&&!task?.next&&!task?.deadlineFactId)reason='无待办或行动条件';
   else if((task?.after||task?.deadlineFactId)&&(!Number.isFinite(clock?.hours)||clock?.clockIssue))reason='时间依据待核对';
   else if(task?.after&&task.after>(clock?.hours||0))reason='剧情时间未到';
+  // Leave sleepers, reserved work and pending receipts alone. No durable
+  // task is created for a person merely considered for an ordinary day.
+  if(reason==='无待办或行动条件'&&known&&!ambiguous.has(a.name)&&a.name!==user&&
+     !clock?.clockIssue&&!task?.rest&&(!task?.after||Number.isFinite(clock?.hours)&&task.after<=clock.hours)&&
+     !task?.needsFactId&&!task?.routineFactId&&
+     !task?.resolvedByFactId&&!task?.heldCue&&!task?.seeking&&!task?.dependsOn?.length){
+    free.push({...x,task:task||{id:a.id,world:env.world,floor,miss:0}});
+  }
   if(!reason){
    if(!task){task={id:a.id,world:env.world,floor,miss:0};l.tasks.push(task);tasks.set(a.id,task)}
    task.goal=cut(goal||(needsIndirect?clue:orderFor(a))||task.next||(trigger?'评估当前情况':'核对当前待办'));
@@ -588,7 +596,20 @@ export function choose(state,p,pool,chat,user,env,floor,rank,actions,sinceFloor,
  }
  l.audit={floor,world:env.world,locked:env.locked,decisions:decisions.slice(0,30),blocked:[]};
   if(rank){
-   const plan=rank({state,pool:selected,world:env.world,floor,knowledge,lookup});
+   const plan=rank({state,pool:selected,world:env.world,floor,knowledge,lookup,free});
+   if(plan?.daily){
+     const chosen=[];
+     for(const row of plan.batch.candidates){
+       const who=row.actor.name;
+       const source=row.company?'共同经历，可各自行动':'个人经历，可自由行动';
+       const entry=screening.find(s=>s.who===who);
+       if(entry)Object.assign(entry,{reason:'',source});
+       chosen.push(who+' · '+source);
+     }
+     const picked=new Set(plan.batch.candidates.map(x=>x.actor.name));
+     l.audit.decisions=chosen.concat(decisions.filter((_,i)=>!picked.has(screening[i].who))).slice(0,30);
+     screening.sort((a,b)=>Number(picked.has(b.who))-Number(picked.has(a.who)));
+   }
    return plan && !Array.isArray(plan) ? {...plan,screening} : plan;
  }
  return selected.sort((a,b)=>b.score-a.score).slice(0,12);
@@ -810,6 +831,7 @@ export function wrapPolicy(provider,state,ctx,floor,merge){
      ctx.actions?.growthNote?.(state,env,floor,knowledge,audience,ctx),
    reports?.length?'本人听到的说法，未经证实，不得据此认定事实。'+history(reports,800):'',
    prompts.length?'本轮可核对的已知记录，允许等待或自行解决。'+history(prompts,1600):'',
+   ctx.daily?'【未被观测的人生】顺着各自的习惯、处境和旧经历，自己决定今天想做什么。可以做件小事、找熟人、独处或休息。无需围绕玩家，也不用给每个人安排任务。旧事只代表当时，共同入选不代表相识或此刻同场。拜访可以只做准备，别替另一人答应。相隔多年也只接眼前一件事，不补写整段人生。每人至多一件事，引用给出的依据编号。平静无事可返回空 events，同伴没有行动时用 decisions 说明等待。此次不另派任务、不传话，summary 和 publicRipple 留空。':'',
    '【当前存档硬边界】以玩家已经做过的事为准，原作后续只是可能性。不要泄露秘密、替玩家做决定、提前结算、改写变量或替原卡决定重大胜负。复杂战斗规则不完整时只描述准备和当前状态。',
    '当前环境 '+JSON.stringify({...env,...(current?{time:''}:{}),rules:actor||ctx.scoped?'':env.rules}),timing,
    '恋爱自主='+p.romance+'，允许改变原作关系='+p.mutable+'。既有恋情默认维持，单方面好感不算情侣。玩家关系只能由正文确认。尊重已有承诺，不得替玩家确认关系或改变保护规则。',
@@ -824,14 +846,15 @@ export function wrapPolicy(provider,state,ctx,floor,merge){
    'decisions 仅用已知事实编号，前提或最早行动约定填 needsFactId，next 只写行动原词。已解决填 resolvedByFactId，共同公开日常填 routineFactId。仅截止填 deadlineFactId 和剧情小时 deadlineHour。seeking 填所寻原名。无据省略。',
    '有依赖时写 dependsOn 数组，填写本轮必须先成功的角色名。完全独立写空数组。每个事件只引用本人已知的事实编号，单项用 basisFactId。多项用 basisGroups 二维数组，组内全部必需，各组可独立成立。没有可靠依据时不要编造编号。不要假设其他人已经行动。',
    !actor&&!macro&&!ctx.scoped?'有证据的待办及人物变化 '+history([l.tasks.filter(t=>t.world===env.world&&audience.includes(t.id)&&!ctx.starts?.held(state.actors.find(a=>a.id===t.id)?.name)).slice(-10).map(({heldCue,...task})=>task),l.seen.filter(r=>audience.length&&state.facts.some(f=>f.id===r.evidence&&!f.isFalse&&!f.retracted&&!f.pendingHistory&&knowledge.shared(audience,f.id)?.original)).slice(-6)],1100):actor?'仅扮演 '+solo:'',
-   ctx.scoped&&!macro&&audience.length===1?'本人下一步 '+history(l.tasks.filter(t=>t.world===env.world&&audience.includes(t.id)&&!ctx.starts?.held(state.actors.find(a=>a.id===t.id)?.name)).map(({next,goal})=>({next,goal})),400):'',
+   ctx.scoped&&!ctx.daily&&!macro&&audience.length===1?'本人下一步 '+history(l.tasks.filter(t=>t.world===env.world&&audience.includes(t.id)&&!ctx.starts?.held(state.actors.find(a=>a.id===t.id)?.name)).map(({next,goal})=>({next,goal})),400):'',
    ctx.isolated?'仅处理个人私下行动。不得向他人、宏观事件、公开摘要或后续线索透露内容。':'',
    !actor&&!macro&&!ctx.scoped?'只读历史，不能当作角色知识 '+history((state.tableRecords||[]).slice(-5),850):'',
    macro?ctx.actions?.reference(state,(s,n)=>knowledge.redact(s,[]).slice(0,n)):'',
    macro||merge?'宏观结算必须返回 resolved:[{id,outcome,conditionsMet:true,timeBasis,evidence,intervention,considered:true,isPublic}]。核对玩家、NPC干预与时间，不足时保留。事件推进附 evidence 和 timeBasis。已登记干预 '+history((state.macroWorld?.events||[]).filter(e=>e.world?e.world===env.world:!env.locked).map(e=>[e.id,e.interventions]),600):'',
    merge?'本次同时处理既有宏观局势，放在独立 macro:{events:[],resolved:[],ripples:[]}，不得另行请求。'+history((state.macroWorld?.events||[]).map(({id,title,region,stage,maxStage,summary})=>({id,title,region,stage,maxStage,summary})),1400):''
   ].filter(Boolean).join('\n');
-   return corrected(knowledge.redact(header+'\n'+opts.prompt,audience));
+   const daily=ctx.daily?'\n本轮只提交个人事件、已有依据的关系变化或等待。不要填写 spreads、next、消息和公开摘要。可引用的经历编号 '+JSON.stringify([...ctx.dailyEvidence]):'';
+   return corrected(knowledge.redact(header+'\n'+opts.prompt+daily,audience));
  };
  if(reserve)provider.reserve=steps=>reserve(steps.map(opts=>({...opts,prompt:format(opts)})));
  const checkedReply=async opts=>{
@@ -865,6 +888,23 @@ export function wrapPolicy(provider,state,ctx,floor,merge){
    const action=actor||purpose==='world-advance'||purpose==='world-actor-sim';
    if(ctx.correct&&ctx.correct(text)!==text)throw Error('回复包含已更正的旧说法，未采纳');
    const sub=obj.macro;delete obj.macro;
+   if(ctx.daily){
+     // Only the social gate can add a peer as witness after verifying a
+     // meeting. No free-form public summary of a private daily action.
+     if(purpose!=='world-advance'||new Set(obj.events.map(e=>e.who)).size!==obj.events.length)
+       throw Error('自主日常每人最多一件事');
+     for(const e of obj.events){
+       e.witnesses=[e.who];
+       delete e.visibleClue;
+     }
+     // This single call has no messenger or task-planning stage. Accept a
+     // deliberate pause, never an unsolicited relay or a billable next job.
+     const decisions=(obj.decisions||[]).filter(d=>d.action==='wait'&&ctx.names.includes(d.who))
+       .map(({who,reason,waitHours})=>({who,reason,waitHours,action:'wait'}));
+     const relations=(obj.relations||[]).filter(d=>ctx.names.includes(d.target)&&
+       ctx.dailyEvidence?.has(d.evidence)&&(!d.basisFactId||ctx.dailyEvidence.has(d.basisFactId)));
+     obj={events:obj.events,decisions,relations};
+   }
    if(ctx.isolated){
      const summaryPresent=typeof obj.summary==='string';
      for(const key of ['summary','worldDigest','publicRipple','publicRipples','newArcs','arcUpdates','signals','messageTo','approachCue','rippleHint','interactions','relations'])delete obj[key];

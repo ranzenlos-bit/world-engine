@@ -60,6 +60,38 @@ export function macro(obj,env,refusal){
   return limited;
 }
 
+// A privately planned visit can stand even if the friend does nothing.
+// This narrow form claims no trip, contact, reply or other person's action.
+// Explicit dependencies still go through the batch dependency checks.
+function visitIntent(item,a,groups,ctx){
+  if(!ctx.daily)return;
+  const text=item.what.trim();
+  const m=/^(?:打算|准备|想要)(?:下次|改天|晚些时候|明天)?(?:去)?(?:找|拜访|探望|看望)([^，。！？、；：\s]{1,40}?)(?:叙旧|聊天|聊聊|喝茶|坐坐)?[。]?$/.exec(text);
+  if(!m)return;
+  const {state,env,floor,knowledge}=ctx;
+  const b=named(state,m[1]);
+  if(!b)return; // 普通的“准备找工具”等仍交给原有行动核验。
+  if(a===b||b.name===ctx.user||b.alive===false||env.paused?.includes(b.name)||
+     b.world&&b.world!==env.world||!groups.length||
+     item.where&&!state.places.some(p=>p.id===a.place&&p.name===item.where))return false;
+  const link=id=>{
+    const f=proof(state,knowledge,a,id,env.world,floor);
+    if(!f||f.isSecret||f.observationOnly||f.isPublic===false||!f.content.includes(a.name)||!f.content.includes(b.name)||
+       /听说|传闻|据说|如果|可能|没有|并未|未曾|不曾|尚未|不认识|不相识|未能|错过|打算|计划|准备/u.test(f.content)||
+       !f.entities?.includes(a.id)||!f.entities.includes(b.id)||
+       !/相识|结识|交谈|叙旧|共事|来往|往来|打招呼|老友|朋友|同伴/u.test(f.content))return false;
+    return [a,b].every(person=>{
+      const v=knowledge.get(person.id,id);
+      return v?.original&&['ACTOR','WITNESS'].includes(v.kind)&&!v.grant.historical&&
+        Number.isSafeInteger(v.grant.knownAtFloor)&&v.grant.knownAtFloor>=f.floor&&v.grant.knownAtFloor<=floor;
+    });
+  };
+  if(!groups.every(ids=>ids.some(link)))return false;
+  item.isSecret=true;
+  item.witnesses=[a.name];
+  return {kind:'social',peer:b.name,world:env.world,key:JSON.stringify(['visit-intent',env.world,floor,a.id,b.id])};
+}
+
 // Final validation uses only the pre-action state. A proposed step cannot
 // create its own prerequisites in the same reply, including aggregate text.
 export function inspect(obj,ctx,purpose,refusal){
@@ -118,11 +150,12 @@ export function inspect(obj,ctx,purpose,refusal){
     if(!isMove){
       const key=tag(who,item);
       const required=[item.basisFactId,fallback(who),verdict?.basis].filter(x=>x!=null&&x!=='');
-      const groups=validateGroups(item,required,id=>!!proof(state,knowledge,a,id,env.world,floor));
+      const groups=validateGroups(item,required,id=>
+        (!ctx.daily||ctx.dailyEvidence?.has(id))&&!!proof(state,knowledge,a,id,env.world,floor));
       if(!groups||verified.has(key)&&JSON.stringify(verified.get(key))!==JSON.stringify(groups)){
         return drop(who,'行动依据不完整或存在冲突');
       }
-      const result=social(item,a,groups);
+      const result=visitIntent(item,a,groups,ctx)??social(item,a,groups);
       if(!result||result!==true&&(effects.keys.has(item)||daily.keys.has(item))){
         badRows.add(who);
         return drop(who,'交往对象、时机或双方依据不足');

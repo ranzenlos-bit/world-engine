@@ -391,6 +391,53 @@ function unwrapUserInput(raw) {
   return s.replace(/<recall>[\s\S]*?<\/recall>/gi, '').trim();
 }
 
+// OMEGA 19.5 uses a literal OOC prefix for a request to narrate a scene.
+// Match its complete envelope, never an arbitrary OOC note or quoted example.
+const omegaStart='[OOC电影级动作导演脚本：';
+const omegaLead=/^(?:本轮核心互动对象为「[^「」\r\n]+」，|本轮为多角色同场互动（共 \d+ 位独立分工，请严格区分主导与承受立场），)?(?:叙事视角：[^。\r\n]+。)?请以极高密度的具体动作描写与细节反馈，精准落地以下全部内容：\r?\n/u;
+function omegaScene(text){
+  if(!text.startsWith(omegaStart)||!text.endsWith(']'))return false;
+  const rest=text.slice(omegaStart.length,-1);
+  const head=omegaLead.exec(rest);
+  if(!head||/(?:[\[（(【]\s*OOC|\/ooc\b|场外[：:]|<discussion_record>|<\|命定_场外讨论\|>|暂停正文|不写正文|不推进剧情|仅讨论|只讨论|讨论模式)/iu.test(rest))return false;
+  // A role may contain a nested [stance]. Reject two pasted instructions,
+  // an unclosed one or a discussion appended after the closing bracket.
+  let depth=0;
+  for(const ch of rest){
+    if(ch==='[')depth++;
+    if(ch===']'&&--depth<0)return false;
+  }
+  if(depth)return false;
+  const body=rest.slice(head[0].length).trimStart();
+  return /^- (?:[^：\r\n]{1,72}：[^\s]|【角色[A-Z][^】\r\n]*】)/u.test(body)||
+    /^【动作连招与多幕分镜链（严格依序拆解演出，严禁跳步合并）】：\r?\n第1幕：\S/u.test(body)||
+    /^【逐幕单发锁定（第[1-9]\d*\/[1-9]\d*幕）】：本轮仅专注演透「[^\r\n]+」，/u.test(body)||
+    /^【18\+ 实时肉体数值面板（[^）\r\n]+）】：[^\r\n]+｜/u.test(body);
+}
+
+function offstageInput(raw){
+  const value=unwrapUserInput(raw);
+  if(!USER_OOC_RE.test(value))return false;
+  if(!omegaScene(value))return true;
+  // unwrapUserInput also finds examples embedded in arbitrary prose.
+  // Only a single, complete host envelope can carry this exception.
+  const outer=String(raw).replace(/<recall>[\s\S]*?<\/recall>/gi,'').trim();
+  if(outer===value)return false;
+  return !/^<(本轮用户输入|Current round input)>(?:(?!<\/?(?:本轮用户输入|Current round input)>)[\s\S])*<\/\1>$/iu.test(outer);
+}
+
+// Director instructions belong to the live prompt only. The corresponding
+// assistant reply is still ordinary story evidence. Preserve text before
+// a storyboard appended by the fill button.
+export function storyUserText(raw){
+  const text=String(raw??'');
+  if(!text.includes(omegaStart))return text;
+  const value=unwrapUserInput(text);
+  const at=value.indexOf(omegaStart);
+  if(at<0||at>0&&!value.slice(0,at).endsWith('\n')||!omegaScene(value.slice(at)))return text;
+  return value.slice(0,at).trimEnd();
+}
+
 /**
  * 读取当前激活预设中的已开启条目（兼容 SillyTavern promptManager / oai_settings 结构）。
  */
@@ -441,11 +488,11 @@ export function detectNonStoryMode({ ctx = null, userInput = '', manualOoc = 'of
   const live=current && !current.is_system && !current.extra?.is_hidden && !current.extra?.isSmallSys &&
     (current.is_user || current.role==='user') && !current.extra?.tool_invocations?.length;
   const raw=live ? messageText(current) : current ? '' : userInput;
-  if (isDiscussionRecord(raw,live ? current.extra : null)) {
+  if (isDiscussionRecord(raw,live ? current.extra : null) ||
+      (live && current.extra?.world_engine_non_story===true && USER_OOC_RE.test(unwrapUserInput(raw)))) {
     return {isNonStory:true,reason:'本轮讨论模式'};
   }
-  const cleanUser = unwrapUserInput(raw);
-  if (cleanUser && USER_OOC_RE.test(cleanUser)) {
+  if (offstageInput(raw)) {
     return { isNonStory: true, reason: '用户输入场外/拷打指令' };
   }
 
@@ -476,9 +523,7 @@ export function isNonStoryReply(rawText, msgExtra = null, options = null) {
  */
 export function isNonStoryUserInput(rawText, msgExtra = null) {
   if (msgExtra?.world_engine_non_story === true || isDiscussionRecord(rawText,msgExtra)) return true;
-  const cleanUser = unwrapUserInput(rawText);
-  if (!cleanUser) return false;
-  return USER_OOC_RE.test(cleanUser);
+  return offstageInput(rawText);
 }
 
 /**

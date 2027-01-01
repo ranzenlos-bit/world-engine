@@ -252,10 +252,11 @@ export function planFloorMask(state, chat, actorIdOrIds, options = {}) {
   return blocks;
 }
 
-// Locations exist only for this request. Only an intact, unique fragment
-// can authorize a targeted edit. A match never gives an actor knowledge.
+// Locations exist only for this request. Ordinary memory snapshots need a
+// unique fragment. An active SYSTEM lock can be repeated by the preset.
 function locateSources(chat, options, blocks, pending, split) {
   const sources=new Set((options.memorySources||[]).filter(v=>typeof v==='string'&&v.trim().length>=2));
+  const systemSources=options.omegaLocks?.size?new Set([...sources,...options.omegaLocks]):sources;
   const locations=new Map(), suppliedAt=new Map(), systemLines=new Set();
   for (let i=0;i<chat.length;i++) {
     const msg=chat[i], body=messageText(msg);
@@ -266,7 +267,20 @@ function locateSources(chat, options, blocks, pending, split) {
       if(!isUserMsg(msg) || !options.liveInput || body===options.liveInput)continue;
       if(split.get(body.trim()))suppliedAt.set(i,[{i,at:0,value:body}]);
     }
-    for(const value of sources){
+    for(const value of (systemLines.has(i)&&!isUserMsg(msg)?systemSources:sources)){
+      const lock=systemLines.has(i)&&!isUserMsg(msg)&&options.omegaLocks?.has(value);
+      if(lock&&!sources.has(value)){
+        if(typeof value!=='string'||value.trim().length<4)continue;
+        // Repeated, independently matched copies are all covered. Do not
+        // promote a user quote or touch adjacent text in a merged message.
+        for(let at=body.indexOf(value);at>=0;at=body.indexOf(value,at+value.length)){
+          if(exampleLine(body,at)||/^\w/.test(value)&&/\w/.test(body[at-1]||'')||
+             /\w$/.test(value)&&/\w/.test(body[at+value.length]||''))continue;
+          if(!suppliedAt.has(i))suppliedAt.set(i,[]);
+          suppliedAt.get(i).push({i,at,value,lock:true});
+        }
+        continue;
+      }
       const at=body.indexOf(value);
       if(at<0 || exampleLine(body,at) || /[\uD800-\uDBFF]$/.test(value) || /^[\uDC00-\uDFFF]/.test(value))continue;
       if(/^\w/.test(value) && /\w/.test(body[at-1]||'') ||
@@ -378,7 +392,7 @@ function projectFragments(state, chat, ids, options, blocks, pending) {
   const {systemLines,suppliedAt}=scope;
   projectTables(state,chat,ids,options,view,scope,split,add);
   for(const [i,parts] of suppliedAt){
-    for(const {at,value} of parts) {
+    for(const {at,value,lock} of parts) {
       if (parts.some(p=>(p.at!==at || p.value!==value) && p.at<at+value.length && at<p.at+p.value.length)) {
         pending.push({i,value});
         blocks.push({index:i,reason:'memory:overlap',originalLength:0,maskedCount:0,uncertain:true,changed:false});
@@ -390,9 +404,13 @@ function projectFragments(state, chat, ids, options, blocks, pending) {
         if(m[0].trimStart().startsWith('|'))continue;
         const visible=m[0].split(/(<[^>\n]*>)/g).map(part=>{
           if(!part.trim()||part.startsWith('<'))return part;
-          return maskText(state,view.redact(part,ids),ids,{...options,view,identifiedMemory:true}).text;
+          const mask=text=>maskText(state,view.redact(text,ids),ids,{...options,view,identifiedMemory:true}).text;
+          if(!lock)return mask(part);
+          // A single lock can contain several unrelated fields. Keep their
+          // separators and avoid removing neighbours of a protected detail.
+          return view.redact(part,ids).split(/([｜‖；])/u).map((v,i)=>i%2||!v.trim()?v:mask(v)).join('');
         }).join('');
-        add(i,at+m.index,m[0],options.correct?options.correct(visible):visible,'memory:snapshot');
+        add(i,at+m.index,m[0],options.correct?options.correct(visible):visible,lock?'memory:omega':'memory:snapshot');
       }
     }
   }
