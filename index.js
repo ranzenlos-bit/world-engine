@@ -9,7 +9,7 @@
 
 const MODULE = 'world_engine';
 const WE_LINK_INSTALL = true;
-const PLUGIN_VERSION = 'v0.12.13';
+const PLUGIN_VERSION = 'v0.12.14';
 // 酒馆助手（JS-Slash-Runner）脚本版由加载器预先设置该标记；扩展版为 false
 const SCRIPT_MODE = typeof __weAttempt!=='undefined' || (globalThis.__WE_SCRIPT_MODE__===true && !globalThis.__WE_BOOT__);
 const bootOwner=SCRIPT_MODE ? globalThis.__WE_BOOT__ : null;
@@ -636,6 +636,57 @@ async function loadCore() {
 
 // Compose the archive path independently of the legacy flat core exports.
 let backfillApp = null;
+// Old releases wrote one boolean for both deliberate silence and a mistaken
+// match. Only an exact historical pair can be offered for player review.
+function legacyScenePair(c,store,chat,i){
+  const player=chat[i-1],reply=chat[i];
+  if(!player?.is_user||!storySpeaker(reply)||!c.isWrappedOmegaScene(msgText(player)))return false;
+  const away=store.storyTrips?.length&&commands.travel.hidden(store);
+  for(const [row,index] of [[player,i-1],[reply,i]]){
+    if(row.extra?.world_engine_non_story!==true||row.extra.world_engine_explicit_pause||
+       row.is_system||row.extra.is_hidden||row.extra.isSmallSys||row.extra.tool_invocations?.length||
+       ['tool','system','function','developer'].includes(row.role)||serviceRow(row)||
+       (away&&away(index))||store.storyEditions?.[index]?.muted||
+       !commands.compat.selected(row)||commands.compat.temporary(row)||commands.compat.staging(chat,index)||
+       c.parallelFloor(row)||c.isDiscussionRecord(msgText(row),row.extra))return false;
+  }
+  const text=c.graphMarkup(msgText(reply));
+  return !!text.trim()&&!/<\/?(?:discussion_record|ep_delta|ta_graph_delta|graph_op|ta_plan)\b/i.test(text)&&
+    !c.isNonStoryReply(text,null,{reviewScene:true})&&!c.isNonStoryUserInput(text)&&!c.isNonStoryUserInput(msgText(player));
+}
+
+function reviewableScene(c,store,chat,i){
+  return legacyScenePair(c,store,chat,i)&&!c.detectNonStoryMode({
+    ctx:{chatCompletionSettings:ctxInfo()?.chatCompletionSettings},manualOoc:settings().oocMode,
+  }).isNonStory;
+}
+
+function planHistoryBackfill(c,chat,state,opts){
+  const list=selectedHistory(chat,true);
+  if(opts.mode!=='floors')return c.planBackfill(list,state,opts);
+  const store=peekChatStore(),options={...opts,selectionText:c.selectionText,onlyPayload:c.onlyPayload};
+  for(const i of c.parseFloorNumbers(opts.floors)||[]){
+    if(!store||list[i]?.backfillSkip!=='discussion'||!reviewableScene(c,store,chat,i))continue;
+    const saved=store.storyEditions?.[i];
+    if(saved?.repairKey||saved?.archiveKey||saved?.confirmed||state?.backfillMeta?.doneFloors?.includes(i)||
+       state?.facts?.some(f=>f.floor===i&&f.origin!=='sim'&&f.backfillSource!=='summary')){
+      list[i].backfillSkip='done';continue;
+    }
+    if(opts.repairFloor!==i){list[i].backfillSkip='scene';continue}
+    // Shadow only the requested answer for the story selector. The edition,
+    // provider and commit fences keep checking the original marked rows.
+    const row=chat[i],extra={...row.extra};
+    delete extra.world_engine_non_story;
+    const copy=list[i]={...row,extra};
+    options.checkFloor=(candidate,j,note)=>candidate===copy&&i===j&&opts.checkFloor(row,i,note);
+    options.selectionText=(item,cfg)=>{
+      const body=c.selectionText(item,cfg);
+      return c.isNonStoryReply(body)||c.isNonStoryUserInput(body)?'':body;
+    };
+  }
+  return c.planBackfill(list,state,options);
+}
+
 async function loadBackfillPanel() {
   const [c, app, host, service, ui] = await Promise.all([
     loadCore(),
@@ -655,8 +706,9 @@ async function loadBackfillPanel() {
       save:(store, next, head, fields) => saveChatState(next, undefined, { store, head, fields }),
       selectedPage:(store,chat,i,row,reason,repair=false)=>{
         const skip=key=>{reason?.(key);return null};
+        const scene=!!(repair&&store&&row?.extra?.world_engine_non_story&&reviewableScene(c,store,chat,i));
         if(!store||!commands||!row||chat?.[i]!==row||!storySpeaker(row)||row.extra?.is_hidden||
-           row.extra?.isSmallSys||row.extra?.world_engine_non_story||row.extra?.tool_invocations?.length||row.role==='tool'||
+           row.extra?.isSmallSys||row.extra?.world_engine_non_story&&!scene||row.extra?.tool_invocations?.length||row.role==='tool'||
            commands.pages.local(store).fault)return skip('selection');
         if(!commands.compat.selected(row))return skip('swipe');
         if(commands.compat.temporary(row))return skip('pending');
@@ -667,7 +719,7 @@ async function loadBackfillPanel() {
         const planned=openPlanGraph(msgText(row));
         if(planned&&(v.page.confirmed||v.last?.confirmed))return skip('confirmed');
         if(repair){
-          if(!planned&&!v.page.embeddedGraph&&!v.page.ignore)return skip('changed');
+          if(!scene&&!planned&&!v.page.embeddedGraph&&!v.page.ignore)return skip('changed');
           if(v.last?.confirmed||v.page.confirmed||v.last?.archiveKey||v.last?.repairKey)return skip('confirmed');
           if(!v.last)return skip('unseeded');
           if(!Number.isSafeInteger(row.swipe_id??0)||(row.swipe_id??0)<0)return skip('swipe');
@@ -675,6 +727,12 @@ async function loadBackfillPanel() {
           if(v.changed)return skip('changed');
           if(v.last.blocked||commands.pages.unsettled(store,chat))return skip('pending');
           if(c.parallelFloor(row))return skip('parallel');
+          if(scene){
+            if(v.page.ignore||v.page.embeddedGraph||v.page.blocks.length||v.last.blocks?.length||
+               v.last.ignore||v.rev||commands.pages.local(store).positions?.get(row)!==i)return skip('changed');
+            return {...v.page,sceneRepair:true,repairKey:commands.pages.repairIdentity(row,v.page,chat[i-1]),
+              conflictReason:'旧版可能把数据库包裹的导演舱分镜当成了场外讨论。请确认当时确实在跑剧情。如果你主动暂停过或这是讨论，请点取消。补图不改原标记，也不补计轮或推进。'};
+          }
           return {...v.page,repairKey:commands.pages.repairIdentity(row,v.page),conflictReason:planned?'外层计划标签未闭合。请确认下面的译文是当前正文，原建图块不会采用。':heldDetail(v.page)};
         }
         if(planned||v.page.embeddedGraph||v.page.ignore)return skip('held');
@@ -690,8 +748,7 @@ async function loadBackfillPanel() {
         return {...v.page,archiveKey:commands.pages.archiveKey(row,v.page)};
       },
       provider:valid => buildProvider(c, false, false, null, valid),
-      plan:(chat,state,opts)=>c.planBackfill(selectedHistory(chat,true),state,
-        opts.mode==='floors'?{...opts,selectionText:c.selectionText,onlyPayload:c.onlyPayload}:opts), emptyState:c.emptyState,
+      plan:(chat,state,opts)=>planHistoryBackfill(c,chat,state,opts), emptyState:c.emptyState,
       story:(text, cfg) => c.extractStoryDigest(text, { customStoryTags:cfg.customStoryTags,
         customExcludeTags:cfg.customExcludeTags, includeParallel:false, includeSnapshot:false }),
       config:() => {
@@ -1678,7 +1735,14 @@ function readMemoryTimes(state,id,floor,views,line=null){
     // before allowing a read. This path cannot publish a clock observation.
     const archived=new Map();
     at.archive=(i,source)=>{
-      if(!Number.isSafeInteger(i)||i<0||i>through||!chat[i]||chat[i]!==raw[i])return null;
+      if(!Number.isSafeInteger(i)||i<0||i>through||!chat[i])return null;
+      if(store.storyEditions?.[i]?.sceneRepair){
+        if(source!=='floor'||!legacyScenePair(c,store,raw,i))return null;
+        const view=commands.pages.inspect(store,raw,i);
+        return view.page.sceneRepair&&view.page.repairKey&&!view.changed&&!view.blocked&&!view.page.muted?
+          {date:null,world:'',text:''}:null;
+      }
+      if(chat[i]!==raw[i])return null;
       if(archived.has(i))return archived.get(i);
       const m=chat[i],prev=raw[i-1];
       if(m.is_system||m.role==='system'||serviceRow(m)||!commands.compat.selected(m)||
@@ -4438,6 +4502,9 @@ async function onMessageReceived(messageId,{receiptFloor=-1,offstage=false,editi
       try {
         if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
         msg.extra.world_engine_non_story = true;
+        // A newly protected scene must never be offered as an old false match.
+        if(!rolled&&offstage&&preceding?.is_user&&c.isWrappedOmegaScene(msgText(preceding)))
+          msg.extra.world_engine_explicit_pause=true;
         const prevMsg = idxInChat > 0 ? chatArr[idxInChat - 1] : null;
         if (prevMsg && prevMsg.is_user) {
           if (!prevMsg.extra || typeof prevMsg.extra !== 'object') prevMsg.extra = {};
@@ -4842,6 +4909,15 @@ async function onRevision(messageId,kind='edit',moved=null) {
   if(!prior&&!user&&(m.is_system||m.role==='system'||serviceRow(m)))return;
   const view=pages.inspect(store,chat,index,kind,last);
   if(view.transaction)return;
+  // An old-scene receipt binds both rows. Reconcile an edited player row
+  // through the same withdrawal path as a changed answer, without a new turn.
+  if(user&&!moved&&chat[index+1]&&store.storyEditions?.[index+1]?.sceneRepair){
+    const next=pages.inspect(store,chat,index+1);
+    if(!next.page.sceneRepair&&!next.transaction){
+      await onRevision(index+1,'notice');
+      if(!prior||store!==chatStore()||ctxInfo()?.chat!==chat)return;
+    }
+  }
   const arriving=rec.arriving;
   if(!moved&&!prior&&!view.last&&arriving?.floor===index){
     // An edit notification is not a second receipt. A simultaneous rewrite
@@ -4880,7 +4956,8 @@ async function onRevision(messageId,kind='edit',moved=null) {
   if(view.page.repairKey&&last?.repairKey===view.page.repairKey&&!request&&!moved&&!rec.fault&&
       !view.blocked&&!view.stopped&&!view.pendingMvu&&!view.transaction&&!view.page.muted&&
       storySpeaker(m)&&commands.compat.selected(m)&&!commands.compat.temporary(m)&&!serviceRow(m)&&
-      !core.isNonStoryReply(msgText(m),m.extra)&&!(chat[index-1]?.is_user&&core.isNonStoryUserInput(msgText(chat[index-1]),chat[index-1].extra))){
+      (view.page.sceneRepair?legacyScenePair(core,store,chat,index):
+        !core.isNonStoryReply(msgText(m),m.extra)&&!(chat[index-1]?.is_user&&core.isNonStoryUserInput(msgText(chat[index-1]),chat[index-1].extra)))){
     // Same body, same selected generation. Variable refreshes cannot turn
     // a paid archive into a new graph operation.
     simulationEpoch++;
@@ -5559,7 +5636,7 @@ const TEMPLATE = `
               <div class="we-note">有几楼剧情没记进图谱？填入聊天里的楼号，补记发生的事和谁知道这些事。不会改写原文或推进剧情。</div>
               <label for="we-bf-floors"><strong>要补的楼号</strong> · 一次最多 50 楼</label>
               <input id="we-bf-floors" type="text" class="text_pole" autocomplete="off" spellcheck="false" aria-describedby="we-bf-floor-help" placeholder="例如 619、621、623 或 619-623" style="width:100%;min-width:0;box-sizing:border-box">
-              <div id="we-bf-floor-help" class="we-note">每楼只读当前选中的 AI 正文，不带前后楼。预览免费，确认后每个可补的楼层最多调用一次副 API，可能收费。</div>
+              <div id="we-bf-floor-help" class="we-note">每楼只发送当前选中的 AI 正文，不带前后楼。旧版误标为场外的导演舱分镜，请输入回复楼号，免费预览后单独核对。确认后每楼最多调用一次副 API，可能收费。</div>
             </div>
             <div id="we-bf-legacy" style="display:none">
             <div class="we-grid-2">
@@ -6076,7 +6153,7 @@ const TEMPLATE = `
     </div>
 
     <div class="we-pane" data-tab="log">
-      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.13</summary>
+      <details class="we-card" id="we-diagnose"><summary>兼容诊断与社区更新 · v0.12.14</summary>
       <div class="we-note" id="we-compat" style="white-space:pre-wrap"></div>
       <button class="menu_button" id="we-rescan">重新检测</button>
       <button class="menu_button" id="we-detach">清除失效关联缓存</button>

@@ -379,6 +379,14 @@ export function isDataOnlyReply(text) {
 
 function unwrapUserInput(raw) {
   const s = String(raw || '');
+  // An inner example must not outrank ACU's own leading $8 field.
+  if(s.trimStart().startsWith(acuHeader)){
+    const input=s.trimStart().replace(/\r\n/g,'\n');
+    if(input.startsWith(acuInputHead)){
+      const end=input.indexOf('</本轮用户输入>',acuInputHead.length);
+      return input.slice(acuInputHead.length,end<0?undefined:end).trim();
+    }
+  }
   const wrapped=s.match(/<Current round input>([\s\S]*?)<\/Current round input>/i);
   if(wrapped) {
     // Only drop the template's leading warning lines, never the user's later text.
@@ -391,51 +399,85 @@ function unwrapUserInput(raw) {
   return s.replace(/<recall>[\s\S]*?<\/recall>/gi, '').trim();
 }
 
+// ACU 3.1.2 finalSystemDirective wraps $8, then appends a recall block.
+// The exact ending matters: an arbitrary comment after a quoted example
+// must not turn a discussion into a story or make an old floor recoverable.
+const acuHeader='以下是用户的本轮输入：';
+const acuInputHead=acuHeader+'\n<本轮用户输入>\n';
+const acuInputTail=[
+  '', '</本轮用户输入>', '',
+  '以下输入的代码为既定事实记忆的对应索引编码，并已按时间距离分组。注意，请参考这些过去记忆保持剧情连续性，不在正文里直接引用编码，并自然融入对应的时间约束词：',
+  '', '[时间约束词]',
+  'now=刚刚|刚才|眼下|此刻|这会儿',
+  'today=今天早些时候|今天稍早|白天的时候|今天',
+  'days=这两天|这几天|近几天|前些天',
+  'weeks=前阵子|这阵子|早些时候',
+  'months=半个月前|上个月|之前|不久前|前些日子',
+  'seasons=几个月前|小半年前|当时|那阵子|上次',
+  'years=一年前|去年|前几年|这几年|几年前|那几年|好多个月前',
+  'old=很久以前|过去|那阵子|早些时候|当时|上次',
+  'unknown=有一次|曾经|某次|上次',
+].join('\n');
+
 // OMEGA 19.5 uses a literal OOC prefix for a request to narrate a scene.
-// Match its complete envelope, never an arbitrary OOC note or quoted example.
+// Parse only one complete director block, preserving surrounding player prose.
 const omegaStart='[OOC电影级动作导演脚本：';
 const omegaLead=/^(?:本轮核心互动对象为「[^「」\r\n]+」，|本轮为多角色同场互动（共 \d+ 位独立分工，请严格区分主导与承受立场），)?(?:叙事视角：[^。\r\n]+。)?请以极高密度的具体动作描写与细节反馈，精准落地以下全部内容：\r?\n/u;
-function omegaScene(text){
-  if(!text.startsWith(omegaStart)||!text.endsWith(']'))return false;
-  const rest=text.slice(omegaStart.length,-1);
+function omegaScene(raw){
+  const text=String(raw??'');
+  if(!text.includes(omegaStart))return null;
+  const outer=text.replace(/\r\n/g,'\n').trim().replace(/^<recall>[^<>]*<\/recall>|<recall>[^<>]*<\/recall>$/iu,'').trim();
+  const acu=outer.startsWith(acuInputHead)&&outer.endsWith(acuInputTail);
+  const value=acu ? outer.slice(acuInputHead.length,-acuInputTail.length).trim() : unwrapUserInput(outer);
+  if(!acu&&outer!==value&&!/^<(本轮用户输入|Current round input)>(?:(?!<\/?(?:本轮用户输入|Current round input)>)[\s\S])*<\/\1>$/iu.test(outer))return null;
+  if(/<\/?(?:本轮用户输入|Current round input|recall|discussion_record)>/iu.test(value))return null;
+  const at=value.indexOf(omegaStart);
+  if(at<0||at>0&&value[at-1]!=='\n')return null;
+  const before=value.slice(0,at).trimEnd();
+  const rest=value.slice(at+omegaStart.length);
   const head=omegaLead.exec(rest);
-  if(!head||/(?:[\[（(【]\s*OOC|\/ooc\b|场外[：:]|<discussion_record>|<\|命定_场外讨论\|>|暂停正文|不写正文|不推进剧情|仅讨论|只讨论|讨论模式)/iu.test(rest))return false;
-  // A role may contain a nested [stance]. Reject two pasted instructions,
-  // an unclosed one or a discussion appended after the closing bracket.
-  let depth=0;
-  for(const ch of rest){
-    if(ch==='[')depth++;
-    if(ch===']'&&--depth<0)return false;
+  if(!head||USER_OOC_RE.test(before)||/(?:[\[（(【]\s*OOC|\/ooc\b|场外[：:]|<\|命定_场外讨论\|>|暂停正文|不写正文|不推进剧情|仅讨论|只讨论|讨论模式)/iu.test(rest))return null;
+  // Role lines can contain nested [stance] labels.
+  let depth=1,end=0;
+  for(;end<rest.length;end++){
+    if(rest[end]==='[')depth++;
+    if(rest[end]===']'&&--depth===0)break;
   }
-  if(depth)return false;
-  const body=rest.slice(head[0].length).trimStart();
-  return /^- (?:[^：\r\n]{1,72}：[^\s]|【角色[A-Z][^】\r\n]*】)/u.test(body)||
+  if(depth)return null;
+  const body=rest.slice(head[0].length,end).trimStart();
+  const valid=/^- (?:[^：\r\n]{1,72}：[^\s]|【角色[A-Z][^】\r\n]*】)/u.test(body)||
     /^【动作连招与多幕分镜链（严格依序拆解演出，严禁跳步合并）】：\r?\n第1幕：\S/u.test(body)||
     /^【逐幕单发锁定（第[1-9]\d*\/[1-9]\d*幕）】：本轮仅专注演透「[^\r\n]+」，/u.test(body)||
     /^【18\+ 实时肉体数值面板（[^）\r\n]+）】：[^\r\n]+｜/u.test(body);
+  const after=rest.slice(end+1).trim();
+  if(!valid||/[\[\]<>]/.test(after)||after.split('\n').some(line=>USER_OOC_RE.test(line)))return null;
+  return {wrapped:acu&&at===0,story:[before,after].filter(Boolean).join('\n')};
+}
+
+// A previous classifier only rejected a valid ACU scene when it led the
+// input. This identifies that shape, not permission to change saved flags.
+export function isWrappedOmegaScene(raw){
+  return omegaScene(raw)?.wrapped===true;
 }
 
 function offstageInput(raw){
   const value=unwrapUserInput(raw);
-  if(!USER_OOC_RE.test(value))return false;
-  if(!omegaScene(value))return true;
-  // unwrapUserInput also finds examples embedded in arbitrary prose.
-  // Only a single, complete host envelope can carry this exception.
-  const outer=String(raw).replace(/<recall>[\s\S]*?<\/recall>/gi,'').trim();
-  if(outer===value)return false;
-  return !/^<(本轮用户输入|Current round input)>(?:(?!<\/?(?:本轮用户输入|Current round input)>)[\s\S])*<\/\1>$/iu.test(outer);
+  if(USER_OOC_RE.test(value))return !omegaScene(raw);
+  // Do not infer a new scene from an already wrapped input within $8.
+  if(String(raw??'').trimStart().startsWith(acuHeader)){
+    if(/^(?:<(?:本轮用户输入|Current round input)>|以下是用户的本轮输入：)/iu.test(value)){
+      const inner=unwrapUserInput(value);
+      return value.includes(omegaStart)||USER_OOC_RE.test(inner)||isDiscussionRecord(inner);
+    }
+    return isDiscussionRecord(value);
+  }
+  return false;
 }
 
 // Director instructions belong to the live prompt only. The corresponding
-// assistant reply is still ordinary story evidence. Preserve text before
-// a storyboard appended by the fill button.
+// assistant reply is still ordinary story evidence.
 export function storyUserText(raw){
-  const text=String(raw??'');
-  if(!text.includes(omegaStart))return text;
-  const value=unwrapUserInput(text);
-  const at=value.indexOf(omegaStart);
-  if(at<0||at>0&&!value.slice(0,at).endsWith('\n')||!omegaScene(value.slice(at)))return text;
-  return value.slice(0,at).trimEnd();
+  return omegaScene(raw)?.story??String(raw??'');
 }
 
 /**
@@ -508,6 +550,9 @@ export function isNonStoryReply(rawText, msgExtra = null, options = null) {
   if (msgExtra?.world_engine_non_story === true || isDiscussionRecord(rawText,msgExtra)) return true;
   const txt = String(rawText || '');
   if (!txt.trim()) return false;
+  // During explicit recovery even a well-formed story may be an example
+  // quoted in an offstage answer. Do not drop that admission with the wrapper.
+  if(options?.reviewScene&&NON_STORY_REPLY_RE.test(txt))return true;
   const hasWhitelistStory = STORY_WHITELIST_TAGS.some(tag => {
     const re = new RegExp(`<${escRegex(tag)}(?:\\s[^>]*)?>`, 'i');
     return re.test(txt);

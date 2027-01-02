@@ -44,6 +44,7 @@ export function attachBackfill({ root, app, progress, refresh }) {
     other:'系统或非剧情消息',system:'酒馆标为系统或隐藏。若是剧情，取消隐藏后再预览',hidden:'本楼已隐藏，取消隐藏后再预览',
     service:'工具或辅助消息',discussion:'本楼是场外讨论',paired:'上一条玩家发言是场外讨论',branch:'属于另一条时间线',
     muted:'本楼建图已撤销',pending:'选稿尚未完成或已经停止',swipe:'当前显示的正文和所选稿不一致，请先确认选稿',
+    scene:'导演舱分镜可能被旧版误标为场外，可在下方核对正文',
     held:'建图依据有冲突，可在下方单独核对',changed:'正文或选稿已变化，请先核对当前稿',
     unseeded:'还没有可核对的选稿，重载聊天后再预览',selection:'暂时无法确认选稿',
     confirmed:'本楼已接收建图结果，可能只更新了位置或关系',recorded:'本楼已有图谱记录',
@@ -95,14 +96,17 @@ export function attachBackfill({ root, app, progress, refresh }) {
     }else{
       const count=plan.plannedBatches;
       if(count)ticket={command,value:input(),count};
-      const held=plan.skipped.filter(x=>x.detail==='held'&&Number.isSafeInteger(x.floor)&&x.floor>=0).map(x=>x.floor);
+      const held=plan.skipped.filter(x=>(x.detail==='held'||x.detail==='scene')&&Number.isSafeInteger(x.floor)&&x.floor>=0).map(x=>x.floor);
+      const scene=plan.skipped.some(x=>x.detail==='scene');
       if(held.length){
+        el('review').find('label').text(scene?'单独核对楼层':'核对建图冲突');
+        el('conflict').attr('aria-label',scene?'待核对楼层':'冲突楼层');
         conflicts={command,value:input(),held};
         el('conflict').html(held.map(i=>'<option value="'+i+'">第 '+i+' 楼</option>').join('')).val(String(held[0]));
         el('review').prop('hidden',false);
       }
       el('out').text([
-        count?'可补 '+count+' 楼 · 最多请求副 API '+count+' 次':held.length?'冲突楼层需要单独核对，尚未发送请求。':'没有可补的楼层，不会发出请求。',
+        count?'可补 '+count+' 楼 · 最多请求副 API '+count+' 次':scene?'请在下方选择楼层，点「核对这楼」。确认前不会发送。':held.length?'冲突楼层需要单独核对，尚未发送请求。':'没有可补的楼层，不会发出请求。',
         ...plan.selected.map(x=>'#'+x.floor+' · '+x.characters+' 字'),
         ...plan.skipped.map(x=>'跳过 #'+x.floor+' · '+(why.get(x.detail)||why.get(x.reason)||'无法确认')),
         count?'只更新本档图谱。补完请等酒馆正常保存后再切档。':'',

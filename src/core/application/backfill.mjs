@@ -107,7 +107,7 @@ export function createBackfill({ host, receive, run }) {
       if(!Number.isSafeInteger(floor)||floor<1||!source||preview.kind!=='run'||source.result||
          source.options.mode!=='floors'||source.visit!==visit||source.owner!==host.read()||
          source.prior!==tasks.get(source.owner)||source.prior?.view.running||
-         !source.frame.plan?.skipped?.some(s=>s.floor===floor&&s.detail==='held')||
+         !source.frame.plan?.skipped?.some(s=>s.floor===floor&&(s.detail==='held'||s.detail==='scene'))||
          !source.frame.valid())return stale;
       const options=parameters({mode:'floors',floors:String(floor)});
       const frame=host.capture(options,false,floor);

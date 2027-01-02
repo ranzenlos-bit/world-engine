@@ -128,7 +128,7 @@ export function createEditions(compat,readText,parse) {
     const history=Array.isArray(last?.history)?last.history.map(checked):[];
     const anchor=last?.body&&last.body===selectedBody(now)?{...last,slot:now.slot,page:now.page}:last;
     const page=decideEdition(now,anchor,history,old);
-    if(now.embeddedGraph||last?.ignore&&!last.blocks.length)page.ignore=true;
+    if(now.embeddedGraph||last?.ignore&&!last.blocks.length&&!last.sceneRepair)page.ignore=true;
     const transaction=compat.staging(chat,i);
     const inconsistent=!!rev&&(rev.rewrittenSwipe!==undefined&&rev.rewrittenSwipe!==m.swipe_id||
       !compat.selected(m));
@@ -150,7 +150,8 @@ export function createEditions(compat,readText,parse) {
       (last?.mvuReady||last?.pendingMvu&&last.variable!==now.variable));
     const stopped=!!rev?.stopped;
     const blocked=transaction||inconsistent||stopped||pendingMvu;
-    const changed=last?.key!==page.key||!!last?.blocked!==blocked;
+    const sameRepair=!!last?.repairKey&&last.repairKey===repairIdentity(m,page,last.sceneRepair?chat[i-1]:null);
+    const changed=last?.key!==page.key||!!last?.blocked!==blocked||!!last?.sceneRepair&&!sameRepair;
     if(tail&&tail===last.displayKey)page.displayKey=tail;
     const displayOnly=!!(changed&&last?.key&&(!last.confirmed||matching)&&!now.embeddedGraph&&!blocked&&!last?.blocked&&!last?.ignore&&
       page.displayKey&&page.displayKey===last?.displayKey&&
@@ -165,8 +166,9 @@ export function createEditions(compat,readText,parse) {
     // detailed body history. The same verified answer is still usable.
     if(matching&&!changed&&!last.ignore&&!blocked)page.ignore=false;
     if(matching&&(!changed||displayOnly||keepEdit)&&!blocked&&!page.ignore)page.confirmed=last.confirmed;
-    if(last?.repairKey&&last.repairKey===repairIdentity(m,page)){
+    if(sameRepair){
       page.repairKey=last.repairKey;
+      if(last.sceneRepair)page.sceneRepair=true;
       page.ignore=true;
       delete page.confirmed;
     }
@@ -198,10 +200,12 @@ export function createEditions(compat,readText,parse) {
   }
   // Proof for a separately archived body only. It is never a live owner,
   // and can never be passed to confirm or restore the inline delta.
-  function repairIdentity(m,page){
+  function repairIdentity(m,page,player=null){
     const slot=m.swipe_id??0;
-    return stamp(JSON.stringify(['repair-v1',page.slot,m.name,m.role,m.send_date,m.gen_started,
+    const key=stamp(JSON.stringify(['repair-v1',page.slot,m.name,m.role,m.send_date,m.gen_started,
       m.gen_finished,m.extra?.gen_id??m.swipe_info?.[slot]?.extra?.gen_id,slot,page.page,page.blocks,stamp(readText(m))]));
+    return player?stamp(JSON.stringify(['scene-repair-v1',key,player.is_user,player.name,player.role,player.send_date,
+      player.swipe_id??0,stamp(readText(player))])):key;
   }
   function sameArchiveBody(m,v){
     const {last,page}=v;
